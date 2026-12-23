@@ -2,6 +2,7 @@
     python3 -m unittest discover -s tests/ios -v
 """
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -77,6 +78,26 @@ class ExecutableTest(unittest.TestCase):
             for missing in ("x86/Game.exe", "Other.exe", "None.exe"):
                 with self.assertRaises(SystemExit):
                     build_ios.find_exe(game, missing)
+
+
+class ResourceTest(unittest.TestCase):
+    def test_extra_resources(self):
+        self.assertEqual(build_ios.extra_resources(None, None), [])
+        with tempfile.TemporaryDirectory() as d:
+            lib = Path(d) / "shaders.metallib"
+            cat = Path(d) / "Assets.xcassets"
+            cat.mkdir()
+            lib.write_bytes(b"invalid")
+            with self.assertRaises(SystemExit):
+                build_ios.extra_resources(lib, None)
+            with self.assertRaises(SystemExit):
+                build_ios.extra_resources(None, cat)
+            lib.write_bytes(b"MTLB")
+            (cat / "Contents.json").write_text("{}")
+            self.assertEqual(build_ios.extra_resources(lib, cat), [(str(lib), False), (str(cat), False)])
+            wrong = lib.rename(lib.with_name("other.metallib"))
+            with self.assertRaises(SystemExit):
+                build_ios.extra_resources(wrong, None)
 
 
 class JobsTest(unittest.TestCase):

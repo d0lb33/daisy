@@ -74,3 +74,18 @@ For standalone VA-ceiling and signal PC-redirect testing without your own 64-bit
 - **32-bit Windows (`x86` → `arm64`):** Supported end-to-end via `pe2mac/lift_a64.py`, `ios/`, and `tools/build_ios.py` (including Keychain-backed `--provision-steam` and `--prepare-wifi`).
 - **64-bit Windows (`PE32+` / `w64` → `arm64`):** Supported end-to-end in `tools/build_ios.py` (`--sdk iphoneos | iphonesimulator | both`) via `pe2mac/lift_a64.py`, `tools/a64thunks.py`, iOS-ported `w64/`, and `ios/AppHost64.m` (D3D9/D3D11/D3D12, GDI/GDI+, WASAPI/WinMM, XInput). Desktop OpenGL (WGL) and 64-bit Steam provisioning are not supported yet, and physical iPad VA-ceiling verification via `DaisyProbe64` is still pending.
 - **License:** Inherited from upstream DAISY (**PolyForm Noncommercial 1.0.0**). Personal/non-commercial use only; never redistribute game assets or bypass copy protection/DRM.
+
+### Bundling Direct3D 9 shaders on a 32-bit device build
+
+The iOS host can load a precompiled Metal library. If a Mac conversion has already recorded Direct3D 9 recipes, compile those recipes for the iOS SDK and include the resulting library in the Xcode project. The Metal toolchain must be installed in Xcode. Use the same minimum OS version for both steps.
+
+```sh
+python3 tools/ios_shaderlib.py /path/to/learn/d3d9 build/ios/shaders.metallib --min-ios 18.0
+python3 tools/build_ios.py /path/to/game build/ios/MyGame MyGame.exe --auto \
+  --name MyGame --device-family universal --min-ios 18.0 \
+  --shader-library build/ios/shaders.metallib
+```
+
+The library covers the recorded variants. A draw using a missing variant can be skipped. To expand coverage, run the relevant scene on the Mac, rebuild the library and build the app again. Keep game data, recipes, Metal libraries, provisioning files and exported apps outside version control.
+
+The optional `--asset-catalog /path/to/Assets.xcassets` flag adds an asset catalog with an AppIcon set. Use `--device-family universal` to target both iPhone and iPad. PE32 builds still require a physical device for runtime testing.

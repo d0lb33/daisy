@@ -94,9 +94,8 @@ W64_SKIP = {"seh.s", "steam64.m"}
 MRC_FILES = {"d3d9_api.m", "d3d9_device.m", "d3d9_draw.m", "d3dx9.m", "ddraw.m", "wic.m", "wininet32.m"}
 IOS_FRAMEWORKS = [
     "UIKit", "Foundation", "Metal", "QuartzCore", "CoreGraphics",
-    "CoreText", "ImageIO", "AVFoundation", "AudioToolbox", "Security",
+    "CoreText", "ImageIO", "AVFoundation", "AudioToolbox", "Security", "GameController",
 ]
-IOS64_EXTRA_FRAMEWORKS = ["GameController"]
 DEFAULT_BASE64 = "0x10000000000"
 
 
@@ -418,6 +417,8 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
     for res_path, is_folder in resources:
         rel = os.path.relpath(res_path, outdir)
         ftype = "folder" if is_folder else ("text.plist.xml" if res_path.endswith(".plist") else "file")
+        if res_path.endswith(".xcassets"):
+            ftype = "folder.assetcatalog"
         add_file(rel, ftype, res_ref_ids, res_bf_ids)
 
     add_file("Info.plist", "text.plist.xml", res_ref_ids, None)
@@ -933,7 +934,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         os.unlink(data_link)
     if not os.path.exists(data_link):
         os.symlink(gamedir, data_link)
-    resources = [(data_link, True)]
+    resources = [(data_link, True)] + extra_resources(None, args.asset_catalog)
 
     rt_dir = os.path.join(HERE, "runtime")
     ios_dir = os.path.join(HERE, "ios")
@@ -953,7 +954,6 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
     proj_dir = write_xcodeproj(
         outdir, app_name, bundle_id, args.min_ios, args.device_family, args.team_id,
         sources, resources, single_lib, rt_dir, ios_dir,
-        extra_frameworks=IOS64_EXTRA_FRAMEWORKS,
         extra_header_paths=[HERE, w64_dir],
         preproc_defs=["DAISY_EXTERNAL_W64_IMAGES=1"],
         other_ldflags=([] if len(sdk_guest_libs) > 1 else [f"-Wl,-force_load,$(SRCROOT)/{os.path.relpath(single_lib, outdir)}"]),
@@ -970,6 +970,25 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         print(f"Next: open {proj_dir} in Xcode (select your Development Team & iPad) and press Run.")
 
 
+def extra_resources(shader_library, asset_catalog):
+    """Xcode must copy shaders.metallib verbatim and compile an optional asset catalog."""
+    resources = []
+    if shader_library:
+        lib = Path(shader_library).absolute()
+        if lib.name != "shaders.metallib" or not lib.is_file():
+            raise SystemExit("--shader-library requires a file named shaders.metallib")
+        with lib.open("rb") as f:
+            if f.read(4) != b"MTLB":
+                raise SystemExit("--shader-library is not a Metal library")
+        resources.append((str(lib), False))
+    if asset_catalog:
+        catalog = Path(asset_catalog).absolute()
+        if catalog.suffix != ".xcassets" or not (catalog / "Contents.json").is_file():
+            raise SystemExit("--asset-catalog requires an .xcassets directory with Contents.json")
+        resources.append((str(catalog), False))
+    return resources
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("gamedir", help="Directory containing the Windows program (32-bit or 64-bit) and its assets")
@@ -983,6 +1002,8 @@ def main():
     p.add_argument("--steam-appid", type=int, default=None, help="Steam AppID (0 to disable; auto-detected if omitted)")
     p.add_argument("--provision-steam", action="store_true", help="Verify ownership on Mac Steam and embed SteamProfile.plist")
     p.add_argument("--prepare-wifi", action="store_true", help="Generate TLS-pinned WiFiPairing.plist for live LAN verification")
+    p.add_argument("--shader-library", help="iOS shaders.metallib built from D3D9 recipes (32-bit only)")
+    p.add_argument("--asset-catalog", help="Optional .xcassets folder containing AppIcon")
     p.add_argument("--movies-dir", help="Optional folder of pre-transcoded MP4 cutscenes to bundle")
     p.add_argument("--min-ios", default="18.0", help="Minimum iOS / iPadOS deployment target (default: 18.0)")
     p.add_argument("--device-family", choices=["ipad", "universal"], default="ipad")
@@ -1006,6 +1027,8 @@ def main():
 
     exe_path = find_exe(gamedir, args.exe)
     if is_pe64(exe_path):
+        if args.shader_library:
+            raise SystemExit("--shader-library currently supports PE32 only")
         ignored = [flag for flag, used in (
             ("--provision-steam", args.provision_steam), ("--prepare-wifi", args.prepare_wifi),
             ("--steam-appid", bool(args.steam_appid)), ("--movies-dir", bool(args.movies_dir)),
@@ -1104,6 +1127,7 @@ def main():
         os.symlink(gamedir, data_link)
 
     resources = [(data_link, True)]
+    resources += extra_resources(args.shader_library, args.asset_catalog)
     if args.movies_dir and os.path.isdir(args.movies_dir):
         movies_link = os.path.join(outdir, movies_dir_name)
         if os.path.islink(movies_link):
