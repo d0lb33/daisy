@@ -59,14 +59,63 @@ df -h "$work"
 
 Use full Xcode for iOS builds. For Direct3D 9 libraries also check `xcrun --sdk iphoneos --find metal` and `xcrun --sdk iphoneos --find metallib`. Budget for the staging copy, translation intermediates, DerivedData, app, ZIP64 archive, signing copies and installed data. A symlink named `data` in an Xcode project can point to the whole game tree.
 
-**Starting with Setup.exe?** Keep companion bins and cabinets together. DAISY's conversion UI accepts supported installers and archives. For a supported installer, the command below tries to unpack and identify candidates in a fresh directory. It does not supply a general Windows setup environment. If the unpacker cannot interpret a custom package, stage a complete installed tree from an authorized installation. Pick the directory containing the real EXE as `source_dir` above. Preserve any parent directories needed for relative paths.
+### Starting with Setup.exe
+
+The build needs the game as an installed folder. An installer only contains it in packed form. Use the first route that works, then set `source_dir` above to the folder holding the real EXE and run the block above.
+
+| Route | Use it when | Status |
+|---|---|---|
+| 1. Copy an installed folder | The game is installed on a Windows PC, or a store keeps it in a folder | Preferred. Nothing has to be unpacked |
+| 2. Unpack with DAISY | Setup.exe is Inno Setup, an MSI, or an archive DAISY reads | Supported by `tools/intake.py` |
+| 3. Run the installer through DAISY | DAISY reports that no reader unpacks it, as with some InstallShield and Wise setups | **Untested here.** Depends on the installer working as a converted program |
+| 4. Install with Wine | None of the above gives a complete folder | **Untested here.** Check each step and record what happened |
+
+Keep any parent folders the game's relative paths need. Unpacking or installing does not remove DRM, activation or an online requirement.
+
+**Route 2: DAISY's unpacker.** Keep companion bins and cabinets beside Setup.exe. The installer is read and not run. The conversion UI accepts the same files.
 
 ```bash
-# Optional installer intake. Set repo, resources, py and PATH as above.
+# Set repo, resources, py and PATH as above.
 intake_dir="$(mktemp -d "$HOME/Downloads/daisy-intake.XXXXXXXX")"
 "$py" -I -B "$repo/tools/intake.py" "/absolute/path/Setup.exe" \
   "$intake_dir/Extracted" >"$intake_dir/result.json" 2>"$intake_dir/intake.log"
+python3 -m json.tool "$intake_dir/result.json"
 ```
+
+Unpacking can stop when the game's EXE is locked by Steam's DRM (SteamStub). Another route gives the same EXE and does not change that.
+
+**Route 3: run the installer through DAISY.** If the log says `converting the installer itself`, the chosen program is Setup.exe and not the game. Dropping Setup.exe on DAISY then makes a Mac app of the installer. Run it, choose an install path, and look for the installed game under that app's data folder, which `Contents/Resources/daisy-root` names. If the installer does not start or finish, use route 4.
+
+**Route 4: Wine, only to install.** Wine is not part of the port. The finished Mac, iPhone and iPad apps never use it. Install Wine yourself first, so that `wine` and `wineserver` are on `PATH`.
+
+Wine is not a sandbox. An installer it runs has your account's access to files and the network. Run only installers you trust. Use a new prefix for each game, so everything in it came from this install.
+
+```bash
+# Untested. Copies the installer, runs it in an empty prefix and lists what it added.
+setup_dir="/absolute/path/to/folder/with/Setup.exe"
+prefix_dir="$(mktemp -d "$HOME/Downloads/daisy-wine.XXXXXXXX")"
+export WINEPREFIX="$prefix_dir/prefix"
+wineboot --init && wineserver -w
+ditto "$setup_dir" "$WINEPREFIX/drive_c/setup"
+touch "$prefix_dir/before-install"
+(cd "$WINEPREFIX/drive_c/setup" && wine Setup.exe) 2>&1 | tee "$prefix_dir/install.log"
+wineserver -w
+find "$WINEPREFIX/drive_c" -type f -newer "$prefix_dir/before-install" -iname '*.exe' \
+  -not -path '*/drive_c/setup/*'
+# Installers can keep the original dates, so look here as well.
+ls "$WINEPREFIX/drive_c" "$WINEPREFIX/drive_c/Program Files"*
+```
+
+Choose a simple install path such as `C:\Games\ExampleGame`. Decline optional extras and starting the game at the end. Then set `source_dir` to the installed folder under `drive_c`, never to the whole prefix.
+
+Check these before relying on the copy:
+
+- **Files outside the game folder.** Look for new files under `drive_c/windows`, `drive_c/ProgramData` and `drive_c/users`. Add a DLL the game needs only when it came from the game or its own redistributable. The other DLLs in `drive_c/windows` are Wine's own and do not belong in the port.
+- **Registry values.** Some games read an install path, language or edition from the registry. Compare `system.reg` and `user.reg` in the prefix. DAISY keeps its own registry for each app and does not import Wine's. Note the keys and paths in the port record.
+- **Completeness.** Compare the size with what the installer promised. Look for a second archive the game unpacks on first run.
+- **Personal data.** Installers can write account names, keys or machine paths into settings files. The game zip includes everything in the folder, so check before sharing it with anyone.
+
+Record the route, installer hash and version in the [port record](PORT-RECORD.md). Continue with step 2: the Mac baseline shows whether the folder is complete. Once it runs, the same folder produces both the [IPA and the game zip](IOS.md#keeping-game-files-out-of-the-app).
 
 ## 2. Identify the program and verify the Mac baseline
 
@@ -75,7 +124,7 @@ Run intake on the working copy. Folder mode can populate missing DirectX helper 
 ```bash
 DAISY_EXE="$exe" "$py" -I -B "$repo/tools/intake.py" \
   "$game" "$work/Intake" >"$work/Logs/intake.json" 2>"$work/Logs/intake.log"
-"$py" -m json.tool "$work/Logs/intake.json"
+python3 -m json.tool "$work/Logs/intake.json"
 find "$game" -type f \( -iname '*.exe' -o -iname '*.dll' \) -exec file {} + \
   >"$work/Logs/modules.txt"
 ```
@@ -133,7 +182,7 @@ mkdir -p "$work/Shaders"
   --min-ios 18.0 --jobs 6 2>&1 | tee "$work/Logs/metal-device.log"
 ```
 
-Skip this block for other renderers. If no recipes exist, check which backend the title chose and whether the Mac can write to the learning directory. On a missing shader, record its exact name and scene. Recapture, rebuild and replay that scene. The generated PE32 iOS host also tries to translate and compile missing variants on the GPU driver at first use. It caches successful functions for this run. Precompile common variants to reduce stutter. A translation or compilation error can still skip a draw.
+Skip this block for other renderers. If no recipes exist, check which backend the title chose and whether the Mac can write to the learning directory. On a missing shader, record its exact name and scene. Recapture, rebuild and replay that scene. The generated PE32 iOS host also tries to translate and compile missing variants on the GPU driver at first use. It keeps their recipes and the pipelines it made, and prepares them in the background on the next launch. Precompile common variants to reduce stutter. A translation or compilation error can still skip a draw.
 
 ## 4. Save the per-game options and build
 
