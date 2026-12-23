@@ -121,6 +121,16 @@ d["com.apple.security.temporary-exception.files.%s.read-write" % ek] = [ev + "/"
 open(out, "wb").write(plistlib.dumps(d))' "$ek" "$ev" "$net" "$mic" "${ORIG_ENTS:-}" "$ent" && plok "$ent" || { echo "FAILED: the sandbox settings for $1 could not be written"; exit 1; }
         local se; se=$(codesign -s - -f --deep --entitlements "$ent" "$APPS/$1.app" 2>&1) || se=$(codesign -s - -f --entitlements "$ent" "$APPS/$1.app" 2>&1) \
             || { echo "FAILED: $1 could not be signed (macOS will not open it): $(printf '%s' "$se" | tail -1)"; exit 1; }
+        # A child process must inherit the sandbox. --deep gave shtool the parent app's entitlements.
+        local helper="$APPS/$1.app/Contents/Helpers/shtool" inherit="$2/.helper-entitlements.plist"
+        if [ "${bits:-}" = 32 ] && [ -x "$helper" ]; then
+            "$PY" -I -c 'import plistlib, sys
+with open(sys.argv[1], "wb") as f:
+    plistlib.dump({"com.apple.security.app-sandbox": True, "com.apple.security.inherit": True}, f)' "$inherit" \
+                && codesign -s - -f --entitlements "$inherit" "$helper" \
+                && codesign -s - -f --entitlements "$ent" "$APPS/$1.app" \
+                || { echo "FAILED: could not sign the sandboxed shader helper and $1"; exit 1; }
+        fi
         if [ -n "$FLAGGED_ALLOWED" ]; then echo "NOTE It runs in a sandbox: its own files${net:+ and the network}, and files you choose."
         else echo "NOTE It runs in a sandbox: its own files${net:+ and the network}, and files you choose. If it needs more, mark it for full access in DAISY."; fi
     else
