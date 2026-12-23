@@ -240,6 +240,7 @@ static void convert_row(const fmtinfo *fi, const uint8_t *src, uint8_t *dst, uin
     }
 }
 static void upload_sub(device *d, res *t, uint32_t l, uint32_t face) {
+    double t0 = CACurrentMediaTime();
     uint32_t i = face * t->levels + l, pitch, rows; level_pitch(t, l, &pitch, &rows);
     uint32_t w, h, dd; level_dims(t, l, &w, &h, &dd);
     if (!t->shadow[i] || t->fi->depth) return;
@@ -261,6 +262,7 @@ static void upload_sub(device *d, res *t, uint32_t l, uint32_t face) {
     if ((t->usage & 0x400) && l == 0 && t->levels > 1) [be generateMipmapsForTexture:t->tex];
     [be endEncoding];
     [b release];
+    d->t_upload += CACurrentMediaTime() - t0;
 }
 
 /* ---------------- buffers ---------------- */
@@ -370,6 +372,9 @@ COM(IDirect3D9, CreateDevice, 7) {
         if (!g_dev_vt) g_dev_vt = com_vtable("IDirect3DDevice9", DEV_M, 119);
         uint32_t *o = com_new(g_dev_vt, 16); d->obj = LO32(o);
         PUTOBJ(a[6], d->obj);
+#ifdef DAISY_IOS_D3D9
+        extern void d3d_warm_start(device *); d3d_warm_start(d);
+#endif
         fprintf(stderr, "d3d: Metal device %s\n", d->dev.name.UTF8String);
         return D3D_OK;
     }
@@ -451,6 +456,22 @@ static void dump_frame(device *d, uint64_t n) {
 }
 static uint64_t g_total_frames;
 uint64_t pe2_frame_no(void) { return g_total_frames; }
+/* A steady frame rate hides single late frames, so each 5 second report also says how many took over 50 ms, and what
+   the worst one spent its time on: making shaders and pipelines, uploading textures, or waiting for the GPU and
+   screen. "other" is the game's own code, its file reads and the draw calls. */
+static double g_last, g_worst; static int g_late; static uint32_t g_pipes; static double g_part[4];
+static void frame_time(device *d, double now) {
+    double t = g_last ? now - g_last : 0; g_last = now;
+    if (t > 0.05) g_late++;
+    if (t > g_worst) { g_worst = t; g_part[0] = d->t_shader; g_part[1] = d->t_pipe; g_part[2] = d->t_upload; g_part[3] = d->t_wait; }
+    g_pipes += d->n_pipe; d->n_pipe = 0; d->t_shader = d->t_pipe = d->t_upload = d->t_wait = 0;
+}
+static void frame_report(void) {
+    double o = g_worst; for (int i = 0; i < 4; i++) o -= g_part[i];
+    fprintf(stderr, "d3d: %d late frames, %u new pipelines, worst %.0f ms: shaders %.0f, pipelines %.0f, uploads %.0f, waits %.0f, other %.0f\n",
+            g_late, g_pipes, 1e3 * g_worst, 1e3 * g_part[0], 1e3 * g_part[1], 1e3 * g_part[2], 1e3 * g_part[3], 1e3 * o);
+    g_worst = 0; g_late = 0; g_pipes = 0;
+}
 static uint32_t present(device *d) {
     @autoreleasepool {
         enc_end(d); cmd_begin(d);
@@ -458,7 +479,9 @@ static uint32_t present(device *d) {
         if (g_total_frames % 600 == 2 && getenv("PE2_LAYER_TRACE") && pe2_layer_trace) pe2_layer_trace(d->layer);   /* where the game's layer is */
         if (getenv("PE2_SHOT_DIR")) { int every = getenv("PE2_SHOT_EVERY") ? atoi(getenv("PE2_SHOT_EVERY")) : 300; if (every > 0 && g_total_frames % every == 0) dump_frame(d, g_total_frames); }
         if (pe2_present_surface && pe2_present_surface(d->layer, d->bb->parent->tex, d->cmd, 0)) goto shown;
+        double w0 = CACurrentMediaTime();
         id<CAMetalDrawable> dr = [d->layer nextDrawable];
+        d->t_wait += CACurrentMediaTime() - w0;
         if (dr) {
             id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder];
             res *bt = d->bb->parent;
@@ -474,18 +497,23 @@ static uint32_t present(device *d) {
         }
         shown:;
         dispatch_semaphore_t sem = d->inflight;
+        double w1 = CACurrentMediaTime();
         dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        d->t_wait += CACurrentMediaTime() - w1;
         [d->cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) { if (cb.status == MTLCommandBufferStatusError) { static int said; if (said++ < 3) fprintf(stderr, "d3d: frame command buffer failed: %s\n", cb.error.localizedDescription.UTF8String); } dispatch_semaphore_signal(sem); }];   /* a failed buffer drops its frame */
         d->ring_use[d->ring_idx] = d->submit;
         cmd_commit(d, 0);
         /* next frame's transient data goes to the next ring; wait if that ring is still in use */
         d->ring_idx = (d->ring_idx + 1) % 3; d->ring_off = 0;
+        double w2 = CACurrentMediaTime();
         wait_for(d, d->ring_use[d->ring_idx]);
+        d->t_wait += CACurrentMediaTime() - w2;
         cmd_begin(d);
         g_frames++;
         double now = CACurrentMediaTime();
         if (!g_t0) g_t0 = now;
-        if (now - g_t0 >= 5.0) { fprintf(stderr, "d3d: %.1f fps, %llu draws/frame\n", g_frames / (now - g_t0), d->draws / (g_frames ? g_frames : 1)); g_frames = 0; d->draws = 0; g_t0 = now; }
+        frame_time(d, now);
+        if (now - g_t0 >= 5.0) { fprintf(stderr, "d3d: %.1f fps, %llu draws/frame\n", g_frames / (now - g_t0), d->draws / (g_frames ? g_frames : 1)); frame_report(); g_frames = 0; d->draws = 0; g_t0 = now; }
         extern void pe2_pump_events(void); extern void pe2_autoclick_frame(uint64_t);
         pe2_autoclick_frame(g_total_frames);
         pe2_pump_events();

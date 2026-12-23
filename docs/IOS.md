@@ -124,7 +124,13 @@ python3 tools/build_ios.py /path/to/game build/ios/MyGame MyGame.exe --auto \
 
 Alternatively, pass `--shader-recipes /path/to/learn/d3d9` directly to `build_ios.py`. With `--sdk both` the tool compiles each library for its destination. A prebuilt `--shader-library` is for one SDK only. For standalone simulator compilation add `--sdk iphonesimulator` to `ios_shaderlib.py`.
 
-PE32 uses bundled functions first, then attempts to compile missing programmable or fixed-function Metal variants in process. The first draw can stall. Failed variants can still skip a draw. To expand coverage, run the relevant scene on the Mac, rebuild the library and build the app again. Keep game data, recipes, Metal libraries, provisioning files and exported apps outside version control.
+PE32 uses bundled functions first, then attempts to compile missing programmable or fixed-function Metal variants in process. The first draw can stall. Failed variants can still skip a draw. A vertex shader that already writes everything the pixel shader reads uses its plain bundled function, whatever it is paired with.
+
+Making a pipeline also holds up the first draw that needs it, even when both functions are bundled. PE32 therefore appends each pipeline it makes to `pipelines.cache` in the app's data folder, and keeps recipes for shaders the library lacked in `learn/d3d9` there. The next launch prepares them on background threads (`d3d: N of M pipelines ready`). Something met for the first time ever can still hitch once. Both survive app updates and can be deleted safely.
+
+Every five seconds the log gives the frame rate, the number of frames over 50 ms, and what the worst frame spent its time on: shaders, pipelines, texture uploads, waits for the GPU and screen, or other (game code, file reads and draw calls).
+
+To expand coverage, run the relevant scene on the Mac, rebuild the library and build the app again. Keep game data, recipes, Metal libraries, provisioning files and exported apps outside version control.
 
 The optional `--asset-catalog /path/to/Assets.xcassets` flag adds an asset catalog with an AppIcon set. Use `--device-family universal` to target both iPhone and iPad. Test physical memory limits, performance and input latency on hardware.
 

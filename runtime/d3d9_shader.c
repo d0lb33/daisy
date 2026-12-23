@@ -756,6 +756,10 @@ int shader_info(const uint32_t *tok, size_t ntok, shader_info_t *info, char *err
             for (int i = 0; i < 8; i++) if (p.tex_used_ps1 >> i & 1) { info->link.usage[info->link.n] = 5; info->link.index[info->link.n++] = i; }
         }
     }
+    else if (p.major >= 3) {
+        vout outs[32]; int n = vs_outputs(&p, outs);
+        for (int i = 0; i < n && info->link.n < 32; i++) { info->link.usage[info->link.n] = (uint8_t)outs[i].usage; info->link.index[info->link.n++] = (uint8_t)outs[i].index; }
+    }
     info->max_const = p.max_const;
     free(p.ins);
     return 0;

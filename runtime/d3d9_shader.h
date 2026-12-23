@@ -17,11 +17,21 @@ typedef struct {
 int attr_slot_for(int usage, int index);
 #define ATTR_DEFAULT_BUFFER 30   /* constant (0,0,0,1) source for inputs a layout does not provide */
 typedef struct { int n; uint8_t usage[32], index[32]; } vlink;
+/* Whether a vertex shader that writes `writes` already supplies every input in `reads`. If so its plain function links
+   as it is, and a variant for the pairing would be the same code under another name. */
+static inline int vlink_covers(const vlink *writes, const vlink *reads) {
+    for (int i = 0; i < reads->n; i++) {
+        int found = 0;
+        for (int j = 0; j < writes->n; j++) found |= writes->usage[j] == reads->usage[i] && writes->index[j] == reads->index[i];
+        if (!found) return 0;
+    }
+    return 1;
+}
 typedef struct {
     int ps, major, minor;
     uint8_t vin_used[16], vin_usage[16], vin_index[16];
     uint32_t samp_used; uint8_t samp_type[16];
-    vlink link;              /* ps: the varyings it reads */
+    vlink link;              /* ps: the varyings it reads; vs 3.0: those it writes */
     int max_const;
 } shader_info_t;
 int   shader_info(const uint32_t *tok, size_t ntok, shader_info_t *info, char *err, size_t errcap);

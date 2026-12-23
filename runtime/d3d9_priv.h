@@ -89,6 +89,7 @@ typedef struct {
     backing *free_bk;
     uint32_t swap;
     uint64_t draws;
+    uint32_t n_pipe; double t_shader, t_pipe, t_upload, t_wait;   /* what held up the game's thread since the last report */
 } device;
 extern device *g_dev;
 

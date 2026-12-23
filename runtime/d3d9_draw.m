@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <pthread.h>
 
 /* layout must match `struct Drv` in the generated MSL (d3d9_shader.c / d3d9_ff.c) */
 typedef struct { float pixofs[4], fogcolor[4], fogparams[4], alphatest[4], clip[6][4]; uint32_t misc[4]; float lodbias[4][4]; float bumpmat[16][4]; float ffmisc[4]; } drv_t;
@@ -96,6 +98,14 @@ static MTLBlendOperation bop(uint32_t o) {
     switch (o) { case 2: return MTLBlendOperationSubtract; case 3: return MTLBlendOperationReverseSubtract; case 4: return MTLBlendOperationMin; case 5: return MTLBlendOperationMax; default: return MTLBlendOperationAdd; }
 }
 
+/* everything a Metal pipeline is made from, as plain data (the same draw state always gives the same bytes) */
+typedef struct {
+    char vs[48], ps[48];
+    struct { uint16_t format, offset, buffer, used; } attr[31];
+    struct { uint32_t stride, rate; uint16_t step, used; } layout[31];
+    uint32_t rtfmt[4], dsfmt, stfmt, blend[10];
+} pdesc;
+
 /* Every shader is one Metal function in Resources/shaders.metallib, made when the app was built (tools/build_shaderlib.py):
    vs_/ps_<hash of its bytecode>, plus a suffix for draw-state variants; ffv_/ffp_<hash of the state> for fixed function.
    For missing variants, PE32 iOS uses its in-process translator and macOS can use shtool.
@@ -111,7 +121,16 @@ static const char *learn_dir(void) {
 }
 #else
 #define SHADERLIB @"shaders"
-static const char *learn_dir(void) { return getenv("PE2_LEARN_DIR"); }
+static const char *learn_dir(void) {
+    const char *d = getenv("PE2_LEARN_DIR");
+#ifdef DAISY_IOS_D3D9
+    /* kept with the app's data, so what one run had to compile the next can compile before it is drawn */
+    static char p[1100]; extern const char *pe2_root;
+    if (!d && !p[0] && pe2_root) { snprintf(p, sizeof p, "%s/learn", pe2_root); mkdir(p, 0755); strlcat(p, "/d3d9", sizeof p); mkdir(p, 0755); }
+    if (!d && p[0]) d = p;
+#endif
+    return d;
+}
 #endif
 static uint64_t fnv64(const void *p, size_t n) { const uint8_t *b = p; uint64_t h = 0xcbf29ce484222325ull; while (n--) { h ^= *b++; h *= 0x100000001b3ull; } return h; }
 static id<MTLLibrary> g_aot; static int g_aot_tried; static id<MTLDevice> g_srcdev;
@@ -165,26 +184,122 @@ static void learn(const char *name, uint32_t kind, const shader_key *k, const vl
     char path[1024]; snprintf(path, sizeof path, "%s/%s.recipe", dir, name); if (access(path, F_OK) == 0) return;
     shader_recipe r; memset(&r, 0, sizeof r); r.magic = SHADER_RECIPE_MAGIC; r.kind = kind; r.ncode = n; snprintf(r.name, sizeof r.name, "%s", name);
     if (k) r.key = *k; if (l) r.link = *l; if (f) r.ff = *f;
-    FILE *o = fopen(path, "wb"); if (!o) return; fwrite(&r, sizeof r, 1, o); if (n) fwrite(code, 4, n, o); fclose(o);
+    char tmp[1040]; snprintf(tmp, sizeof tmp, "%s.tmp", path);   /* whole or absent: it is never written again */
+    FILE *o = fopen(tmp, "wb"); if (!o) return;
+    int ok = fwrite(&r, sizeof r, 1, o) == 1 && (!n || fwrite(code, 4, n, o) == n); ok &= !fclose(o);
+    if (!ok || rename(tmp, path)) unlink(tmp);
 }
 #ifdef DAISY_IOS_D3D9
 /* iOS has no external shtool. Compile only missing variants, then reuse by recipe name. */
-static id<MTLFunction> compile_msl(device *d, NSString *key, NSString *entry, char *source) {
+static id<MTLFunction> compile_msl(id<MTLDevice> dev, NSString *key, NSString *entry, char *source) {
     if (!source) return nil;
+    double t0 = CACurrentMediaTime();
     MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.fastMathEnabled = NO;
     NSError *err = nil;
-    id<MTLLibrary> lib = [d->dev newLibraryWithSource:[NSString stringWithUTF8String:source] options:opts error:&err];
+    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:source] options:opts error:&err];
     free(source);
     id<MTLFunction> fn = [lib newFunctionWithName:entry];
-    if (fn) d->libs[key] = fn;
-    fprintf(stderr, "d3d: variant %s %s\n", key.UTF8String, fn ? "compiled" : (err.localizedDescription.UTF8String ?: "missing"));
+    fprintf(stderr, "d3d: variant %s %s (%.0f ms)\n", key.UTF8String, fn ? "compiled" : (err.localizedDescription.UTF8String ?: "missing"), 1e3 * (CACurrentMediaTime() - t0));
     [lib release];
     [opts release];
     return fn;
 }
+
+/* Pipelines met on earlier runs. A pipeline is made on its first draw, which holds up that frame, and which states a
+   game combines is only known by playing it. Each one made is appended to <root>/pipelines.cache as a pdesc, and the
+   next launch makes them all again on background threads, ahead of the draws that need them. Shaders are named, not
+   stored: they come from the library, or from the recipe learn() kept when the library lacked them. */
+typedef struct { uint32_t magic, size; uint64_t sum; pdesc d; } pipe_rec;
+#define PIPE_MAGIC 0x31504344u
+#define PIPE_MAX 8192              /* bounds the file and what a launch prepares */
+static pthread_mutex_t g_warm_lock = PTHREAD_MUTEX_INITIALIZER;   /* guards the two dictionaries */
+static NSMutableDictionary *g_warm_pipes, *g_warm_fns;            /* pdesc -> pipeline or NSNull (recorded, not ready); name -> function */
+static MTLRenderPipelineDescriptor *pipe_descriptor(const pdesc *k, id<MTLFunction> vf, id<MTLFunction> pf);
+static id<MTLFunction> warmed_function(NSString *name) {
+    pthread_mutex_lock(&g_warm_lock); id<MTLFunction> f = [g_warm_fns[name] retain]; pthread_mutex_unlock(&g_warm_lock); return f;
+}
+static id<MTLFunction> recipe_function(id<MTLDevice> dev, NSString *name) {
+    const char *dir = learn_dir(); if (!dir) return nil;
+    NSData *file = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%s/%@.recipe", dir, name]];
+    const shader_recipe *r = file.bytes;
+    if (file.length < sizeof *r || r->magic != SHADER_RECIPE_MAGIC || r->kind > 3 || r->ncode > 1u << 20 || file.length != sizeof *r + 4ull * r->ncode ||
+        strnlen(r->name, sizeof r->name) == sizeof r->name || strcmp(r->name, name.UTF8String)) return nil;
+    const vlink *link = r->link.n > 0 && r->link.n <= 32 ? &r->link : NULL;
+    if (r->kind >= 2) return compile_msl(dev, name, r->kind == 2 ? @"vs_main" : @"ps_main", r->kind == 2 ? ff_vs_msl(&r->ff, link) : ff_ps_msl(&r->ff));
+    shader_key k = r->key; char err[512] = {0};
+    if (strlen(r->name) >= sizeof k.fname) return nil;
+    snprintf(k.fname, sizeof k.fname, "%s", r->name);
+    return compile_msl(dev, name, name, shader_to_msl((const uint32_t *)(r + 1), r->ncode, &k, link, err, sizeof err));
+}
+static id<MTLFunction> warm_function(id<MTLDevice> dev, const char *cname) {
+    NSString *name = [NSString stringWithUTF8String:cname]; if (!name) return nil;
+    id<MTLFunction> f = warmed_function(name); if (f) return f;
+    f = [g_aot newFunctionWithName:name];
+    if (!f) f = recipe_function(dev, name);
+    if (f) { pthread_mutex_lock(&g_warm_lock); g_warm_fns[name] = f; pthread_mutex_unlock(&g_warm_lock); }
+    return f;
+}
+static const char *pipe_file(void) {
+    static char p[1100]; extern const char *pe2_root;
+    if (!p[0] && pe2_root) snprintf(p, sizeof p, "%s/pipelines.cache", pe2_root);
+    return p[0] ? p : 0;
+}
+void d3d_warm_start(device *d) {
+    if (g_warm_pipes) return;
+    load_library(d);
+    g_warm_pipes = [NSMutableDictionary new]; g_warm_fns = [NSMutableDictionary new];
+    if (!pipe_file()) return;
+    NSString *path = [NSString stringWithUTF8String:pipe_file()];
+    NSMutableArray *todo = [NSMutableArray new];
+    @autoreleasepool {
+        NSData *file = [NSData dataWithContentsOfFile:path]; size_t n = file.length / sizeof(pipe_rec), bad = file.length % sizeof(pipe_rec) != 0;
+        const pipe_rec *r = file.bytes;
+        for (size_t i = 0; i < n && i < PIPE_MAX; i++) {
+            if (r[i].magic != PIPE_MAGIC || r[i].size != sizeof(pdesc) || r[i].sum != fnv64(&r[i].d, sizeof(pdesc))) { bad = 1; continue; }
+            NSData *key = [NSData dataWithBytes:&r[i].d length:sizeof(pdesc)];
+            if (!g_warm_pipes[key]) { g_warm_pipes[key] = [NSNull null]; [todo addObject:key]; }
+        }
+        if (bad) {                 /* cut short, damaged or from another version: keep the records that are whole */
+            NSMutableData *good = [NSMutableData data];
+            for (NSData *key in todo) { pipe_rec q; memset(&q, 0, sizeof q); q.magic = PIPE_MAGIC; q.size = sizeof(pdesc); memcpy(&q.d, key.bytes, sizeof(pdesc)); q.sum = fnv64(&q.d, sizeof(pdesc)); [good appendBytes:&q length:sizeof q]; }
+            [good writeToFile:path atomically:YES];
+        }
+    }
+    if (!todo.count) { [todo release]; return; }
+    fprintf(stderr, "d3d: preparing %lu pipelines from earlier runs\n", (unsigned long)todo.count);
+    /* two low-priority workers: the game is loading at the same time */
+    id<MTLDevice> dev = d->dev; double t0 = CACurrentMediaTime();
+    static _Atomic uint32_t next, made; dispatch_group_t grp = dispatch_group_create(); dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    for (int w = 0; w < 2; w++) dispatch_group_async(grp, q, ^{
+        for (uint32_t i; (i = atomic_fetch_add(&next, 1)) < todo.count;) @autoreleasepool {
+            NSData *key = todo[i]; const pdesc *k = key.bytes;
+            pthread_mutex_lock(&g_warm_lock); int have = g_warm_pipes[key] != (id)[NSNull null]; pthread_mutex_unlock(&g_warm_lock);
+            if (have) continue;                              /* the game drew with it first */
+            id<MTLFunction> vf = warm_function(dev, k->vs), pf = warm_function(dev, k->ps); id<MTLRenderPipelineState> p = nil;
+            if (vf && pf) p = [dev newRenderPipelineStateWithDescriptor:pipe_descriptor(k, vf, pf) error:nil];
+            [vf release]; [pf release];
+            if (p) { pthread_mutex_lock(&g_warm_lock); g_warm_pipes[key] = p; pthread_mutex_unlock(&g_warm_lock); [p release]; atomic_fetch_add(&made, 1); }
+        }
+    });
+    dispatch_group_notify(grp, q, ^{ fprintf(stderr, "d3d: %u of %lu pipelines ready after %.1f s\n", atomic_load(&made), (unsigned long)todo.count, CACurrentMediaTime() - t0); [todo release]; });
+    dispatch_release(grp);
+}
+static id<MTLRenderPipelineState> warmed_pipeline(NSData *key) {
+    pthread_mutex_lock(&g_warm_lock); id p = [[g_warm_pipes[key] retain] autorelease]; pthread_mutex_unlock(&g_warm_lock);
+    return p == [NSNull null] ? nil : p;
+}
+static void remember_pipeline(NSData *key, id<MTLRenderPipelineState> p) {
+    pthread_mutex_lock(&g_warm_lock);
+    int known = g_warm_pipes[key] != nil; size_t n = g_warm_pipes.count; g_warm_pipes[key] = p;
+    pthread_mutex_unlock(&g_warm_lock);
+    if (known || n >= PIPE_MAX || !pipe_file()) return;
+    pipe_rec r; memset(&r, 0, sizeof r); r.magic = PIPE_MAGIC; r.size = sizeof(pdesc); memcpy(&r.d, key.bytes, sizeof(pdesc)); r.sum = fnv64(&r.d, sizeof(pdesc));
+    int fd = open(pipe_file(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd >= 0) { (void)!write(fd, &r, sizeof r); close(fd); }
+}
 #endif
-static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0, res *ps_for_link) {
+static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0, res *ps_for_link, char *name) {
     load_library(d);
     shader_key k = *k0;
     vlink link = {0};
@@ -200,11 +315,10 @@ static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0,
         if (any) variant = (uint32_t)fnv64(kinds, 16) ^ dm * 40503u ^ pm * 2654435761u;
     } else {
         if (k.points) variant ^= 0x9e3779b9u;
-        if (sh->info.major >= 3 && ps_for_link) { link = ps_for_link->info.link; variant ^= (uint32_t)fnv64(&link, sizeof link); }
+        if (sh->info.major >= 3 && ps_for_link && !vlink_covers(&sh->info.link, &ps_for_link->info.link)) { link = ps_for_link->info.link; variant ^= (uint32_t)fnv64(&link, sizeof link); }
     }
-    char name[48];
-    snprintf(name, sizeof name, "%s_%016llx", sh->info.ps ? "ps" : "vs", fnv64(sh->code, 4 * sh->ncode));
-    if (variant) snprintf(name + strlen(name), sizeof name - strlen(name), "_v%08x", variant);
+    snprintf(name, 48, "%s_%016llx", sh->info.ps ? "ps" : "vs", fnv64(sh->code, 4 * sh->ncode));
+    if (variant) snprintf(name + strlen(name), 48 - strlen(name), "_v%08x", variant);
     NSString *ns = [NSString stringWithUTF8String:name];
     id<MTLFunction> cached = d->libs[ns];
     if (cached) return [cached retain];
@@ -212,23 +326,24 @@ static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0,
     { id<MTLFunction> f = source_function(ns); if (f) return f; }
     learn(name, sh->info.ps ? 1 : 0, &k, &link, 0, sh->code, sh->ncode);
 #ifdef DAISY_IOS_D3D9
-    id<MTLFunction> fn = nil;
-    if (strlen(name) < sizeof k.fname) {
+    id<MTLFunction> fn = warmed_function(ns);
+    if (!fn && strlen(name) < sizeof k.fname) {
         snprintf(k.fname, sizeof k.fname, "%s", name);
         char err[512] = {0};
         char *src = shader_to_msl(sh->code, sh->ncode, &k, link.n ? &link : NULL, err, sizeof err);
         if (!src) fprintf(stderr, "d3d: cannot translate %s: %s\n", name, err);
-        fn = compile_msl(d, ns, ns, src);
+        fn = compile_msl(d->dev, ns, ns, src);
     }
+    if (fn) d->libs[ns] = fn;
 #else
     id<MTLFunction> fn = make_source(name);
 #endif
     if (!fn) report_missing(name);
     return fn;
 }
-static id<MTLFunction> ff_function(device *d, const ff_key *f, const vlink *link, int ps) {
+static id<MTLFunction> ff_function(device *d, const ff_key *f, const vlink *link, int ps, char *name) {
     struct { ff_key f; vlink l; } key; memset(&key, 0, sizeof key); key.f = *f; if (!ps) key.l = *link;
-    char name[48]; snprintf(name, sizeof name, "%s_%016llx", ps ? "ffp" : "ffv", fnv64(&key, sizeof key));
+    snprintf(name, 48, "%s_%016llx", ps ? "ffp" : "ffv", fnv64(&key, sizeof key));
     NSString *ns = [NSString stringWithUTF8String:name];
     id<MTLFunction> fn = d->libs[ns];
     if (fn) return [fn retain];
@@ -237,8 +352,9 @@ static id<MTLFunction> ff_function(device *d, const ff_key *f, const vlink *link
     if (!fn) {
         learn(name, ps ? 3 : 2, 0, link, f, 0, 0);
 #ifdef DAISY_IOS_D3D9
-        char *src = ps ? ff_ps_msl(f) : ff_vs_msl(f, link->n ? link : NULL);
-        fn = compile_msl(d, ns, ps ? @"ps_main" : @"vs_main", src);
+        fn = warmed_function(ns);
+        if (!fn) fn = compile_msl(d->dev, ns, ps ? @"ps_main" : @"vs_main", ps ? ff_ps_msl(f) : ff_vs_msl(f, link->n ? link : NULL));
+        if (fn) d->libs[ns] = fn;
 #else
         fn = make_source(name);
 #endif
@@ -248,6 +364,9 @@ static id<MTLFunction> ff_function(device *d, const ff_key *f, const vlink *link
 }
 /* PE2_LEARN_DIR: every shader the game creates, drawn or not */
 void d3d_harvest_shader(res *sh) {
+#ifdef DAISY_IOS_D3D9
+    (void)sh; return;              /* a device keeps only what it drew and had to compile */
+#endif
     if (!learn_dir()) return;
     load_library(0); shader_key k; memset(&k, 0, sizeof k); memset(k.attr_slot, -1, sizeof k.attr_slot);
     for (int i = 0; i < 16; i++) k.samp_kind[i] = 2;
@@ -277,46 +396,13 @@ static NSData *pipeline_key(const pkey *k, const elem *el, int nel, res *ps) {
     return [NSData dataWithBytes:&key length:sizeof key];
 }
 
-static id<MTLRenderPipelineState> pipeline(device *d, pkey *k, const elem *el, int nel, res *vs, res *ps) {
-    NSData *key = pipeline_key(k, el, nel, ps);
-    id<MTLRenderPipelineState> p = d->pipes[key];
-    if (p) return (id)p == (id)[NSNull null] ? nil : p;
-    id<MTLFunction> vf = vs ? shader_function(d, vs, &k->vk, ps) : nil, pf = ps ? shader_function(d, ps, &k->pk, 0) : nil;
-    if (!vs || !ps) {
-        load_library(d); vlink link = {0}; if (ps) link = ps->info.link;
-        if (!vs) vf = ff_function(d, &k->ff, &link, 0);
-        if (!ps) pf = ff_function(d, &k->ff, &link, 1);
-    }
-    if (!vf || !pf) { [vf release]; [pf release]; d->pipes[key] = [NSNull null]; return nil; }
-    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-    pd.vertexFunction = vf; pd.fragmentFunction = pf; [vf release]; [pf release];
-    /* elements go to the fixed slots the shaders read (attr_slot_for); inputs the layout lacks read (0,0,0,1) */
+static MTLRenderPipelineDescriptor *pipe_descriptor(const pdesc *k, id<MTLFunction> vf, id<MTLFunction> pf) {
+    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
+    pd.vertexFunction = vf; pd.fragmentFunction = pf;
     MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
-    uint32_t used_streams = 0, slots = 0;
-    for (int i = 0; i < nel; i++) {
-        int sl = attr_slot_for(el[i].usage, el[i].index);
-        if (sl < 0 || (slots >> sl & 1)) continue;
-        slots |= 1u << sl;
-        uint8_t isint; vd.attributes[sl].format = vfmt(el[i].type, &isint);
-        vd.attributes[sl].offset = el[i].offset; vd.attributes[sl].bufferIndex = 16 + el[i].stream;
-        used_streams |= 1u << el[i].stream;
-    }
-    uint32_t want = 0;
-    if (vs) { for (int v = 0; v < 16; v++) if (vs->info.vin_used[v]) { int sl = attr_slot_for(vs->info.vin_usage[v], vs->info.vin_index[v]); if (sl >= 0) want |= 1u << sl; } }
-    else { want = 1; for (int i = 0; i < 8; i++) if (k->ff.attr_tex[i] >= 0) want |= 1u << (10 + i); if (k->ff.attr_diffuse >= 0) want |= 1u << 5; if (k->ff.attr_specular >= 0) want |= 1u << 6; }
-    int defaults = 0;
-    for (int sl = 0; sl < 31; sl++) if ((want >> sl & 1) && !(slots >> sl & 1)) {
-        vd.attributes[sl].format = MTLVertexFormatFloat4; vd.attributes[sl].offset = 0; vd.attributes[sl].bufferIndex = ATTR_DEFAULT_BUFFER; defaults = 1;
-    }
-    /* a layout no attribute reads is an error on Apple's drivers (assertion at pipeline creation on an M1) */
-    if (defaults) { vd.layouts[ATTR_DEFAULT_BUFFER].stepFunction = MTLVertexStepFunctionConstant; vd.layouts[ATTR_DEFAULT_BUFFER].stepRate = 0; vd.layouts[ATTR_DEFAULT_BUFFER].stride = 16; }
-    for (int s = 0; s < 16; s++) if (used_streams >> s & 1) {
-        uint32_t st = k->strides[s];
-        if (!st) { vd.layouts[16 + s].stepFunction = MTLVertexStepFunctionConstant; vd.layouts[16 + s].stepRate = 0; vd.layouts[16 + s].stride = 16; }
-        else {
-            vd.layouts[16 + s].stride = (st + 3) & ~3u;
-            if (k->stepfn[s]) { vd.layouts[16 + s].stepFunction = MTLVertexStepFunctionPerInstance; vd.layouts[16 + s].stepRate = k->stepfn[s]; }
-        }
+    for (int i = 0; i < 31; i++) {
+        if (k->attr[i].used) { vd.attributes[i].format = (MTLVertexFormat)k->attr[i].format; vd.attributes[i].offset = k->attr[i].offset; vd.attributes[i].bufferIndex = k->attr[i].buffer; }
+        if (k->layout[i].used) { vd.layouts[i].stepFunction = (MTLVertexStepFunction)k->layout[i].step; vd.layouts[i].stepRate = k->layout[i].rate; vd.layouts[i].stride = k->layout[i].stride; }
     }
     pd.vertexDescriptor = vd;
     for (int i = 0; i < 4; i++) {
@@ -337,14 +423,73 @@ static id<MTLRenderPipelineState> pipeline(device *d, pkey *k, const elem *el, i
     pd.depthAttachmentPixelFormat = (MTLPixelFormat)k->dsfmt;
     pd.stencilAttachmentPixelFormat = (MTLPixelFormat)k->stfmt;
     if (k->blend[9]) pd.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
-    NSError *e = nil;
-    p = [d->dev newRenderPipelineStateWithDescriptor:pd error:&e];
-    [pd release];
-    if (!p) {
-        static int shown; if (shown++ < 6) fprintf(stderr, "d3d: pipeline failed (vs %u ps %u): %s\n", vs ? vs->sh_id : 0, ps ? ps->sh_id : 0, e.localizedDescription.UTF8String);
-        d->pipes[key] = [NSNull null]; return nil;
+    return pd;
+}
+static id<MTLRenderPipelineState> make_pipeline(device *d, const pkey *k, NSData *key, const elem *el, int nel, res *vs, res *ps) {
+    pdesc q; memset(&q, 0, sizeof q);
+    double t0 = CACurrentMediaTime();
+    id<MTLFunction> vf = vs ? shader_function(d, vs, &k->vk, ps, q.vs) : nil, pf = ps ? shader_function(d, ps, &k->pk, 0, q.ps) : nil;
+    if (!vs || !ps) {
+        load_library(d); vlink link = {0}; if (ps) link = ps->info.link;
+        if (!vs) vf = ff_function(d, &k->ff, &link, 0, q.vs);
+        if (!ps) pf = ff_function(d, &k->ff, &link, 1, q.ps);
     }
-    d->pipes[key] = p; [p release];
+    double t1 = CACurrentMediaTime(); d->t_shader += t1 - t0;
+    if (!vf || !pf) { [vf release]; [pf release]; return nil; }
+    /* elements go to the fixed slots the shaders read (attr_slot_for); inputs the layout lacks read (0,0,0,1) */
+    uint32_t used_streams = 0, slots = 0;
+    for (int i = 0; i < nel; i++) {
+        int sl = attr_slot_for(el[i].usage, el[i].index);
+        if (sl < 0 || (slots >> sl & 1)) continue;
+        slots |= 1u << sl;
+        uint8_t isint; q.attr[sl].format = (uint16_t)vfmt(el[i].type, &isint);
+        q.attr[sl].offset = el[i].offset; q.attr[sl].buffer = 16 + el[i].stream; q.attr[sl].used = 1;
+        used_streams |= 1u << el[i].stream;
+    }
+    uint32_t want = 0;
+    if (vs) { for (int v = 0; v < 16; v++) if (vs->info.vin_used[v]) { int sl = attr_slot_for(vs->info.vin_usage[v], vs->info.vin_index[v]); if (sl >= 0) want |= 1u << sl; } }
+    else { want = 1; for (int i = 0; i < 8; i++) if (k->ff.attr_tex[i] >= 0) want |= 1u << (10 + i); if (k->ff.attr_diffuse >= 0) want |= 1u << 5; if (k->ff.attr_specular >= 0) want |= 1u << 6; }
+    int defaults = 0;
+    for (int sl = 0; sl < 31; sl++) if ((want >> sl & 1) && !(slots >> sl & 1)) {
+        q.attr[sl].format = (uint16_t)MTLVertexFormatFloat4; q.attr[sl].buffer = ATTR_DEFAULT_BUFFER; q.attr[sl].used = 1; defaults = 1;
+    }
+    /* a layout no attribute reads is an error on Apple's drivers (assertion at pipeline creation on an M1) */
+    if (defaults) { q.layout[ATTR_DEFAULT_BUFFER].step = MTLVertexStepFunctionConstant; q.layout[ATTR_DEFAULT_BUFFER].stride = 16; q.layout[ATTR_DEFAULT_BUFFER].used = 1; }
+    for (int s = 0; s < 15; s++) if (used_streams >> s & 1) {
+        uint32_t st = k->strides[s];
+        q.layout[16 + s].used = 1;
+        if (!st) { q.layout[16 + s].step = MTLVertexStepFunctionConstant; q.layout[16 + s].stride = 16; }
+        else {
+            q.layout[16 + s].stride = (st + 3) & ~3u;
+            q.layout[16 + s].step = k->stepfn[s] ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+            q.layout[16 + s].rate = k->stepfn[s] ? k->stepfn[s] : 1;
+        }
+    }
+    /* the draw state as pipeline_key reduced it, so states that make the same pipeline are one record */
+    const pkey *n = key.bytes;
+    memcpy(q.rtfmt, n->rtfmt, sizeof q.rtfmt); q.dsfmt = n->dsfmt; q.stfmt = n->stfmt; memcpy(q.blend, n->blend, sizeof q.blend);
+    NSError *e = nil; id<MTLRenderPipelineState> p = nil;
+#ifdef DAISY_IOS_D3D9
+    NSData *desc = [NSData dataWithBytes:&q length:sizeof q];
+    p = [warmed_pipeline(desc) retain];
+    if (!p) {
+#endif
+        p = [d->dev newRenderPipelineStateWithDescriptor:pipe_descriptor(&q, vf, pf) error:&e];
+        d->n_pipe++; d->t_pipe += CACurrentMediaTime() - t1;
+#ifdef DAISY_IOS_D3D9
+        if (p) remember_pipeline(desc, p);
+    }
+#endif
+    [vf release]; [pf release];
+    if (!p) { static int shown; if (shown++ < 6) fprintf(stderr, "d3d: pipeline failed (vs %u ps %u): %s\n", vs ? vs->sh_id : 0, ps ? ps->sh_id : 0, e.localizedDescription.UTF8String); }
+    return p;
+}
+static id<MTLRenderPipelineState> pipeline(device *d, pkey *k, const elem *el, int nel, res *vs, res *ps) {
+    NSData *key = pipeline_key(k, el, nel, ps);
+    id<MTLRenderPipelineState> p = d->pipes[key];
+    if (p) return (id)p == (id)[NSNull null] ? nil : p;
+    p = make_pipeline(d, k, key, el, nel, vs, ps);
+    d->pipes[key] = p ? (id)p : (id)[NSNull null]; [p release];
     return p;
 }
 
