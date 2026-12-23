@@ -519,6 +519,25 @@ NATIVE(shell32, SHGetSpecialFolderPathA, 4) { const char *p = csidl_path(a[2]); 
 NATIVE(shell32, SHFileOperationW, 1) { return 0; }
 NATIVE(shell32, ShellExecuteExA, 1) { set_last_error(2); return 0; }
 NATIVE(shell32, ShellExecuteA, 6) { return 2; }
+/* Only components followed by a separator are directories. The last
+   component can be a filename, even if it has no extension. */
+NATIVE(dbghelp, MakeSureDirectoryPathExists, 1) {
+    if (!a[0] || !*(const char *)P(a[0])) { set_last_error(87); return 0; }
+    char *h = win2host(P(a[0]));
+    size_t root = strlen(pe2_root);
+    char *start = !strncmp(h, pe2_root, root) && h[root] == '/' ? h + root + 1 : h;
+    for (char *p = start; *p; p++) if (*p == '/' && p != h) {
+        *p = 0;
+        if (mkdir(h, 0755)) {
+            struct stat st;
+            if (errno != EEXIST || stat(h, &st)) { host_errno_to_win(); free(h); return 0; }
+            if (!S_ISDIR(st.st_mode)) { set_last_error(183); free(h); return 0; }
+        }
+        *p = '/';
+    }
+    free(h);
+    return 1;
+}
 NATIVE(dbghelp, MiniDumpWriteDump, 7) { return 0; }
 NATIVE(psapi, GetModuleInformation, 4) { uint32_t pe2_k32_modinfo(const uint32_t *); return pe2_k32_modinfo(a); }
 NATIVE(psapi, GetProcessMemoryInfo, 3) { memset(P(a[1]), 0, a[2]); return 1; }
