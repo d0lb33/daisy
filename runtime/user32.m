@@ -145,7 +145,19 @@ static void view_to_client(wnd *w, double vx, double vy, double *x, double *y) {
     if (w->fs) { *x = fmax(0, fmin(w->w - 1, *x)); *y = fmax(0, fmin(w->h - 1, *y)); }
 }
 /* the display mode a fullscreen D3D device set */
-void pe2_set_mode(uint32_t h, int mw, int mh) { wnd *w = W(h); if (w && w->fs && mw > 0 && mh > 0) { w->w = mw; w->h = mh; } }
+void pe2_set_mode(uint32_t h, int mw, int mh) {
+    wnd *w = W(h);
+    if (!w || mw <= 0 || mh <= 0) return;
+    /* Some games create a hidden 1x1 popup and let exclusive mode size it.
+       The windowed Mac equivalent needs a real content area to present. */
+    if (!w->fs && w->w == 1 && w->h == 1 && (w->style & 0x80000000u) && [NSThread isMainThread]) {
+        [w->win setContentSize:NSMakeSize(mw, mh)];
+        [w->win center];
+        [w->win makeKeyAndOrderFront:nil];
+        w->visible = 1;
+    } else if (!w->fs) return;
+    w->w = mw; w->h = mh;
+}
 static NSSize mode_size(void) {
     for (uint32_t i = 0; i < g_nw; i++) if (g_w[i].hwnd && g_w[i].fs) return NSMakeSize(g_w[i].w, g_w[i].h);
     return NSScreen.mainScreen.frame.size;

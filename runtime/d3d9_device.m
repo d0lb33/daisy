@@ -38,6 +38,7 @@ static const fmtinfo FMTS[] = {
     {51, MTLPixelFormatRG8Unorm, 2, 1, 0, 0, 0, SWZ(Red, Red, Red, Green), 1},
     {60, MTLPixelFormatRG8Snorm, 2, 1, 0, 0, 0, SWZ(Red, Green, One, One), 1},
     {63, MTLPixelFormatRGBA8Snorm, 4, 1, 0, 0, 0, {0}, 0},
+    {64, MTLPixelFormatRG16Snorm, 4, 1, 0, 0, 0, SWZ(Red, Green, One, One), 1},   /* D3DFMT_V16U16 */
     {111, MTLPixelFormatR16Float, 2, 1, 0, 0, 0, SWZ(Red, One, One, One), 1},
     {112, MTLPixelFormatRG16Float, 4, 1, 0, 0, 0, SWZ(Red, Green, One, One), 1},
     {113, MTLPixelFormatRGBA16Float, 8, 1, 0, 0, 0, {0}, 0},
