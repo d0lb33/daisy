@@ -89,3 +89,32 @@ python3 tools/build_ios.py /path/to/game build/ios/MyGame MyGame.exe --auto \
 The library covers the recorded variants. A draw using a missing variant can be skipped. To expand coverage, run the relevant scene on the Mac, rebuild the library and build the app again. Keep game data, recipes, Metal libraries, provisioning files and exported apps outside version control.
 
 The optional `--asset-catalog /path/to/Assets.xcassets` flag adds an asset catalog with an AppIcon set. Use `--device-family universal` to target both iPhone and iPad. PE32 builds still require a physical device for runtime testing.
+
+### Touch controller
+
+New iOS projects from `tools/build_ios.py` include a UIKit controller for XInput games.
+For an existing generated project, add `ios/TouchController.m` to the app target
+(with ARC) and `DAISY_TOUCH_CONTROLLER=1` to its preprocessor definitions, or
+regenerate the project. The overlay appears when the game first reads player one.
+It does not convert taps to keyboard events. Games that switch prompts based on
+the last input may need a first D-pad or stick movement.
+
+- Drag either stick to move or look. Double-tap a stick for L3 or R3 and hold
+  the second tap to keep it pressed. LT and RT apply full trigger pressure.
+- The two overlapping rectangles and the three lines are View and Menu.
+- Tap the gear to change opacity or visibility. Auto-hide waits ten seconds
+  after the last release. Touches between controls go straight to the game,
+  including the first tap that wakes the pad. Turn off **Show controls** to
+  use the entire canvas for pointer input. The gear remains accessible.
+- **Input log** shows the player-one read count, packet number, recent
+  buttons and stick axes. Changes read by the game also go to stderr in the
+  Xcode console. Logging is off by default. Preferences are saved per app.
+- Player one remains connected when the overlay fades or is hidden. A physical
+  controller shares that slot. Its buttons work alongside touch, and a moved
+  virtual stick takes over its corresponding axis pair until centered.
+
+Run `python3 -m unittest discover -s tests/ios` to check sampling and packet
+behavior. With an arm64 simulator booted, run `tests/ios/touch_ui.sh <UDID>`
+to exercise UIKit hit testing, control tracking and simultaneous inputs. The
+standalone probe dispatches the registered actions itself because it runs
+without UIApplication. Also test a real game to verify system event delivery.

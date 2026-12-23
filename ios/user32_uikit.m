@@ -127,12 +127,12 @@ static void updatePointer(uint32_t handle, CGPoint point, uint32_t msg);
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (event.allTouches.count >= 2) return;
+    if ([event touchesForView:self].count >= 2) return;
     UITouch *t = touches.anyObject;
     updatePointer(self.guestHandle, [t locationInView:self], WM_LBUTTONDOWN);
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (event.allTouches.count >= 2) return;
+    if ([event touchesForView:self].count >= 2) return;
     UITouch *t = touches.anyObject;
     updatePointer(self.guestHandle, [t locationInView:self], WM_MOUSEMOVE);
 }

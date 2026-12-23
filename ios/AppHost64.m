@@ -8,6 +8,9 @@
  *  5. Forwards hardware keyboard presses and provides the root view/VC for w64/user32.m UIKit windows & alerts.
  */
 #import <UIKit/UIKit.h>
+#ifdef DAISY_TOUCH_CONTROLLER
+#import "TouchController.h"
+#endif
 #import <AVFoundation/AVFoundation.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -189,6 +192,9 @@ static void *guest64ThreadMain(void *arg) {
     g_root_vc = self.rootVC;
     self.window.rootViewController = self.rootVC;
     [self.window makeKeyAndVisible];
+#ifdef DAISY_TOUCH_CONTROLLER
+    daisy_touch_install(self.window);
+#endif
 
     __weak typeof(self) weakSelf = self;
     [NSNotificationCenter.defaultCenter addObserverForName:Daisy64StatusNotification

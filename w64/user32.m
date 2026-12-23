@@ -194,7 +194,7 @@ void w64_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down) {
     UITouch *t = touches.anyObject; if (!t) return;
     CGPoint p = [self mapPoint:[t locationInView:self]];
     g_mx = p.x; g_my = p.y; lastPt = p; hasLast = 1;
-    if (event.allTouches.count >= 2) { rightDown = 1; mouse(w, 0x204, 2, 1, 4, 0); }
+    if ([event touchesForView:self].count >= 2) { rightDown = 1; mouse(w, 0x204, 2, 1, 4, 0); }
     else { rightDown = 0; mouse(w, t.tapCount >= 2 ? 0x203 : 0x201, 1, 1, 1, 0); }
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {

@@ -460,7 +460,7 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
         "CODE_SIGN_STYLE": "Automatic",
         "CURRENT_PROJECT_VERSION": "1",
         "ENABLE_DEBUG_DYLIB": "NO",
-        "GCC_PREPROCESSOR_DEFINITIONS": ["$(inherited)"] + list(
+        "GCC_PREPROCESSOR_DEFINITIONS": ["$(inherited)", "DAISY_TOUCH_CONTROLLER=1"] + list(
             preproc_defs if preproc_defs is not None else ["PE2_IOS_GDI=1", "DAISY_EXTERNAL_GUEST_WINDOW=1"]
         ),
         "HEADER_SEARCH_PATHS": hdr_paths,
@@ -942,6 +942,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         (cfg_c, ""),
         (os.path.join(w64_dir, "a64glue.c"), "-O2 -w"),
         (os.path.join(ios_dir, "AppHost64.m"), ""),
+        (os.path.join(ios_dir, "TouchController.m"), ""),
         (os.path.join(ios_dir, "seed_data.m"), ""),
     ]
     for p in thk_outputs:

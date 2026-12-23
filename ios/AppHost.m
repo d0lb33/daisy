@@ -8,6 +8,9 @@
  *  5. Catches ExitProcess / TerminateProcess gracefully via pe2_host_exit so the app displays status & Relaunch.
  */
 #import <UIKit/UIKit.h>
+#ifdef DAISY_TOUCH_CONTROLLER
+#import "TouchController.h"
+#endif
 #import <AVFoundation/AVFoundation.h>
 #import "daisy_ios.h"
 #import "seed_data.h"
@@ -210,6 +213,9 @@ static void *guestThreadMain(void *arg) {
     self.rootVC.onRelaunch = ^{ [weakSelf startGame]; };
     self.window.rootViewController = self.rootVC;
     [self.window makeKeyAndVisible];
+#ifdef DAISY_TOUCH_CONTROLLER
+    daisy_touch_install(self.window);
+#endif
 
     [NSNotificationCenter.defaultCenter addObserverForName:DaisyIOSStatusNotification
                                                     object:nil

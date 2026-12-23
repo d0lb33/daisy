@@ -1,0 +1,99 @@
+// Run with tests/ios/touch_ui.sh <booted simulator UDID>.
+// Call UIKit's public tracking methods with local sample points to exercise
+// the real control-to-XInput path without a guest binary or a paired gamepad.
+#import "../../ios/TouchController.m"
+#include <assert.h>
+
+@interface SamplePoint : NSObject
+@property CGPoint point;
+@property NSTimeInterval timestamp;
+@end
+@implementation SamplePoint
+- (CGPoint)locationInView:(UIView *)view { return self.point; }
+@end
+
+// simctl spawn has no UIApplication to dispatch UIControl actions.
+static void dispatchInput(DaisyTouchPad *hud, UIControl *key, UIControlEvents event) {
+    NSArray *actions = [key actionsForTarget:hud forControlEvent:event];
+    assert(actions.count == 1);
+    if (event == UIControlEventTouchCancel) {
+        assert([actions.firstObject isEqual:@"cancel:"]);
+        [hud cancel:(DaisyKey *)key];
+    } else {
+        assert([actions.firstObject isEqual:@"input:"]);
+        [hud input:(DaisyKey *)key];
+    }
+}
+
+static xpad readPad(void) {
+    xpad pad;
+    uint32_t packet;
+    assert(!daisy_touch_poll((xpad){0}, &packet, &pad));
+    assert(packet);
+    return pad;
+}
+
+int main(void) {
+    @autoreleasepool {
+        DaisyTouchPad *hud = [[DaisyTouchPad alloc] initWithFrame:CGRectMake(0,0,951,669)];
+        [hud activate];
+        [hud layoutIfNeeded];
+        CGPoint gap = CGPointMake(470,330);
+        assert(![hud hitTest:gap withEvent:nil]);
+        UIView *group = hud.subviews.firstObject;
+        assert(group.subviews.count == Count);
+        SamplePoint *touch = [SamplePoint new];
+        touch.timestamp = 10;
+        for (DaisyKey *key in group.subviews) {
+            assert([hud hitTest:key.center withEvent:nil] == key);
+            CGFloat x = CGRectGetMidX(key.bounds), y = CGRectGetMidY(key.bounds);
+            touch.point = CGPointMake(x, y);
+            if (key.part <= Cross) touch.point = CGPointMake(x, 10);
+            UIControl *control = key;
+            assert([control beginTrackingWithTouch:(id)touch withEvent:nil]);
+            dispatchInput(hud, control, UIControlEventValueChanged);
+            xpad p = readPad();
+            switch (key.part) {
+                case Left: assert(p.ly == 32767); break;
+                case Right: assert(p.ry == 32767); break;
+                case Cross: assert(p.b == 1); break;
+                case LT: assert(p.lt == 255); break;
+                case RT: assert(p.rt == 255); break;
+                default: assert(p.b && p.b == masks[key.part]); break;
+            }
+            [control endTrackingWithTouch:(id)touch withEvent:nil];
+            dispatchInput(hud, control, UIControlEventValueChanged);
+            xpad neutral = readPad(), zero = {0};
+            assert(!memcmp(&neutral,&zero,sizeof zero));
+        }
+        UIControl *a = group.subviews[AKey], *rt = group.subviews[RT];
+        [a beginTrackingWithTouch:(id)touch withEvent:nil];
+        dispatchInput(hud, a, UIControlEventValueChanged);
+        [rt beginTrackingWithTouch:(id)touch withEvent:nil];
+        dispatchInput(hud, rt, UIControlEventValueChanged);
+        xpad both = readPad();
+        assert(both.b == 0x1000 && both.rt == 255);
+        [a cancelTrackingWithEvent:nil];
+        dispatchInput(hud, a, UIControlEventTouchCancel);
+        assert(readPad().b == 0 && readPad().rt == 255);
+        [hud menu];
+        assert(!touch_bits(readPad()));
+        assert([hud hitTest:gap withEvent:nil]);
+        [hud menu];
+        for (NSValue *size in @[[NSValue valueWithCGSize:CGSizeMake(678,466)],
+                                [NSValue valueWithCGSize:CGSizeMake(390,844)]]) {
+            hud.frame = (CGRect){CGPointZero,size.CGSizeValue};
+            [hud layoutIfNeeded];
+            for (DaisyKey *key in group.subviews) {
+                assert(CGRectContainsRect(hud.bounds, key.frame));
+                assert([hud hitTest:key.center withEvent:nil] == key);
+            }
+        }
+        [hud sleepPad];
+        assert(![hud hitTest:gap withEvent:nil]);
+        assert(![hud hitTest:group.subviews[AKey].center withEvent:nil]);
+        [hud wake];
+        assert([hud hitTest:a.center withEvent:nil] == a);
+        puts("Passed UIKit routing, button, stick, combination and cancellation checks");
+    }
+}
