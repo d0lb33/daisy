@@ -8,12 +8,17 @@
    - pe2_call_game: a native calling program code (entry point, DllMain, window procedures, thread starts). */
 #include "../pe2.h"
 #include "x86cpu.h"
+#include <TargetConditionals.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
 #include <mach/mach.h>
+#if TARGET_OS_IOS
+#include <mach/vm_map.h>
+#else
 #include <mach/mach_vm.h>
+#endif
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdatomic.h>
@@ -41,27 +46,15 @@ fixres pe2_fix_target(uint32_t orig, uint64_t from);
 #define STUB_NATIVE_END 0x40000u        /* PE2_STUBS + 16 * 16384 natives, then 16 * 4096 missing stubs */
 #define STUB_END 0x50000u
 
-static void die(const char *m) { fprintf(stderr, "pe2: %s\n", m); fflush(stderr); _exit(70); }
+static void set_win_err(char *err, size_t cap, const char *msg) {
+    if (err && cap) snprintf(err, cap, "%s", msg);
+}
 
-/* Before main: nothing else may land in the window, and the loader and heap expect it to be there. */
-__attribute__((constructor(101))) static void window_init(void) {
-    mach_port_t task = mach_task_self();
-    mach_vm_address_t base = 0;
-    /* 4 GB aligned and clear of the shared cache and the first allocations: try upward from 32 GB. The WHOLE window is
-       taken at once: only its first PE2_HOSTALIAS bytes were, so a mapping already sitting in the upper part (where this
-       image is aliased) made the alias fail ("cannot alias the runtime image", a 32-bit plug-in that did not open); the
-       alias then replaces its part of the reservation (VM_FLAGS_OVERWRITE) */
-    for (uint64_t b = 0x800000000ull; b < 0x400000000000ull; b += WINDOW) {
-        mach_vm_address_t a = b;
-        if (mach_vm_allocate(task, &a, WINDOW, VM_FLAGS_FIXED) == KERN_SUCCESS) { base = b; break; }
-    }
-    if (!base) die("cannot map the 4 GB guest window");
-    pe2_mem = (uint8_t *)(uintptr_t)base;
-    mprotect(pe2_mem, 0x10000, PROT_NONE);           /* a null pointer in the program faults, as on Windows */
-    /* this image's segments (not page zero, not the link edit data) */
+static int find_own_image(uint64_t *out_lo, uint64_t *out_hi) {
     const struct mach_header_64 *h = (const struct mach_header_64 *)&_mh_execute_header;
     intptr_t slide = 0;
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) if (_dyld_get_image_header(i) == (const struct mach_header *)h) slide = _dyld_get_image_vmaddr_slide(i);
+    for (uint32_t i = 0; i < _dyld_image_count(); i++)
+        if (_dyld_get_image_header(i) == (const struct mach_header *)h) { slide = _dyld_get_image_vmaddr_slide(i); break; }
     uint64_t lo = ~0ull, hi = 0;
     const struct load_command *lc = (const struct load_command *)(h + 1);
     for (uint32_t i = 0; i < h->ncmds; i++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize)) {
@@ -72,16 +65,113 @@ __attribute__((constructor(101))) static void window_init(void) {
         if (s < lo) lo = s;
         if (s + sg->vmsize > hi) hi = s + sg->vmsize;
     }
-    if (hi - lo > WINDOW - PE2_HOSTALIAS - 0x1000000) die("the runtime image is too large to alias into the guest window");
+    if (hi <= lo || hi - lo > WINDOW - PE2_HOSTALIAS - 0x1000000) return -1;
+    *out_lo = lo; *out_hi = hi;
+    return 0;
+}
+
+#if TARGET_OS_IOS
+static volatile uint32_t g_alias_probe = 0x12345678u;
+
+int pe2_arm64_init_window(char *err, size_t errcap) {
+    if (pe2_mem) return 0;
+    uint64_t lo = 0, hi = 0;
+    if (find_own_image(&lo, &hi) != 0) {
+        set_win_err(err, errcap, "the runtime image is too large to alias into the guest window");
+        return -1;
+    }
+    vm_size_t img_sz = (vm_size_t)(hi - lo);
+    uintptr_t probe_off = (uintptr_t)&g_alias_probe - (uintptr_t)lo;
+    mach_port_t task = mach_task_self();
+    /* On iOS/iPadOS, try 4 GB-aligned bases starting at 4 GiB upward using public vm_allocate/vm_remap. */
+    for (uint64_t mult = 1; mult <= 64; mult++) {
+        vm_address_t base = (vm_address_t)(mult * WINDOW);
+        vm_address_t start = base;
+        if (vm_allocate(task, &start, PE2_HOSTALIAS, VM_FLAGS_FIXED) != KERN_SUCCESS) continue;
+        if (mprotect((void *)base, 0x10000, PROT_NONE) != 0) {
+            vm_deallocate(task, base, PE2_HOSTALIAS);
+            continue;
+        }
+        vm_address_t dst = base + PE2_HOSTALIAS;
+        vm_prot_t cur = 0, max = 0;
+        if (vm_remap(task, &dst, img_sz, 0, VM_FLAGS_FIXED, task, (vm_address_t)lo, FALSE, &cur, &max, VM_INHERIT_SHARE) != KERN_SUCCESS) {
+            vm_deallocate(task, base, PE2_HOSTALIAS);
+            continue;
+        }
+        int shared = 1;
+        if (probe_off <= (uintptr_t)img_sz - sizeof(g_alias_probe)) {
+            volatile uint32_t *mirror = (volatile uint32_t *)(dst + probe_off);
+            uint32_t saved = g_alias_probe;
+            g_alias_probe ^= 0xffffffffu;
+            shared = (*mirror == g_alias_probe);
+            g_alias_probe = saved;
+        }
+        if (!shared) {
+            vm_deallocate(task, dst, img_sz);
+            vm_deallocate(task, base, PE2_HOSTALIAS);
+            continue;
+        }
+        vm_address_t rest = (dst + img_sz + 0xffffu) & ~(vm_address_t)0xffffu;
+        if (rest < base + WINDOW) {
+            vm_address_t tail = rest;
+            vm_size_t tlen = (vm_size_t)(base + WINDOW - rest);
+            if (vm_allocate(task, &tail, tlen, VM_FLAGS_FIXED) == KERN_SUCCESS)
+                mprotect((void *)tail, tlen, PROT_NONE);
+        }
+        pe2_mem = (uint8_t *)base;
+        pe2_img_lo = lo;
+        pe2_img_hi = hi;
+        return 0;
+    }
+    set_win_err(err, errcap, "cannot map the 4 GB guest window on iOS/iPadOS");
+    return -1;
+}
+#else
+int pe2_arm64_init_window(char *err, size_t errcap) {
+    if (pe2_mem) return 0;
+    mach_port_t task = mach_task_self();
+    mach_vm_address_t base = 0;
+    /* 4 GB aligned and clear of the shared cache and the first allocations: try upward from 32 GB. The WHOLE window is
+       taken at once: only its first PE2_HOSTALIAS bytes were, so a mapping already sitting in the upper part (where this
+       image is aliased) made the alias fail ("cannot alias the runtime image", a 32-bit plug-in that did not open); the
+       alias then replaces its part of the reservation (VM_FLAGS_OVERWRITE) */
+    for (uint64_t b = 0x800000000ull; b < 0x400000000000ull; b += WINDOW) {
+        mach_vm_address_t a = b;
+        if (mach_vm_allocate(task, &a, WINDOW, VM_FLAGS_FIXED) == KERN_SUCCESS) { base = b; break; }
+    }
+    if (!base) { set_win_err(err, errcap, "cannot map the 4 GB guest window"); return -1; }
+    pe2_mem = (uint8_t *)(uintptr_t)base;
+    mprotect(pe2_mem, 0x10000, PROT_NONE);           /* a null pointer in the program faults, as on Windows */
+    uint64_t lo = 0, hi = 0;
+    if (find_own_image(&lo, &hi) != 0) {
+        set_win_err(err, errcap, "the runtime image is too large to alias into the guest window");
+        return -1;
+    }
     mach_vm_address_t dst = base + PE2_HOSTALIAS; vm_prot_t cur, max;
     kern_return_t kr = mach_vm_remap(task, &dst, hi - lo, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, task, lo, FALSE, &cur, &max, VM_INHERIT_SHARE);
     if (kr != KERN_SUCCESS) {   /* said with the kernel's answer and the range: a hole in the image is another cause than a busy window */
-        char m[200]; snprintf(m, sizeof m, "cannot alias the runtime image into the guest window (%s, %#llx bytes from %#llx)", mach_error_string(kr), (unsigned long long)(hi - lo), (unsigned long long)lo); die(m); }
+        char m[200]; snprintf(m, sizeof m, "cannot alias the runtime image into the guest window (%s, %#llx bytes from %#llx)", mach_error_string(kr), (unsigned long long)(hi - lo), (unsigned long long)lo);
+        set_win_err(err, errcap, m);
+        return -1;
+    }
     pe2_img_lo = lo; pe2_img_hi = hi;
     /* the rest of the window stays reserved, so no other mapping ends up at a guest address */
     mach_vm_address_t rest = (dst + (hi - lo) + 0xffff) & ~0xffffull;
     if (rest < base + WINDOW) mprotect((void *)(uintptr_t)rest, base + WINDOW - rest, PROT_NONE);   /* already ours: the whole window was taken */
+    return 0;
 }
+#endif
+
+/* Embedded hosts may supply or initialize the guest window explicitly before calling pe2_init. */
+#ifndef DAISY_EXTERNAL_GUEST_WINDOW
+static void die(const char *m) { fprintf(stderr, "pe2: %s\n", m); fflush(stderr); _exit(70); }
+
+/* Before main: nothing else may land in the window, and the loader and heap expect it to be there. */
+__attribute__((constructor(101))) static void window_init(void) {
+    char err[160] = {0};
+    if (pe2_arm64_init_window(err, sizeof err) != 0) die(err[0] ? err : "cannot map the 4 GB guest window");
+}
+#endif
 
 uint32_t pe2_a32_bad(const void *p) {
     static int said;
@@ -246,6 +336,12 @@ void a64_go(cpu_t *c) {
 __attribute__((weak)) volatile uint32_t *pe2_poll_word(void) { static volatile uint32_t never; return &never; }
 __attribute__((weak)) void pe2_ts_cpu(void *cpu) { (void)cpu; }
 __attribute__((weak)) void pe2_safepoint(void) { }
+/* the guest/native crossings loader.c marks (tstate.h): with no collector there is nothing to tell, so the same
+   defaults; without them a runtime that links loader.c but not k32_core.c (the iPadOS probe) failed to link. */
+__attribute__((weak)) int pe2_guest_enter(void) { return 0; }
+__attribute__((weak)) void pe2_guest_leave(int prev) { (void)prev; }
+__attribute__((weak)) int pe2_native_enter(void) { return -1; }
+__attribute__((weak)) void pe2_native_leave(int prev) { (void)prev; }
 
 /* ---------------------------------------------------------------- native -> guest */
 static __thread cpu_t *t_cpu;

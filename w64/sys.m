@@ -1,6 +1,11 @@
 /* Sound out, sockets, shell folders, random numbers and other small Windows services for 64-bit programs. */
 #include "w64.h"
+#include <TargetConditionals.h>
+#if TARGET_OS_IOS
+#import <Foundation/Foundation.h>
+#else
 #import <Cocoa/Cocoa.h>
+#endif
 #import <AudioToolbox/AudioToolbox.h>
 #import <QuartzCore/QuartzCore.h>
 #include <stdio.h>
@@ -59,9 +64,13 @@ static void win_cb(void *u, AudioQueueRef q, AudioQueueBufferRef b, const AudioT
     pthread_mutex_unlock(&o->m);
     if (mine) win_finish(o, h, b->mAudioData, b->mAudioDataByteSize);
     AudioQueueFreeBuffer(q, b); }
+#if TARGET_OS_IOS
+static int have_input(void) { return 0; }   /* no capture device is offered on iOS/iPadOS (it would need the microphone permission) */
+#else
 static int have_input(void) {
     AudioObjectPropertyAddress a = { kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
     AudioDeviceID d = 0; UInt32 n = sizeof d; return !AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &n, &d) && d != 0; }
+#endif
 WM(waveInGetNumDevs, uint32_t, void) { return have_input() ? 1 : 0; }
 WM(waveInGetDevCapsW, uint32_t, uint64_t d, uint8_t *o, uint32_t n) { if (!have_input() || (d != 0 && d != 0xffffffffu)) return 2; uint8_t c[80] = {0}; n2w("Mac microphone", (uint16_t *)(c + 8), 32); uint32_t f = 0xfffff; memcpy(c + 72, &f, 4); c[76] = 2; memcpy(o, c, n < 80 ? n : 80); return 0; }
 WM(waveInGetDevCapsA, uint32_t, uint64_t d, uint8_t *o, uint32_t n) { if (!have_input() || (d != 0 && d != 0xffffffffu)) return 2; uint8_t c[48] = {0}; strcpy((char *)c + 8, "Mac microphone"); uint32_t f = 0xfffff; memcpy(c + 40, &f, 4); c[44] = 2; memcpy(o, c, n < 48 ? n : 48); return 0; }

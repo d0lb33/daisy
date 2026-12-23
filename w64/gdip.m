@@ -11,7 +11,12 @@
 
    The 32-bit runtime keeps its own smaller GDI+ in font.m. */
 #ifndef DAISY_W32
+#include <TargetConditionals.h>
+#if TARGET_OS_IOS
+#import <Foundation/Foundation.h>
+#else
 #import <Cocoa/Cocoa.h>
+#endif
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
 #include "w64.h"

@@ -5,6 +5,7 @@
    Mac's own (its anchors, its revocation and its rules for server certificates); the structures handed back have the
    Windows x64 layout, field by field. */
 #include "w64.h"
+#include <TargetConditionals.h>
 #include <Security/Security.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <pthread.h>
@@ -51,12 +52,16 @@ static void st_add(store *s, cctx *c) {   /* takes a reference */
 }
 /* the Mac's trusted roots, for a system store named ROOT (or AuthRoot) */
 static void st_fill_roots(store *s) {
+#if TARGET_OS_IOS
+    (void)s; return;   /* iOS has no API that lists the system's trust anchors: the ROOT store stays empty */
+#else
     CFArrayRef a = 0; if (SecTrustCopyAnchorCertificates(&a) != errSecSuccess || !a) return;
     for (CFIndex i = 0; i < CFArrayGetCount(a); i++) {
         CFDataRef d = SecCertificateCopyData((SecCertificateRef)CFArrayGetValueAtIndex(a, i)); if (!d) continue;
         cctx *c = ctx_new(CFDataGetBytePtr(d), (uint32_t)CFDataGetLength(d)); CFRelease(d); if (c) st_add(s, c);
     }
     CFRelease(a);
+#endif
 }
 static store *st_new(const char *sysname) {
     store *s = calloc(1, sizeof *s); if (!s) return 0;

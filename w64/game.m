@@ -2,7 +2,10 @@
 #include "w64.h"
 #import <Foundation/Foundation.h>
 #import <GameController/GameController.h>
+#include <TargetConditionals.h>
+#if !TARGET_OS_IOS
 #import <AppKit/AppKit.h>   /* the Dock tile (taskbar progress) */
+#endif
 #include <AudioToolbox/AudioToolbox.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -131,9 +134,13 @@ static void *ep_vt[] = {UNK, F(dv_flow)}, *epc_vt[] = {UNK, F(dv_flowc)}; static
 static H uint32_t dv_qi(com *c, const uint32_t *i, void **o) { SND("dv_qi"); if (i[0] == 0x1be09788) { *o = c->a ? &g_epc : &g_ep; return 0; } *o = c; return 0; }
 /* the capture device: the same object kinds, marked by its a field (pointing at itself) */
 static void *dv_vt[] = {F(dv_qi), F(c_add), F(c_rel), F(dv_act), F(dv_props), F(dv_id), F(dv_state)}; static com g_dv = {dv_vt, 1}, g_dvc = {dv_vt, 1, &g_dvc};
+#if TARGET_OS_IOS
+static int g_hasin(void) { return 0; }   /* no capture device is offered on iOS/iPadOS (it would need the microphone permission) */
+#else
 static int g_hasin(void) {   /* the Mac has an input device (a microphone, a line in, an interface) */
     AudioObjectPropertyAddress pa = { kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
     AudioDeviceID d = 0; UInt32 n = sizeof d; return !AudioObjectGetPropertyData(kAudioObjectSystemObject, &pa, 0, NULL, &n, &d) && d != 0; }
+#endif
 /* a device collection: eRender (0) the speakers, eCapture (1) the input when there is one, eAll (2) both */
 typedef struct { com c; int n; com *d[2]; } dcl;
 static H uint32_t dc_n(com *c, uint32_t *n) { SND("dc_n"); *n = ((dcl *)c)->n; return 0; }
@@ -254,7 +261,11 @@ XD("XAudio2_8.dll", 8) XD("XAudio2_9.dll", 9) XD("xaudio2_9redist.dll", 9r) NAT(
    percentage on its Dock icon, an error or a pause as "!"; tabs, thumbnail buttons and overlays have no Dock
    counterpart and succeed. */
 static uint32_t tb_state;
+#if TARGET_OS_IOS
+static void tb_badge(NSString *s) { (void)s; }   /* no Dock tile on iOS/iPadOS */
+#else
 static void tb_badge(NSString *s) { [s retain]; dispatch_async(dispatch_get_main_queue(), ^{ NSApp.dockTile.badgeLabel = s; [s release]; }); }
+#endif
 static H uint32_t tb_prog(com *c, void *hw, uint64_t done, uint64_t total) { if ((tb_state == 2 || tb_state & 0xc) && total) tb_badge(tb_state & 0xc ? @"!" : [NSString stringWithFormat:@"%d%%", (int)(done * 100 / total)]); return 0; }
 static H uint32_t tb_st(com *c, void *hw, uint32_t f) { tb_state = f; tb_badge(!f ? nil : f & 0xc ? @"!" : f == 1 ? @"\u2026" : nil); return 0; }
 static void *tb_vt[] = {UNK, F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(tb_prog), F(tb_st), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok)};

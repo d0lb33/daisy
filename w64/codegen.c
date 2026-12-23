@@ -61,12 +61,16 @@ uint64_t w64_guest_ret(uint64_t host_ret) {
 }
 
 static void alert(const char *what) {
+#if TARGET_OS_IOS
+    (void)what; return;   /* no osascript on iOS/iPadOS: the reason is in the log (stderr) */
+#else
     if (getenv("W64_NOALERT")) return;
     char m[600]; size_t k = 0;
     for (const char *q = what; *q && k < 500; q++) m[k++] = (*q == '"' || *q == '\\' || *q == '\n') ? '\'' : *q;
     m[k] = 0;
     char sc[900]; snprintf(sc, sizeof sc, "display alert \"This program stopped\" message \"%s\" as critical", m);
     char *argv[] = {"/usr/bin/osascript", "-e", sc, 0}; pid_t pid; posix_spawn(&pid, argv[0], 0, 0, argv, environ);
+#endif
 }
 
 /* addr, n: the memory; prot: the Windows protection asked for; call: VirtualAlloc or VirtualProtect; ret: the

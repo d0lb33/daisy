@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <TargetConditionals.h>
 #include <CoreGraphics/CoreGraphics.h>
 void *w64_module(const char *), *w64_proc(void *, const char *);
 #define NB(dll, fn, T) static T fn##_p; if (!fn##_p) fn##_p = (T)w64_proc(w64_module(dll), #fn)
@@ -22,7 +23,11 @@ W64(user32, CloseWindowStation, int, void *h) { return 1; }
 W64(user32, BlockInput, int, int b) { seterr(5); return 0; }   /* a program may not freeze the Mac's input */
 W64(user32, GetLastInputInfo, int, uint32_t *li) {   /* LASTINPUTINFO: the tick of the user's last input, from the system's idle time */
     if (!li || li[0] < 8) { seterr(87); return 0; } typedef WINAPI64 uint32_t (*F)(void); NB("kernel32.dll", GetTickCount, F);
+#if TARGET_OS_IOS
+    double idle = 0;   /* no system-wide idle time on iOS: the user is taken as active */
+#else
     double idle = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType);
+#endif
     li[1] = (GetTickCount_p ? GetTickCount_p() : 0) - (uint32_t)(idle * 1000); return 1; }
 W64(user32, GetPhysicalCursorPos, int, int32_t *p) { typedef WINAPI64 int (*F)(int32_t *); NB("user32.dll", GetCursorPos, F); return GetCursorPos_p ? GetCursorPos_p(p) : 0; }
 W64(user32, SetKeyboardState, int, const uint8_t *k) { return 1; }
