@@ -598,6 +598,9 @@ static uint32_t present12(obj *s, uint32_t sync, uint32_t fl) { @autoreleasepool
 #if !TARGET_OS_IOS
     s->layer.displaySyncEnabled = sync != 0;
 #endif
+#ifdef DAISY_TOUCH_CONTROLLER
+    extern void daisy_frame_shown(void); daisy_frame_shown();   /* the FPS counter */
+#endif
     MTLPixelFormat p = b->tex.pixelFormat; if (s->layer.pixelFormat != p) s->layer.pixelFormat = p; id<CAMetalDrawable> dr = nil; static uint64_t n, t0; n++; if (n == 60) fprintf(stderr, "d3d12: 60 frames presented\n"); if (n % 600 == 1) { uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (n > 1) fprintf(stderr, "d3d12: %.1f fps (600 frames)\n", 600e9 / (t - t0)); t0 = t; }
     id<MTLCommandBuffer> cb = [g12q[qi] commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder]; [e waitForFence:g12f[qi]]; if (dr && dr.texture.pixelFormat == p && dr.texture.width == b->tex.width && dr.texture.height == b->tex.height) [e copyFromTexture:b->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(b->tex.width, b->tex.height, 1) toTexture:dr.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
     const char *sd = getenv("W64_SHOT"); static uint64_t at; if (!at) at = getenv("W64_SHOT_AT") ? strtoull(getenv("W64_SHOT_AT"), 0, 0) : 30; id<MTLBuffer> sb = nil; if (sd && n % at == 0) { uint32_t bp = fi(s->st[4], 0).bpp; sb = [g_dev newBufferWithLength:s->st[0] * s->st[1] * bp options:MTLResourceStorageModeShared]; [e copyFromTexture:b->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(s->st[0], s->st[1], 1) toBuffer:sb destinationOffset:0 destinationBytesPerRow:s->st[0] * bp destinationBytesPerImage:s->st[0] * s->st[1] * bp]; }

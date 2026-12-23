@@ -1,12 +1,18 @@
 """Exercise the XInput snapshot without requiring UIKit or a controller."""
 from pathlib import Path
+import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 class ControllerTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin" and platform.machine() == "arm64", "needs Mac Catalyst")
+    def test_controls(self):
+        subprocess.run(["sh", Path(__file__).with_name("touch_ui.sh"), "mac"], check=True, timeout=120)
+
     @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
     def test_sampling(self):
         source = Path(__file__).with_name("touch.c")

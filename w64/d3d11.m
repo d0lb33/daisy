@@ -554,6 +554,9 @@ M(IDXGISwapChain, Present, uint32_t, obj *s, uint32_t sync, uint32_t fl) { if (s
 #if !TARGET_OS_IOS
     s->layer.displaySyncEnabled = sync != 0;
 #endif
+#ifdef DAISY_TOUCH_CONTROLLER
+    extern void daisy_frame_shown(void); daisy_frame_shown();   /* the FPS counter */
+#endif
     static uint64_t n, t0; id<CAMetalDrawable> dr = pe2_present_surface(s->layer, s->back->tex, cb(), present_draw) ? nil : [s->layer nextDrawable];   /* frames reach the window as IOSurfaces (d9glue.m) */ n++; if (n == 60) fprintf(stderr, "d3d11: 60 frames presented\n"); if (n % 600 == 1) { uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (n > 1) fprintf(stderr, "d3d11: %.1f fps (600 frames)\n", 600e9 / (t - t0)); t0 = t; }
     if (dr) { MTLPixelFormat p = s->back->tex.pixelFormat; id<MTLTexture> src = s->back->tex;
         /* a window layer takes BGRA, not RGBA (Apple's drivers refuse RGBA8 and keep the old format) */

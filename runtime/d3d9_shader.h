@@ -33,6 +33,7 @@ typedef struct {
     uint32_t samp_used; uint8_t samp_type[16];
     vlink link;              /* ps: the varyings it reads; vs 3.0: those it writes */
     int max_const;
+    int nconst;              /* how many float constants the code can read, 1-256: all of them if it indexes them */
 } shader_info_t;
 int   shader_info(const uint32_t *tok, size_t ntok, shader_info_t *info, char *err, size_t errcap);
 char *shader_to_msl(const uint32_t *tok, size_t ntok, const shader_key *key, const vlink *pslink, char *err, size_t errcap);

@@ -128,7 +128,9 @@ PE32 uses bundled functions first, then attempts to compile missing programmable
 
 Making a pipeline also holds up the first draw that needs it, even when both functions are bundled. PE32 therefore appends each pipeline it makes to `pipelines.cache` in the app's data folder, and keeps recipes for shaders the library lacked in `learn/d3d9` there. The next launch prepares them on background threads (`d3d: N of M pipelines ready`). Something met for the first time ever can still hitch once. Both survive app updates and can be deleted safely.
 
-Every five seconds the log gives the frame rate, the number of frames over 50 ms, and what the worst frame spent its time on: shaders, pipelines, texture uploads, waits for the GPU and screen, or other (game code, file reads and draw calls).
+Every five seconds the log gives the frame rate, the number of frames over 50 ms, and what the worst frame spent its time on: shaders, pipelines, texture and buffer uploads, waits for the GPU and screen, encoding draws, or other (game code and file reads).
+
+A draw sets only the state that differs from what its encoder already has, and sends only the shader constants the function can read. `tests/ios/draw_state.m` compares the pictures with and without that shortcut; `draw_state time` measures the CPU cost of 4,000 draws. Unlock copies the locked range of dynamic and managed buffers, and the whole buffer otherwise. On devices the GPU applies the base vertex; only the simulator rewrites indices.
 
 To expand coverage, run the relevant scene on the Mac, rebuild the library and build the app again. Keep game data, recipes, Metal libraries, provisioning files and exported apps outside version control.
 
@@ -150,6 +152,9 @@ the last input may need a first D-pad or stick movement.
   after the last release. Touches between controls go straight to the game,
   including the first tap that wakes the pad. Turn off **Show controls** to
   use the entire canvas for pointer input. The gear remains accessible.
+- **FPS counter** shows the frames the game presented through Direct3D 9, 11 or
+  12, updated twice a second. It stays when the pad fades. It shows a dash for
+  games that draw another way. **Haptics** taps when a button goes down.
 - **Input log** shows the player-one read count, packet number, recent
   buttons and stick axes. Changes read by the game also go to stderr in the
   session log when diagnostics are enabled. Input logging is off by default.
@@ -159,7 +164,8 @@ the last input may need a first D-pad or stick movement.
   virtual stick takes over its corresponding axis pair until centered.
 
 Run `python3 -m unittest discover -s tests/ios` to check sampling and packet
-behavior. With an arm64 simulator booted, run `tests/ios/touch_ui.sh <UDID>`
+behavior. This also runs the UIKit checks on the Mac (`tests/ios/touch_ui.sh mac`).
+With an arm64 simulator booted, run `tests/ios/touch_ui.sh <UDID>`
 to exercise UIKit hit testing, control tracking and simultaneous inputs. The
 standalone probe dispatches the registered actions itself because it runs
 without UIApplication. Also test a real game to verify system event delivery.

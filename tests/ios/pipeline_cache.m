@@ -10,6 +10,7 @@ uint8_t *pe2_mem;
 device *g_dev;
 void begin_pass(device *d) { (void)d; }
 uint64_t pe2_frame_no(void) { return 0; }
+float f_of(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 
 #define SRC(r) (0x80E40000u | (r) << 28)
 static uint32_t VS[] = {0xFFFE0300, 0x0200001F, 0x80000000, 0x900F0000,   /* dcl_position v0 */

@@ -1249,7 +1249,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
             continue
         flags = "-fno-objc-arc -w" if f in MRC_FILES else "-w"
         if f in ("d3d9_device.m", "d3d9_draw.m", "d3d9_shader.c", "d3d9_ff.c"):
-            flags += " -DDAISY_IOS_D3D9"
+            flags += " -O2 -DDAISY_IOS_D3D9"
         if f in ("dsound.c",):
             flags += " -O2"
         sources.append((os.path.join(rt_dir, f), flags))

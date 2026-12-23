@@ -105,6 +105,8 @@ static NSURL *prepareWritableDataDir(NSError **error) {
 
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
+/* A thumb on a stick near an edge plays the game: iOS takes a second swipe there for its own gestures. */
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
 
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     w64_ios_handle_presses(presses, YES);

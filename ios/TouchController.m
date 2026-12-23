@@ -1,6 +1,7 @@
 // UIKit owns the controls. Only the small value snapshot crosses to guest threads.
 #import <UIKit/UIKit.h>
 #import <os/lock.h>
+#include <stdatomic.h>
 #import "TouchController.h"
 #import "TouchState.h"
 #ifdef DAISY_IOS_DIAGNOSTICS
@@ -13,6 +14,9 @@ static NSString *const ready = @"DaisyTouchReady";
 static BOOL logging;
 static xpad recent;
 static double recentTime;
+
+static _Atomic uint64_t framesShown;
+void daisy_frame_shown(void) { atomic_fetch_add_explicit(&framesShown, 1, memory_order_relaxed); }
 
 uint32_t daisy_touch_poll(xpad physical, uint32_t *packet, xpad *out) {
     if (!out) return 0; // capability and vibration queries must not consume taps
@@ -50,6 +54,14 @@ static void disc(CGRect r, UIColor *fill, UIColor *edge, CGFloat width) {
     path.lineWidth = width;
     [edge setStroke]; [path stroke];
 }
+static BOOL haptics;
+static void tap(CGFloat strength) {
+    static UIImpactFeedbackGenerator *motor;
+    if (!haptics || !UIApplication.sharedApplication) return;
+    if (!motor) motor = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [motor impactOccurredWithIntensity:strength];
+    [motor prepare];
+}
 static UIImage *symbol(NSString *name, CGFloat size) {
     return [UIImage systemImageNamed:name withConfiguration:
         [UIImageSymbolConfiguration configurationWithPointSize:size weight:UIImageSymbolWeightSemibold]];
@@ -73,9 +85,50 @@ static const uint16_t masks[] = {
 @property BOOL down;
 @property double lastTap;
 @property BOOL flash;
+@property(nonatomic) UIImageView *thumb;   // sticks: moved, not redrawn, while a finger drags
 @end
 
+// How far the thumb moves, and its size, as parts of the ring's radius. It may cross the rim, so it is a view of its
+// own: drawn inside the ring's view it was cut off at the edge.
+static const CGFloat travel = .56, thumbSize = .5;
+
 @implementation DaisyKey
+- (CGFloat)ring { return MIN(self.bounds.size.width,self.bounds.size.height)/2 - 5; }
+- (void)drawThumb {
+    CGFloat r = [self ring]*thumbSize, side = 2*r+16;
+    if (_part > Right || r <= 0) return;
+    if (!_thumb) { _thumb = [UIImageView new]; [self addSubview:_thumb]; }
+    UIColor *edge = _down ? accent() : ink(0xffffff,.9);
+    BOOL pressed = _bits != 0;
+    UIGraphicsImageRenderer *draw = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side,side)];
+    _thumb.image = [draw imageWithActions:^(UIGraphicsImageRendererContext *c) {
+        CGContextRef ctx = c.CGContext;
+        CGFloat m = side/2;
+        CGContextSaveGState(ctx);
+        CGContextSetShadowWithColor(ctx, CGSizeMake(0,2), 5, ink(0,.6).CGColor);
+        disc(box(m,m,2*r,2*r), ink(pressed ? 0x13866f : 0x485362,1), UIColor.clearColor, 0);
+        CGContextRestoreGState(ctx);
+        disc(box(m,m,2*r-1.5,2*r-1.5), UIColor.clearColor, edge, 1.5);
+        disc(box(m,m,r*1.56,r*1.56), ink(0x101822,.38), ink(0xffffff,.2), 1);
+    }];
+    _thumb.bounds = CGRectMake(0,0,side,side);
+    [self moveThumb];
+}
+- (void)moveThumb {
+    CGFloat r = [self ring]*travel;
+    _thumb.center = CGPointMake(CGRectGetMidX(self.bounds)+_offset.x*r, CGRectGetMidY(self.bounds)+_offset.y*r);
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (_part <= Right && _thumb.bounds.size.width != 2*[self ring]*thumbSize+16) [self drawThumb];
+}
+// Round targets, a little larger than they look for the controls a thumb rests on. The corners stay with the game.
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    CGFloat x = point.x-CGRectGetMidX(self.bounds), y = point.y-CGRectGetMidY(self.bounds);
+    if (_part <= Cross) return hypot(x,y) <= self.bounds.size.width/2 + 12;
+    if (_part <= YKey) return hypot(x,y) <= self.bounds.size.width*.57;
+    return [super pointInside:point withEvent:event];
+}
 - (void)drawRect:(CGRect)rect {
     CGFloat x = self.bounds.size.width/2, y = self.bounds.size.height/2;
     BOOL stick = _part <= Right, face = _part >= AKey && _part <= YKey;
@@ -106,11 +159,6 @@ static const uint16_t masks[] = {
             mark.lineWidth = i%8 ? 1 : 2;
             [rim setStroke]; [mark stroke];
         }
-        CGFloat u=x+_offset.x*r*.64, v=y+_offset.y*r*.64;
-        disc(box(u,v,r*1.06,r*1.06), ink(_bits ? 0x13866f : 0x485362,1), light, 1.5);
-        disc(box(u,v,r*.86,r*.86), ink(0x101822,.35), ink(0xffffff,.22), 1);
-        for (int i=-1; i<=1; i++) for (int j=-1; j<=1; j++)
-            disc(box(u+i*5,v+j*5,2,2),rim,UIColor.clearColor,0);
     } else if (_part == Cross) {
         CGContextSaveGState(ctx);
         CGContextTranslateCTM(ctx,x,y);
@@ -124,7 +172,7 @@ static const uint16_t masks[] = {
             [arrow addLineToPoint:CGPointMake(0,-r*.64)];
             [arrow addLineToPoint:CGPointMake(r*.115,-r*.52)];
             arrow.lineWidth=2.6; arrow.lineJoinStyle=kCGLineJoinRound; arrow.lineCapStyle=kCGLineCapRound;
-            [(active ? fill : light) setStroke]; [arrow stroke];
+            [(active ? fill : ink(0xffffff,.96)) setStroke]; [arrow stroke];
             CGContextRotateCTM(ctx,M_PI_2);
         }
         CGContextRestoreGState(ctx);
@@ -144,6 +192,7 @@ static const uint16_t masks[] = {
     CGFloat r = self.bounds.size.width/2 - 5;
     double x = (pt.x-CGRectGetMidX(self.bounds))/r, y = (pt.y-CGRectGetMidY(self.bounds))/r;
     double length = hypot(x,y);
+    uint16_t before = _bits;
     if (_part == Cross) {
         _bits = 0;
         if (length > .17) {
@@ -152,8 +201,12 @@ static const uint16_t masks[] = {
         }
     } else if (_part <= Right) {
         _offset = CGPointMake(x/MAX(.64,length),y/MAX(.64,length));
+        [self moveThumb];
     }
-    [self setNeedsDisplay];
+    if (_part == Cross && _bits != before) {
+        [self setNeedsDisplay];
+        if (_bits & ~before) tap(.45);
+    }
     [self sendActionsForControlEvents:UIControlEventValueChanged];
 }
 - (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
@@ -167,16 +220,30 @@ static const uint16_t masks[] = {
             if (self.lastTap == time) { self.flash = NO; [self setNeedsDisplay]; }
         });
     }
+    if (_part > Cross || _bits) tap(.7);       // a button, or a stick's L3 or R3
+    [self setNeedsDisplay];
+    [self drawThumb];
     [self track:touch];
+    [self press:YES];
     return YES;
 }
 - (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
     if (_down && _part <= Cross) [self track:touch];
     return _down;
 }
+- (void)press:(BOOL)in {
+    if (_part <= Cross) return;
+    [UIView animateWithDuration:in ? .05 : .16 delay:0
+                        options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{ self.transform = in ? CGAffineTransformMakeScale(.92,.92) : CGAffineTransformIdentity; } completion:nil];
+}
 - (void)releaseKey {
+    BOOL was = _down;
     _down = NO; _bits = 0; _offset = CGPointZero;
     [self setNeedsDisplay];
+    if (!was) return;
+    [self press:NO];
+    [self drawThumb];
 }
 - (void)endTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
     [self releaseKey];
@@ -190,7 +257,8 @@ static const uint16_t masks[] = {
 @end
 
 static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAuto",
-    *const opacityKey = @"DaisyPadOpacity", *const traceKey = @"DaisyPadTrace";
+    *const opacityKey = @"DaisyPadOpacity", *const traceKey = @"DaisyPadTrace",
+    *const fpsKey = @"DaisyPadFPS", *const hapticKey = @"DaisyPadHaptics";
 
 @interface DaisyTouchPad : UIView
 @end
@@ -199,12 +267,14 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     DaisyKey *_keys[Count];
     UIView *_controls, *_card;
     UIButton *_gear, *_shade;
-    UILabel *_status, *_percent;
-    UISwitch *_show, *_autoHide, *_debug;
+    UILabel *_status, *_percent, *_fps;
+    UISwitch *_show, *_autoHide, *_debug, *_counter, *_haptics;
     UISlider *_opacity;
     BOOL _asleep;
     CGRect _safe;
-    NSTimer *_timer;
+    NSTimer *_timer, *_fpsTimer;
+    uint64_t _framesBefore;
+    double _framesTime;
 }
 
 - (UILabel *)label:(NSString *)text y:(CGFloat)y size:(CGFloat)size {
@@ -244,7 +314,7 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     [_shade addTarget:self action:@selector(menu) forControlEvents:UIControlEventTouchUpInside];
     _shade.hidden = YES;
     [self addSubview:_shade];
-    _card = [[UIView alloc] initWithFrame:CGRectMake(0,0,308,292)];
+    _card = [[UIView alloc] initWithFrame:CGRectMake(0,0,308,344)];
     _card.hidden = YES;
     _card.accessibilityViewIsModal = YES;
     _card.backgroundColor = ink(0x101722,.97);
@@ -267,30 +337,32 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     [_card addSubview:share];
 #endif
     [self label:@"Touch controller" y:14 size:20].font = [UIFont boldSystemFontOfSize:20];
-    _show = [self toggle:@"Show controls" key:showKey y:58];
-    _autoHide = [self toggle:@"Auto-hide after 10s" key:autoKey y:102];
-    _debug = [self toggle:@"Input log" key:traceKey y:146];
-    [self label:@"Opacity" y:188 size:16];
-    _percent = [self label:@"" y:188 size:15];
-    _percent.frame = CGRectMake(222,188,66,32);
+    _show = [self toggle:@"Show controls" key:showKey y:54];
+    _autoHide = [self toggle:@"Auto-hide after 10s" key:autoKey y:94];
+    _haptics = [self toggle:@"Haptics" key:hapticKey y:134];
+    _counter = [self toggle:@"FPS counter" key:fpsKey y:174];
+    _debug = [self toggle:@"Input log" key:traceKey y:214];
+    [self label:@"Opacity" y:252 size:16];
+    _percent = [self label:@"" y:252 size:15];
+    _percent.frame = CGRectMake(222,252,66,32);
     _percent.textAlignment = NSTextAlignmentRight;
     _percent.textColor = accent();
-    _opacity = [[UISlider alloc] initWithFrame:CGRectMake(18,218,272,30)];
+    _opacity = [[UISlider alloc] initWithFrame:CGRectMake(18,280,272,30)];
     _opacity.accessibilityLabel = @"Controller opacity";
     _opacity.minimumValue = .25;
     _opacity.minimumTrackTintColor = accent();
     _opacity.value = [NSUserDefaults.standardUserDefaults floatForKey:opacityKey];
     [_opacity addTarget:self action:@selector(changed) forControlEvents:UIControlEventValueChanged];
     [_card addSubview:_opacity];
-    UILabel *hint = [self label:@"Double-tap a stick for L3 or R3" y:250 size:13];
-    hint.frame = CGRectMake(20,250,270,30);
+    UILabel *hint = [self label:@"Double-tap a stick for L3 or R3" y:310 size:13];
+    hint.frame = CGRectMake(20,310,270,26);
     hint.textColor = ink(0xc6d1e0,1);
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [NSUserDefaults.standardUserDefaults registerDefaults:@{showKey:@YES,autoKey:@YES,opacityKey:@.84}];
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{showKey:@YES,autoKey:@YES,opacityKey:@.84,hapticKey:@YES}];
     _controls = [UIView new];
     [self addSubview:_controls];
     for (int i=0; i<Count; i++) {
@@ -322,6 +394,13 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     _status.textAlignment = NSTextAlignmentCenter;
     _status.numberOfLines = 2;
     [self addSubview:_status];
+    _fps = [UILabel new];
+    _fps.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
+    _fps.layer.cornerRadius = 11;
+    _fps.clipsToBounds = YES;
+    _fps.backgroundColor = ink(0x071018,.72);
+    _fps.textAlignment = NSTextAlignmentCenter;
+    [self addSubview:_fps];
     [self buildMenu];
     self.hidden = YES;
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
@@ -378,6 +457,9 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     _keys[Start].frame = box(center+54,top,54,46);
     _gear.frame = box(center,top,44,44);
     _status.frame = box(center,row+52,MIN(340,w),41);
+    _fps.frame = box(center-116,top,62,22);
+    CGFloat fit = MIN(1,MIN(h/(_card.bounds.size.height+8),w/(_card.bounds.size.width+8)));
+    _card.transform = CGAffineTransformMakeScale(fit,fit);
     _card.center = CGPointMake(center,CGRectGetMidY(area));
 }
 
@@ -411,11 +493,21 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     _status.text = [NSString stringWithFormat:@"P1  ·  %llu reads   #%u   %@\nL %6d %6d     R %6d %6d",
                     s.reads,s.packet,last,s.last.lx,s.last.ly,s.last.rx,s.last.ry];
 }
+- (void)updateFPS {
+    uint64_t frames = atomic_load_explicit(&framesShown, memory_order_relaxed);
+    double now = CACurrentMediaTime(), rate = _framesTime ? (frames-_framesBefore)/(now-_framesTime) : 0;
+    _framesBefore = frames; _framesTime = now;
+    _fps.text = frames ? [NSString stringWithFormat:@"%.0f fps",rate] : @"– fps";   // not every renderer counts
+    _fps.textColor = rate >= 27 ? accent() : rate >= 18 ? ink(0xffd463,1) : ink(0xff807d,1);
+}
 - (void)changed {
     NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
     [prefs setBool:_show.on forKey:showKey];
     [prefs setBool:_autoHide.on forKey:autoKey];
     [prefs setBool:_debug.on forKey:traceKey];
+    [prefs setBool:_counter.on forKey:fpsKey];
+    [prefs setBool:_haptics.on forKey:hapticKey];
+    haptics = _haptics.on;
     [prefs setFloat:_opacity.value forKey:opacityKey];
     _autoHide.enabled = _opacity.enabled = _show.on;
     _percent.text = [NSString stringWithFormat:@"%.0f%%",_opacity.value*100];
@@ -425,6 +517,15 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     if (!logging) recentTime = 0;
     os_unfair_lock_unlock(&padLock);
     _status.hidden = !_debug.on;
+    _fps.hidden = !_counter.on;
+    if (_counter.on && !_fpsTimer) {
+        _framesTime = 0;
+        [self updateFPS];
+        __weak typeof(self) weak = self;
+        _fpsTimer = [NSTimer scheduledTimerWithTimeInterval:.5 repeats:YES block:^(NSTimer *t) { [weak updateFPS]; }];
+    } else if (!_counter.on) {
+        [_fpsTimer invalidate]; _fpsTimer = nil;
+    }
     if (_debug.on && !_timer) {
         __weak typeof(self) weak = self;
         _timer = [NSTimer scheduledTimerWithTimeInterval:.15 repeats:YES block:^(NSTimer *t) {
@@ -434,7 +535,7 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
         [_timer invalidate]; _timer = nil;
     }
 }
-- (void)dealloc { [_timer invalidate]; }
+- (void)dealloc { [_timer invalidate]; [_fpsTimer invalidate]; }
 
 - (void)menu {
     [self reset];

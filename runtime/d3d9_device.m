@@ -457,19 +457,19 @@ static void dump_frame(device *d, uint64_t n) {
 static uint64_t g_total_frames;
 uint64_t pe2_frame_no(void) { return g_total_frames; }
 /* A steady frame rate hides single late frames, so each 5 second report also says how many took over 50 ms, and what
-   the worst one spent its time on: making shaders and pipelines, uploading textures, or waiting for the GPU and
-   screen. "other" is the game's own code, its file reads and the draw calls. */
-static double g_last, g_worst; static int g_late; static uint32_t g_pipes; static double g_part[4];
+   the worst one spent its time on: making shaders and pipelines, uploading textures and buffers, waiting for the
+   GPU and screen, or encoding draws. "other" is the game's own code and its file reads. */
+static double g_last, g_worst; static int g_late; static uint32_t g_pipes; static double g_part[5];
 static void frame_time(device *d, double now) {
     double t = g_last ? now - g_last : 0; g_last = now;
     if (t > 0.05) g_late++;
-    if (t > g_worst) { g_worst = t; g_part[0] = d->t_shader; g_part[1] = d->t_pipe; g_part[2] = d->t_upload; g_part[3] = d->t_wait; }
-    g_pipes += d->n_pipe; d->n_pipe = 0; d->t_shader = d->t_pipe = d->t_upload = d->t_wait = 0;
+    if (t > g_worst) { g_worst = t; g_part[0] = d->t_shader; g_part[1] = d->t_pipe; g_part[2] = d->t_upload; g_part[3] = d->t_wait; g_part[4] = d->t_draw; }
+    g_pipes += d->n_pipe; d->n_pipe = 0; d->t_shader = d->t_pipe = d->t_upload = d->t_wait = d->t_draw = 0;
 }
 static void frame_report(void) {
-    double o = g_worst; for (int i = 0; i < 4; i++) o -= g_part[i];
-    fprintf(stderr, "d3d: %d late frames, %u new pipelines, worst %.0f ms: shaders %.0f, pipelines %.0f, uploads %.0f, waits %.0f, other %.0f\n",
-            g_late, g_pipes, 1e3 * g_worst, 1e3 * g_part[0], 1e3 * g_part[1], 1e3 * g_part[2], 1e3 * g_part[3], 1e3 * o);
+    double o = g_worst; for (int i = 0; i < 5; i++) o -= g_part[i];
+    fprintf(stderr, "d3d: %d late frames, %u new pipelines, worst %.0f ms: shaders %.0f, pipelines %.0f, uploads %.0f, waits %.0f, draws %.0f, other %.0f\n",
+            g_late, g_pipes, 1e3 * g_worst, 1e3 * g_part[0], 1e3 * g_part[1], 1e3 * g_part[2], 1e3 * g_part[3], 1e3 * g_part[4], 1e3 * o);
     g_worst = 0; g_late = 0; g_pipes = 0;
 }
 static uint32_t present(device *d) {
@@ -510,6 +510,9 @@ static uint32_t present(device *d) {
         d->t_wait += CACurrentMediaTime() - w2;
         cmd_begin(d);
         g_frames++;
+#ifdef DAISY_TOUCH_CONTROLLER
+        extern void daisy_frame_shown(void); daisy_frame_shown();
+#endif
         double now = CACurrentMediaTime();
         if (!g_t0) g_t0 = now;
         frame_time(d, now);
@@ -629,7 +632,7 @@ COM(D3DSurface, UnlockRect, 1) { @autoreleasepool { res *s = R(a[0]); if (!(s->l
 COM(D3DSurface, GetDC, 2) { *(uint32_t *)P(a[1]) = 0x00060001; return 0; }
 COM(D3DSurface, ReleaseDC, 2) { return 0; }
 
-static uint32_t buf_lock(res *b, uint32_t off, gp pp, uint32_t flags) {
+static uint32_t buf_lock(res *b, uint32_t off, uint32_t len, gp pp, uint32_t flags) {
     device *d = g_dev;
     if (flags & 0x2000) {
         if (b->bk->last_use > atomic_load(&d->done)) { backing *nb = bk_new(d, b->size); if (nb) { bk_retire(d, b->bk); b->bk = nb; } }
@@ -637,19 +640,33 @@ static uint32_t buf_lock(res *b, uint32_t off, gp pp, uint32_t flags) {
         if (b->bk->last_use > atomic_load(&d->done)) wait_for(d, b->bk->last_use);
     }
     b->locked_off = flags;
+#ifdef DAISY_IOS_D3D9
+    if (!(flags & 0x10)) {
+        /* Only dynamic and managed buffers promise that writes stay in the locked range. A length of 0 is the rest. */
+        uint32_t lo = off < b->size ? off : b->size, hi = !len || len > b->size - lo ? b->size : lo + len;
+        if (!(b->usage & 0x200) && b->pool != 1) { lo = 0; hi = b->size; }
+        if (!b->locks || lo < b->lock_lo) b->lock_lo = lo;
+        if (!b->locks || hi > b->lock_hi) b->lock_hi = hi;
+        b->locks = 1;
+    }
+#endif
     PUTPTR(pp, b->bk->mem + off);
     return D3D_OK;
 }
 static uint32_t buf_unlock(res *b) {
 #ifdef DAISY_IOS_D3D9
-    if (!(b->locked_off & 0x10)) memcpy(b->bk->buf.contents, b->bk->mem, b->size);
+    if (b->locks) {
+        double t0 = CACurrentMediaTime();
+        memcpy((uint8_t *)b->bk->buf.contents + b->lock_lo, b->bk->mem + b->lock_lo, b->lock_hi - b->lock_lo); b->locks = 0;
+        g_dev->t_upload += CACurrentMediaTime() - t0;
+    }
 #endif
     return D3D_OK;
 }
-COM(D3DVB, Lock, 5) { return buf_lock(R(a[0]), a[1], a[3], a[4]); }
+COM(D3DVB, Lock, 5) { return buf_lock(R(a[0]), a[1], a[2], a[3], a[4]); }
 COM(D3DVB, Unlock, 1) { return buf_unlock(R(a[0])); }
 COM(D3DVB, GetDesc, 2) { res *b = R(a[0]); uint32_t *o = P(a[1]); o[0] = 0; o[1] = 6; o[2] = b->usage; o[3] = b->pool; o[4] = b->size; o[5] = b->fvf; return 0; }
-COM(D3DIB, Lock, 5) { return buf_lock(R(a[0]), a[1], a[3], a[4]); }
+COM(D3DIB, Lock, 5) { return buf_lock(R(a[0]), a[1], a[2], a[3], a[4]); }
 COM(D3DIB, Unlock, 1) { return buf_unlock(R(a[0])); }
 COM(D3DIB, GetDesc, 2) { res *b = R(a[0]); uint32_t *o = P(a[1]); o[0] = b->fmt; o[1] = 7; o[2] = b->usage; o[3] = b->pool; o[4] = b->size; return 0; }
 
@@ -746,7 +763,7 @@ void begin_pass(device *d) {
         }
     }
     d->clear_flags = 0;
-    d->enc = [[d->cmd renderCommandEncoderWithDescriptor:rp] retain];
+    d->enc = [[d->cmd renderCommandEncoderWithDescriptor:rp] retain]; d->enc_serial++;
 }
 COM(IDirect3DDevice9, Clear, 7) {
     @autoreleasepool { DEV;

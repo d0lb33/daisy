@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -16,8 +17,7 @@ class PipelineCacheTest(unittest.TestCase):
         subprocess.run(["clang", "-w", "-g", "-fno-objc-arc", "-fsanitize=address,undefined", "-DDAISY_IOS_D3D9",
                         "-I", ROOT / "runtime", "-o", cls.exe, ROOT / "tests/ios/pipeline_cache.m",
                         ROOT / "runtime/d3d9_shader.c", ROOT / "runtime/d3d9_ff.c",
-                        "-framework", "Foundation", "-framework", "Metal", "-framework", "QuartzCore",
-                        "-Wl,-undefined,dynamic_lookup"], check=True)
+                        "-framework", "Foundation", "-framework", "Metal", "-framework", "QuartzCore"], check=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -50,6 +50,26 @@ class PipelineCacheTest(unittest.TestCase):
             for recipe in (Path(root) / "learn/d3d9").glob("*.recipe"):
                 recipe.write_bytes(recipe.read_bytes()[:-8])
             self.assertIn("0 of 4 pipelines ready", self.play(root, "damaged"))
+
+
+@unittest.skipUnless(sys.platform == "darwin", "needs Metal")
+class DrawTest(unittest.TestCase):
+    def run_fixture(self, name, sources, *args):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / name
+            subprocess.run(["clang", "-w", "-g", "-O1", "-fno-objc-arc", "-fsanitize=address,undefined", "-DDAISY_IOS_D3D9",
+                            "-I", ROOT / "runtime", "-o", exe, ROOT / f"tests/ios/{name}.m",
+                            *(ROOT / "runtime" / s for s in sources), "-framework", "Foundation", "-framework", "Metal",
+                            "-framework", "QuartzCore", "-Wl,-undefined,dynamic_lookup"], check=True)
+            r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=120,
+                               env={**os.environ, "MTL_DEBUG_LAYER": "1"})
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_unchanged_state_can_be_left_out(self):
+        self.run_fixture("draw_state", ["d3d9_shader.c", "d3d9_ff.c"], "check", "100")
+
+    def test_unlock_copies_what_was_locked(self):
+        self.run_fixture("buffer_lock", ["d3d9_shader.c", "d3d9_ff.c"])
 
 
 if __name__ == "__main__":

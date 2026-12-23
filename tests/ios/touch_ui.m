@@ -1,4 +1,4 @@
-// Run with tests/ios/touch_ui.sh <booted simulator UDID>.
+// Run with tests/ios/touch_ui.sh <booted simulator UDID>, or touch_ui.sh mac to use Mac Catalyst instead.
 // Call UIKit's public tracking methods with local sample points to exercise
 // the real control-to-XInput path without a guest binary or a paired gamepad.
 #import "../../ios/TouchController.m"
@@ -53,6 +53,12 @@ int main(void) {
             assert([control beginTrackingWithTouch:(id)touch withEvent:nil]);
             dispatchInput(hud, control, UIControlEventValueChanged);
             xpad p = readPad();
+            if (key.part <= Right) {                     // the thumb follows, and nothing around it cuts it off
+                assert(key.thumb.image && key.thumb.center.y < y);
+                assert(!key.clipsToBounds && !group.clipsToBounds && !hud.clipsToBounds);
+                CGRect thumb = [hud convertRect:key.thumb.frame fromView:key];
+                assert(CGRectContainsRect(hud.bounds, thumb));
+            }
             switch (key.part) {
                 case Left: assert(p.ly == 32767); break;
                 case Right: assert(p.ry == 32767); break;
@@ -89,6 +95,16 @@ int main(void) {
                 assert([hud hitTest:key.center withEvent:nil] == key);
             }
         }
+        UILabel *fps = [hud valueForKey:@"_fps"];
+        assert(fps.hidden);
+        [[hud valueForKey:@"_counter"] setOn:YES]; [hud changed];
+        assert(!fps.hidden && [fps.text isEqual:@"– fps"]);
+        for (int i=0; i<60; i++) daisy_frame_shown();
+        usleep(500000);
+        [hud updateFPS];
+        assert(fps.text.intValue > 60 && fps.text.intValue <= 120);
+        [[hud valueForKey:@"_counter"] setOn:NO]; [hud changed];
+        assert(fps.hidden);
         [hud sleepPad];
         assert(![hud hitTest:gap withEvent:nil]);
         assert(![hud hitTest:group.subviews[AKey].center withEvent:nil]);

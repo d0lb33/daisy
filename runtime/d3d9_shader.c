@@ -761,6 +761,7 @@ int shader_info(const uint32_t *tok, size_t ntok, shader_info_t *info, char *err
         for (int i = 0; i < n && info->link.n < 32; i++) { info->link.usage[info->link.n] = (uint8_t)outs[i].usage; info->link.index[info->link.n++] = (uint8_t)outs[i].index; }
     }
     info->max_const = p.max_const;
+    info->nconst = p.uses_rel_c || p.max_const > 251 ? 256 : p.max_const + 5;   /* a matrix operand names the first of up to 4 rows */
     free(p.ins);
     return 0;
 }

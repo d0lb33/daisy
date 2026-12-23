@@ -3,6 +3,15 @@ set -eu
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -f "$tmp/probe" "$tmp/logprobe" "$tmp/Current.log" "$tmp/Previous.log"; rmdir "$tmp"' EXIT
+if [ "${1:-}" = mac ]; then      # the same UIKit checks as a Mac Catalyst tool, with no simulator
+    sdk=$(xcrun --sdk macosx --show-sdk-path)
+    xcrun --sdk macosx clang -target arm64-apple-ios18.0-macabi -isystem "$sdk/System/iOSSupport/usr/include" \
+        -iframework "$sdk/System/iOSSupport/System/Library/Frameworks" -fobjc-arc \
+        -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
+        -Wall -Werror -DDAISY_IOS_DIAGNOSTICS=1 touch_ui.m ../../ios/Diagnostics.m -o "$tmp/probe"
+    "$tmp/probe"
+    exit
+fi
 compile_probe() {
     xcrun --sdk iphonesimulator clang -target arm64-apple-ios18.0-simulator \
         -fobjc-arc -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
