@@ -347,13 +347,21 @@ static id<MTLSamplerState> sampler(device *d, const uint32_t *ss, int levels) {
 
 /* ---------------- transient data ---------------- */
 static uint32_t ring_alloc(device *d, uint32_t size, uint32_t align, void **ptr, id<MTLBuffer> *buf) {
-    uint32_t off = (d->ring_off + align - 1) & ~(align - 1);
-    if (off + size > d->ring[d->ring_idx].length) {
-        /* this frame's ring is full: finish the frame's work so far and start the ring over */
-        enc_end(d); cmd_commit(d, 1); cmd_begin(d); off = 0;
+    uint64_t off = ((uint64_t)d->ring_off + align - 1) & ~(uint64_t)(align - 1);
+    id<MTLBuffer> page = d->ring[d->ring_idx];
+    if (off + size > page.length || off + size > UINT32_MAX) {
+        /* A draw is already encoding. Committing here invalidates its encoder.
+           Metal commandBuffer retains all previously bound buffers until complete. */
+        NSUInteger capacity = MAX(page.length, (NSUInteger)size);
+        id<MTLBuffer> next = [d->dev newBufferWithLength:capacity options:MTLResourceStorageModeShared];
+        if (!next) { *ptr = NULL; *buf = nil; return 0; }
+        d->ring[d->ring_idx] = next;
+        [page release];
+        page = next;
+        off = 0;
     }
-    d->ring_off = off + size;
-    *ptr = (uint8_t *)d->ring[d->ring_idx].contents + off; *buf = d->ring[d->ring_idx];
+    d->ring_off = (uint32_t)(off + size);
+    *ptr = (uint8_t *)page.contents + off; *buf = page;
     return off;
 }
 
@@ -558,6 +566,7 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
         if (up_vb) {
             uint32_t span = indexed ? (min_index + num_verts) * up_stride : nv * up_stride;
             void *dst; id<MTLBuffer> rb; uint32_t off = ring_alloc(d, span ? span : 4, 16, &dst, &rb);
+            if (!dst) return D3D_OK;
             memcpy(dst, up_vb, span);
             [e setVertexBuffer:rb offset:off atIndex:16];
         } else {
@@ -603,6 +612,7 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
         if (prim == 6) {
             /* triangle fans become lists */
             uint32_t tris = count, *idx; id<MTLBuffer> rb; uint32_t off = ring_alloc(d, tris * 12, 4, (void **)&idx, &rb);
+            if (!idx) return D3D_OK;
             const uint8_t *src = 0; int i16 = 1;
             if (indexed) {
                 if (up_ib) { src = up_ib; i16 = up_ifmt == 101; }
@@ -625,12 +635,12 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
         }
         id<MTLBuffer> ibuf; uint32_t ioff; int i16;
         if (up_ib) {
-            i16 = up_ifmt == 101; void *dst; ioff = ring_alloc(d, nv * (i16 ? 2 : 4), 4, &dst, &ibuf); memcpy(dst, up_ib, nv * (i16 ? 2 : 4));
+            i16 = up_ifmt == 101; void *dst; ioff = ring_alloc(d, nv * (i16 ? 2 : 4), 4, &dst, &ibuf); if (!dst) return D3D_OK; memcpy(dst, up_ib, nv * (i16 ? 2 : 4));
         } else {
             res *ib = R(s->indices); if (!ib) return D3D_OK;
             i16 = ib->fmt == 101; ib->bk->last_use = d->submit;
             ibuf = ib->bk->buf; ioff = start * (i16 ? 2 : 4);
-            if (ioff & 3) { void *dst; ioff = ring_alloc(d, nv * 2, 4, &dst, &ibuf); memcpy(dst, ib->bk->mem + start * 2, nv * 2); }
+            if (ioff & 3) { void *dst; ioff = ring_alloc(d, nv * 2, 4, &dst, &ibuf); if (!dst) return D3D_OK; memcpy(dst, ib->bk->mem + start * 2, nv * 2); }
         }
         [e drawIndexedPrimitives:mp indexCount:nv indexType:i16 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32 indexBuffer:ibuf indexBufferOffset:ioff
                    instanceCount:inst baseVertex:up_ib ? 0 : base baseInstance:0];
