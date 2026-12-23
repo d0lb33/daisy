@@ -380,7 +380,9 @@ class Lifter:
             # MMX and 3DNow! (32-bit programs: the Windows route and Linux i386 share this)
             if m in THREEDNOW: raise Unlifted(f'3DNow! {m}')
             if m in ('emms', 'femms'): return [], False   # the mm registers are kept apart from x87: nothing to free
-            if any(self.is_mm(op) for op in i.operands): return self.mmx(i, list(i.operands)), False
+            # The m64 forms of these conversions have no explicit mm register.
+            if m in ('cvtpi2ps', 'cvtpi2pd') or any(self.is_mm(op) for op in ops):
+                return self.mmx(i, list(ops)), False
         W, SP, CX = self.W, self.SP, self.CX
         # control flow
         if m in JCC or m in ('jecxz', 'jrcxz') or m in LOOPS:
