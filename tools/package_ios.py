@@ -11,6 +11,9 @@ import sys
 import tempfile
 import zipfile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import game_data  # noqa: E402
+
 
 def require(condition, message):
     if not condition:
@@ -57,7 +60,12 @@ def main():
             "Use the unsigned Release-iphoneos product")
     sig = subprocess.run(["codesign", "-d", exe], capture_output=True, text=True)
     require(sig.returncode and "not signed at all" in sig.stderr, "Cannot confirm an unsigned binary")
-    require(inventory(game) == inventory(app / "data"), "Staged and bundled data names or sizes differ")
+    listed = app / game_data.MANIFEST
+    if listed.exists():
+        require(not (app / "data").exists(), "The app both lists and bundles game files. Build in a fresh directory")
+        game_data.check_manifest(listed, game)
+    else:
+        require(inventory(game) == inventory(app / "data"), "Staged and bundled data names or sizes differ")
     files = inventory(app)
     if args.symbols:
         dsym = Path(str(app) + ".dSYM")
@@ -82,7 +90,9 @@ def main():
                 if path.is_dir():
                     z.mkdir(name + "/", mode=0o755)
                 else:
-                    method = zipfile.ZIP_STORED if path.stat().st_size > (16 << 20) else zipfile.ZIP_DEFLATED
+                    # Large game archives do not shrink. Translated code shrinks to about a third.
+                    stored = path != exe and path.stat().st_size > (16 << 20)
+                    method = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
                     z.write(path, name, compress_type=method, compresslevel=1)
         with zipfile.ZipFile(part) as z:
             require(len(z.namelist()) == len(set(z.namelist())), "Duplicate archive entry")

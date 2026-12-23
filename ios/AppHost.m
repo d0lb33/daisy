@@ -2,7 +2,8 @@
  *
  * Lifecycle:
  *  1. Initializes the 4 GB ARM64 guest window (pe2_arm64_init_window) on startup.
- *  2. Brings Application Support/<AppName>/data up to date with the bundled `data/` (ios/seed_data.m).
+ *  2. Brings Application Support/<AppName>/data up to date with the bundled `data/` (ios/seed_data.m), or, for an app
+ *     built with --external-data, asks once for a zip or folder of game files (ios/ImportUI.m).
  *  3. Starts optional Steam verification / Keychain offline profile (pe2_ios_steam_begin).
  *  4. Runs the lifted 32-bit Windows executable on a dedicated guest thread while UIKit owns the main thread.
  *  5. Catches ExitProcess / TerminateProcess gracefully via pe2_host_exit so the app displays status & Relaunch.
@@ -17,6 +18,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import "daisy_ios.h"
 #import "seed_data.h"
+#import "ImportUI.h"
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdlib.h>
@@ -67,11 +69,15 @@ static NSString *appDisplayName(void) {
 }
 
 /* Writable game folder: Application Support/<AppName>, with data/ kept up to date by ios/seed_data.m. */
-static NSURL *prepareWritableGameRoot(NSError **error) {
+static NSURL *gameRoot(void) {
     NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
                                                           inDomains:NSUserDomainMask].firstObject;
-    NSURL *root = [support URLByAppendingPathComponent:appDisplayName() isDirectory:YES];
-    NSURL *data = daisy_seed_writable_data(root, YES, ^(NSString *m) { pe2_ios_report_status(m); }, error);
+    return [support URLByAppendingPathComponent:appDisplayName() isDirectory:YES];
+}
+
+static NSURL *prepareWritableGameRoot(NSError **error) {
+    NSURL *root = gameRoot();
+    NSURL *data = daisy_seed_writable_data(root, !daisy_external_data(), ^(NSString *m) { pe2_ios_report_status(m); }, error);
     return data ? root : nil;
 }
 
@@ -236,6 +242,11 @@ static void *guestThreadMain(void *arg) {
     if (self.running) return;
     self.running = YES;
     self.rootVC.relaunchButton.hidden = YES;
+    __weak typeof(self) weakSelf = self;
+    daisy_with_game_files(self.rootVC, gameRoot(), ^{ [weakSelf launchGuest]; });
+}
+
+- (void)launchGuest {
     self.rootVC.statusLabel.text = [NSString stringWithFormat:@"Starting %@…", appDisplayName()];
     pe2_ios_attach_windows(self.rootVC.view);
 

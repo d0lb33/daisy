@@ -21,6 +21,7 @@ A successful port should be reproducible from a clean checkout, a private game d
 | Guest translation, imports and memory layout | `pe2mac/`, `runtime/arm64/glue.c`, `runtime/k32_core.c`, `w64/` |
 | Xcode projects, SDK selection, build identity and export | `tools/build_ios.py`, `tools/ios_shaderlib.py`, `tools/package_ios.py` |
 | Launch, writable data and crash evidence | `ios/AppHost.m`, `ios/AppHost64.m`, `ios/seed_data.m`, `ios/Diagnostics.m` |
+| Slim apps, game zip and first-launch import | `tools/game_data.py`, `ios/game_import.m`, `ios/ImportUI.m` |
 | D3D9, Metal and audio | `runtime/d3d9_device.m`, `runtime/d3d9_draw.m`, `runtime/d3d9_shader.c`, `runtime/d3d9_ff.c`, `runtime/dsound.c` |
 | Virtual pad, physical controllers and pointer input | `ios/TouchController.m`, `ios/TouchState.h`, `ios/user32_uikit.m`, `w64/xpad_state.h` |
 
@@ -40,6 +41,7 @@ PYTHON="$py" tests/ios/ports.sh
 The SDK smoke test builds both PE formats for both SDKs, checks the device archives and rejects simulator packaging. Use `tests/ios/touch_ui.sh <booted-UDID>` for UIKit routing, simultaneous input and log recovery. For shared PE32 runtime changes run the Mac fixtures listed at the end of the porting guide. Use the bundled 64-bit Counter demo for a standalone GUI check.
 
 - Compile with the correct SDK for each target. PE32 `--sdk both` emits separate projects. PE32+ emits one dual-SDK project. `--device-family universal` controls phone and tablet support.
+- Use `--external-data` for repeated device installs of a large game. Keep the bundle ID, signing team and `--name` so the imported files survive.
 - Use `--shader-recipes` for captured PE32 D3D9 workloads. Keep on-demand compilation for unseen variants. Preserve the encoder and earlier transient allocations when a draw fills a buffer.
 - Preserve XInput player one when the overlay fades. Route touches between controls to the game. Confirm the guest reads input and changes state. Test a physical controller separately.
 - Use a fresh simulator or unique bundle ID for experiments. Preserve existing installs, settings and saves. Compare the same interactive scene on a real device before drawing performance conclusions.

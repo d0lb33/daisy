@@ -2,7 +2,8 @@
  *
  * Lifecycle:
  *  1. Starts UIKit on the main thread (UIApplicationMain) with a full-screen container view.
- *  2. Brings Application Support/<AppName>/data up to date with the bundled `data/` (ios/seed_data.m).
+ *  2. Brings Application Support/<AppName>/data up to date with the bundled `data/` (ios/seed_data.m), or, for an app
+ *     built with --external-data, asks once for a zip or folder of game files (ios/ImportUI.m).
  *  3. Sets W64_ROOT (and optional W64_SUB / W64_ARGS) and launches the 64-bit guest thread (8 MiB stack).
  *  4. Calls w64_init(), w64_prepare(), w64_load() for every bundled DLL, and w64_run() for the main EXE.
  *  5. Forwards hardware keyboard presses and provides the root view/VC for w64/user32.m UIKit windows & alerts.
@@ -20,6 +21,7 @@
 #include <string.h>
 #include "w64/w64.h"
 #import "seed_data.h"
+#import "ImportUI.h"
 
 extern const w64_mod *const app_mods[];
 extern void w64_prepare(const w64_mod *, int, char **);
@@ -56,11 +58,14 @@ static void reportStatus(NSString *msg) {
 }
 
 /* Writable program folder: Application Support/<AppName>/data, kept up to date by ios/seed_data.m. */
-static NSURL *prepareWritableDataDir(NSError **error) {
+static NSURL *gameRoot(void) {
     NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
                                                           inDomains:NSUserDomainMask].firstObject;
-    NSURL *root = [support URLByAppendingPathComponent:appDisplayName() isDirectory:YES];
-    return daisy_seed_writable_data(root, NO, ^(NSString *m) { reportStatus(m); }, error);
+    return [support URLByAppendingPathComponent:appDisplayName() isDirectory:YES];
+}
+
+static NSURL *prepareWritableDataDir(NSError **error) {
+    return daisy_seed_writable_data(gameRoot(), NO, ^(NSString *m) { reportStatus(m); }, error);
 }
 
 @interface Daisy64RootViewController : UIViewController
@@ -210,7 +215,7 @@ static void *guest64ThreadMain(void *arg) {
     }];
 
     static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
+    dispatch_once(&onceToken, ^{ daisy_with_game_files(self.rootVC, gameRoot(), ^{
         pthread_t t;
         pthread_attr_t at;
         pthread_attr_init(&at);
@@ -218,7 +223,7 @@ static void *guest64ThreadMain(void *arg) {
         pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
         pthread_create(&t, &at, guest64ThreadMain, NULL);
         pthread_attr_destroy(&at);
-    });
+    }); });
 }
 @end
 

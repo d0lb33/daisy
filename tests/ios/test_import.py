@@ -1,0 +1,237 @@
+"""First-launch game import: ios/game_import.m against archives from tools/game_data.py and hostile ones. Needs macOS."""
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+import game_data
+
+BIG = game_data.STORE_ABOVE + 12345
+
+
+@unittest.skipUnless(sys.platform == "darwin" and shutil.which("clang"), "needs clang on macOS")
+class ImportTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.build = tempfile.TemporaryDirectory()
+        cls.exe = Path(cls.build.name) / "import"
+        subprocess.run(["clang", "-fobjc-arc", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                        ROOT / "ios/game_import.m", ROOT / "tests/ios/game_import_main.m",
+                        "-framework", "Foundation", "-lz", "-o", cls.exe], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.build.cleanup()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.game = self.tmp / "Game"
+        self.root = self.tmp / "Root"
+        self.data = self.root / "data"
+        for rel, body in {"Game.exe": b"MZ code", "bin/Audio.dll": b"MZ dll", "Data/Maps/one.txt": b"map " * 9999,
+                          "Data/big.pak": os.urandom(BIG), "Data/Café.txt": b"name", "settings.ini": b"q=1", "none.bin": b""}.items():
+            p = self.game / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(body)
+        (self.game / "Saves").mkdir()
+        (self.game / ".DS_Store").write_bytes(b"finder")
+        self.manifest = self.tmp / "GameFiles.plist"
+        self.describe()
+        self.zip = self.tmp / "game.zip"
+        game_data.write_zip(self.game, self.zip)
+
+    def describe(self):
+        game_data.write_manifest(self.game, self.manifest, "Test", ["Game.exe", "bin/Audio.dll"])
+        self.all = {f["path"] for f in plistlib.loads(self.manifest.read_bytes())["files"]}
+
+    def run_import(self, *args):
+        r = subprocess.run([self.exe, self.manifest, self.root, *map(str, args)], capture_output=True, text=True)
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        return r.returncode, r.stdout
+
+    def missing(self):
+        code, out = self.run_import()
+        self.assertEqual(code, 0, out)
+        return set(out.split("\n")) - {""}
+
+    def assert_installed(self):
+        self.assertEqual(self.missing(), set())
+        for rel in self.all:
+            self.assertEqual((self.data / rel).read_bytes(), (self.game / rel).read_bytes(), rel)
+        self.assertTrue((self.data / "Saves").is_dir())
+        self.assertFalse((self.root / ".daisy-import.tmp").exists())
+
+    def rezip(self, change=lambda name, body: (name, body), method=zipfile.ZIP_DEFLATED, extra=()):
+        out = self.tmp / "other.zip"
+        with zipfile.ZipFile(self.zip) as src, zipfile.ZipFile(out, "w", method) as dst:
+            for i in src.infolist():
+                pair = change(i.filename, src.read(i))
+                if pair:
+                    dst.writestr(*pair)
+            for name, body in extra:
+                dst.writestr(name, body)
+        return out
+
+    def test_zip(self):
+        self.assertEqual(self.missing(), self.all)
+        self.assertEqual(self.run_import(self.zip), (0, ""))
+        self.assert_installed()
+        self.assertEqual(int((self.data / "Game.exe").stat().st_mtime), int((self.game / "Game.exe").stat().st_mtime))
+
+    def test_folder_and_parent_folder(self):
+        for source in (self.game, self.tmp):
+            shutil.rmtree(self.root, ignore_errors=True)
+            self.assertEqual(self.run_import(source), (0, ""))
+            self.assert_installed()
+
+    def test_loose_layout(self):
+        z = self.rezip(lambda n, b: ("Downloads/My Game/" + n.upper(), b), extra=[("readme.txt", "x"), ("__MACOSX/._x", "x")])
+        self.assertEqual(self.run_import(z), (0, ""))
+        self.assert_installed()
+
+    def test_cannot_write_outside(self):
+        z = self.rezip(extra=[("../../evil.txt", "x"), ("/evil.txt", "x"), ("../Game.exe", "bad")])
+        self.assertEqual(self.run_import(z), (0, ""))
+        self.assert_installed()
+        self.assertFalse(list(self.tmp.rglob("evil.txt")))
+
+    def test_wrong_files_named_and_good_kept(self):
+        def change(n, b):
+            if n == "Game.exe":
+                return n, b"MZ CODE"
+            if n == "settings.ini":
+                return n, b"q=12345678"
+            return None if n == "Data/big.pak" else (n, b)
+        code, out = self.run_import(self.rezip(change))
+        self.assertEqual(code, 1)
+        for text in ("built from a different version of:\nGame.exe", "another version:\nsettings.ini", "Missing from other.zip:\nData/big.pak"):
+            self.assertIn(text, out)
+        self.assertEqual(self.missing(), {"Game.exe", "settings.ini", "Data/big.pak"})
+        self.assertFalse((self.data / "Game.exe").exists())
+        self.assertEqual(self.run_import(self.zip), (0, ""))
+        self.assert_installed()
+
+    def test_broken_archives(self):
+        whole = self.zip.read_bytes()
+        bad = self.tmp / "bad.zip"
+        for body in (b"", b"not a zip", whole[:len(whole) // 2], whole[len(whole) // 2:]):
+            bad.write_bytes(body)
+            self.assertEqual(self.run_import(bad)[0], 1)
+        damaged = bytearray(whole)
+        damaged[whole.index((self.game / "Data/big.pak").read_bytes()[:64]) + 9000] ^= 1
+        bad.write_bytes(damaged)
+        code, out = self.run_import(bad)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.missing(), {"Data/big.pak"}, out)
+        self.assertIn("compression method", self.run_import(self.rezip(method=zipfile.ZIP_LZMA))[1])
+        with zipfile.ZipFile(bad, "w") as z:
+            z.writestr("holiday.jpg", b"x")
+        self.assertIn("does not contain this game", self.run_import(bad)[1])
+
+    def test_random_damage_never_crashes(self):
+        import random
+        rng = random.Random(7)
+        with zipfile.ZipFile(self.tmp / "small.zip", "w", zipfile.ZIP_DEFLATED) as z:
+            for rel in self.all - {"Data/big.pak"}:
+                z.write(self.game / rel, rel)
+        body = (self.tmp / "small.zip").read_bytes()
+        for i in range(150):
+            b = bytearray(body)
+            for _ in range(rng.randint(1, 6)):
+                b[rng.randrange(len(b))] = rng.randrange(256)
+            (self.tmp / "fuzz.zip").write_bytes(b)
+            shutil.rmtree(self.root, ignore_errors=True)
+            self.run_import(self.tmp / "fuzz.zip")
+            for rel in self.all:
+                if (self.data / rel).exists():
+                    self.assertEqual((self.data / rel).read_bytes(), (self.game / rel).read_bytes())
+
+    def test_cancel_and_continue(self):
+        code, out = self.run_import(self.zip, 2 << 20)
+        self.assertEqual((code, out), (1, "Import cancelled.\n"))
+        left = self.missing()
+        self.assertTrue(left)
+        self.assertLess(len(left), len(self.all))
+        self.assertEqual(self.run_import(self.zip), (0, ""))
+        self.assert_installed()
+
+    def test_update_asks_only_for_changes(self):
+        self.run_import(self.zip)
+        (self.data / "settings.ini").write_bytes(b"player's own")
+        (self.data / "Saves/slot1").write_bytes(b"save")
+        (self.data / "none.bin").unlink()
+        self.assertEqual(self.missing(), set())
+        (self.game / "settings.ini").write_bytes(b"q=2")
+        (self.game / "Game.exe").write_bytes(b"MZ code 2")
+        self.describe()
+        self.assertEqual(self.missing(), {"Game.exe"})
+        patch = self.tmp / "patch.zip"
+        with zipfile.ZipFile(patch, "w") as z:
+            z.write(self.game / "Game.exe", "Game.exe")
+        self.assertEqual(self.run_import(patch), (0, ""))
+        self.assertEqual((self.data / "settings.ini").read_bytes(), b"player's own")
+        self.assertEqual((self.data / "Saves/slot1").read_bytes(), b"save")
+
+    def test_adopts_a_bundled_install(self):
+        """Files a full IPA seeded are used in place; one the program changed is kept."""
+        shutil.copytree(self.game, self.data)
+        seed = {}
+        for rel in self.all:
+            st = (self.data / rel).stat()
+            seed[rel] = [st.st_size, st.st_mtime_ns // 10**9, st.st_mtime_ns % 10**9]
+        (self.root / ".daisy-seed.plist").write_bytes(plistlib.dumps(seed))
+        (self.data / "settings.ini").write_bytes(b"player's own")
+        self.assertEqual(self.missing(), set())
+        self.assertEqual((self.data / "settings.ini").read_bytes(), b"player's own")
+
+    def test_zip64(self):
+        """Sizes and offsets past 4 GB, using a sparse file."""
+        with open(self.game / "Data/huge.pak", "wb") as f:
+            f.truncate((4 << 30) + 4097)
+            f.seek(4 << 30)
+            f.write(b"end")
+        (self.game / "zz-after.txt").write_bytes(b"beyond 4 GB")
+        self.describe()
+        big = self.tmp / "big.zip"
+        game_data.write_zip(self.game, big)
+        self.assertEqual(self.run_import(big), (0, ""))
+        self.assertEqual(self.missing(), set())
+        self.assertEqual((self.data / "zz-after.txt").read_bytes(), b"beyond 4 GB")
+
+
+class PackerTest(unittest.TestCase):
+    def test_refuses(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            game = tmp / "Game"
+            game.mkdir()
+            (game / "a.exe").write_bytes(b"MZ")
+            for dest in (game / "in.zip", tmp / "x.txt"):
+                with self.assertRaises(SystemExit):
+                    game_data.write_zip(game, dest)
+            game_data.write_zip(game, tmp / "ok.zip")
+            with self.assertRaises(SystemExit):
+                game_data.write_zip(game, tmp / "ok.zip")
+            with self.assertRaises(SystemExit):
+                game_data.write_manifest(game, tmp / "m.plist", "x", ["missing.dll"])
+            game_data.write_manifest(game, tmp / "m.plist", "x", ["A.EXE"])
+            game_data.check_manifest(tmp / "m.plist", game)
+            (game / "b").write_bytes(b"")
+            with self.assertRaises(SystemExit):
+                game_data.check_manifest(tmp / "m.plist", game)
+            (game / "link").symlink_to("a.exe")
+            with self.assertRaises(SystemExit):
+                game_data.scan(game)
+
+
+if __name__ == "__main__":
+    unittest.main()

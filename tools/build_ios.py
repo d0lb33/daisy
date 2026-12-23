@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import re
 import struct
 import subprocess
@@ -37,6 +38,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "tools"))
 
 import build as daisy_build  # noqa: E402
+import game_data  # noqa: E402
 
 
 def c_str(s):
@@ -94,7 +96,7 @@ W64_SKIP = {"seh.s", "steam64.m"}
 MRC_FILES = {"d3d9_api.m", "d3d9_device.m", "d3d9_draw.m", "d3dx9.m", "ddraw.m", "wic.m", "wininet32.m"}
 IOS_FRAMEWORKS = [
     "UIKit", "Foundation", "Metal", "QuartzCore", "CoreGraphics",
-    "CoreText", "ImageIO", "AVFoundation", "AudioToolbox", "Security", "GameController",
+    "CoreText", "ImageIO", "AVFoundation", "AudioToolbox", "Security", "GameController", "UniformTypeIdentifiers",
 ]
 DEFAULT_BASE64 = "0x10000000000"
 
@@ -934,8 +936,8 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
 
     write_info_plist(outdir, app_name, bundle_id, 0, args.display_name, args.build_number, args.app_version)
 
-    data_link = os.path.join(outdir, "data")
-    resources = [(data_link, True)] + extra_resources(None, args.asset_catalog)
+    resources = game_resources(args, gamedir, outdir, app_name, [os.path.relpath(files[f], gamedir) for f in order])
+    resources += extra_resources(None, args.asset_catalog)
 
     rt_dir = os.path.join(HERE, "runtime")
     ios_dir = os.path.join(HERE, "ios")
@@ -946,6 +948,8 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         (os.path.join(ios_dir, "TouchController.m"), ""),
         (os.path.join(ios_dir, "Diagnostics.m"), ""),
         (os.path.join(ios_dir, "seed_data.m"), ""),
+        (os.path.join(ios_dir, "game_import.m"), "-O2"),
+        (os.path.join(ios_dir, "ImportUI.m"), ""),
     ]
     for p in thk_outputs:
         flags = "-fno-objc-arc -w" if p.endswith(".m") else "-w"
@@ -992,6 +996,22 @@ def extra_resources(shader_library, asset_catalog):
     return resources
 
 
+def game_resources(args, gamedir, outdir, app_name, code):
+    """The game folder itself, or with --external-data only the list of files the app asks for on first launch.
+
+    Call it after module discovery, which can add redistributable DLLs to gamedir."""
+    if not args.external_data:
+        return [(os.path.join(outdir, "data"), True)]
+    manifest = os.path.join(outdir, game_data.MANIFEST)
+    count, size = game_data.write_manifest(gamedir, manifest, args.display_name or app_name,
+                                           [c.replace(os.sep, "/") for c in code])
+    print(f"Game files stay out of the app: {count} files, {size} bytes listed in {manifest}", flush=True)
+    if args.game_zip and not args.game_zip.exists():   # --sdk both comes here twice for PE32
+        game_data.write_zip(gamedir, args.game_zip)
+        print(f"Game zip for the app's first launch: {args.game_zip}", flush=True)
+    return [(manifest, False)]
+
+
 def link_data(outdir, gamedir):
     link = Path(outdir) / "data"
     if link.is_symlink():
@@ -1021,6 +1041,9 @@ def main():
     shader.add_argument("--shader-recipes", help="Compile a PE32 D3D9 recipe directory for each selected SDK")
     shader.add_argument("--shader-library", help="iOS shaders.metallib built from D3D9 recipes (32-bit only)")
     p.add_argument("--asset-catalog", help="Optional .xcassets folder containing AppIcon")
+    p.add_argument("--external-data", action="store_true",
+                   help="Leave the game files out of the app; it imports them once from a zip or folder")
+    p.add_argument("--game-zip", type=Path, help="Also write the zip that an --external-data app imports")
     p.add_argument("--movies-dir", help="Optional folder of pre-transcoded MP4 cutscenes to bundle")
     p.add_argument("--min-ios", default="18.0", help="Minimum iOS / iPadOS deployment target (default: 18.0)")
     p.add_argument("--device-family", choices=["ipad", "universal"], default="ipad")
@@ -1044,6 +1067,13 @@ def main():
         p.error("--app-version must have one to three numeric components")
     if args.build_number < 1:
         p.error("--build-number must be positive")
+    if args.game_zip:
+        if not args.external_data:
+            p.error("--game-zip goes with --external-data")
+        if args.game_zip.suffix.lower() != ".zip" or args.game_zip.resolve().is_relative_to(Path(gamedir).resolve()):
+            p.error("Choose a new .zip outside the game directory")
+        if os.path.lexists(args.game_zip):
+            p.error("The game zip already exists. Leave out --game-zip to keep using it, or choose a new name")
     if args.ipa:
         if sys.version_info < (3, 11):
             p.error("--ipa requires Python 3.11 or newer")
@@ -1098,11 +1128,13 @@ def build_product(args, outdir, name, gamedir, target, env):
     project = Path(outdir) / (name + ".xcodeproj")
     derived = Path(outdir) / "Derived"
     platform = "iOS Simulator" if target == "iphonesimulator" else "iOS"
+    app = derived / "Build" / "Products" / ("Release-" + target) / (name + ".app")
+    if app.exists() and (app / "data").exists() == args.external_data:
+        shutil.rmtree(app)   # an incremental build would keep the other mode's resources
     subprocess.run(["xcodebuild", "-project", project, "-scheme", name, "-configuration", "Release",
                     "-sdk", target, "-destination", "generic/platform=" + platform,
                     "-derivedDataPath", derived, "ARCHS=arm64", "CODE_SIGNING_ALLOWED=NO", "build"],
                    check=True, env=env)
-    app = derived / "Build" / "Products" / ("Release-" + target) / (name + ".app")
     print(f"Built {app}", flush=True)
     if package:
         subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "tools", "package_ios.py"),
@@ -1188,8 +1220,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
     manifest_c = write_manifest(outdir, app_name, bundle_id, exe_basename, regs, jobs, steam_appid, movies_dir_name)
     write_info_plist(outdir, app_name, bundle_id, steam_appid, args.display_name, args.build_number, args.app_version)
 
-    data_link = os.path.join(outdir, "data")
-    resources = [(data_link, True)]
+    resources = game_resources(args, gamedir, outdir, app_name, [r[3] for r in regs])
     library = args.shader_library
     if args.shader_recipes:
         library = os.path.join(outdir, "shaders.metallib")
@@ -1230,7 +1261,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
         if guest_api and f == "steam_ios.m":
             continue
         if f.endswith((".c", ".m")) and f not in IOS32_SKIP:
-            flags = "-O2" if f == "gdi_uikit.m" else ""
+            flags = "-O2" if f in ("gdi_uikit.m", "game_import.m") else ""
             if guest_api and f == "AppHost.m":
                 flags = "-DDAISY_GUEST_STEAM_API=1"
             sources.append((os.path.join(ios_dir, f), flags))

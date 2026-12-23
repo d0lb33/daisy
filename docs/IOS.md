@@ -79,6 +79,38 @@ For standalone VA-ceiling and signal PC-redirect testing without your own 64-bit
 - **64-bit Windows (`PE32+` / `w64` → `arm64`):** Supported end-to-end in `tools/build_ios.py` (`--sdk iphoneos | iphonesimulator | both`) via `pe2mac/lift_a64.py`, `tools/a64thunks.py`, iOS-ported `w64/`, and `ios/AppHost64.m` (D3D9/D3D11/D3D12, GDI/GDI+, WASAPI/WinMM, XInput). Desktop OpenGL (WGL) and 64-bit Steam provisioning are not supported yet, and physical iPad VA-ceiling verification via `DaisyProbe64` is still pending.
 - **License:** Inherited from upstream DAISY (**PolyForm Noncommercial 1.0.0**). Personal/non-commercial use only; never redistribute game assets or bypass copy protection/DRM.
 
+### Keeping game files out of the app
+
+Large games are slow to sign and install on every rebuild. `--external-data` leaves the game folder out of the app, for PE32
+and PE32+ alike, and `--game-zip` writes the zip the app imports once.
+
+```bash
+# First build: the slim IPA and the game zip.
+python3 tools/build_ios.py /path/to/game build/MyGame-1 MyGame.exe --auto --name MyGame --bundle-id local.daisy.MyGame \
+  --external-data --game-zip build/MyGame-files.zip --ipa build/MyGame-1.ipa
+# Later builds: the IPA only.
+python3 tools/build_ios.py /path/to/game build/MyGame-2 MyGame.exe --auto --name MyGame --bundle-id local.daisy.MyGame \
+  --external-data --build-number 2 --ipa build/MyGame-2.ipa
+```
+
+Install the IPA, then copy the zip into the app's folder with Finder (select the device, open **Files**, drop the zip on the
+app) or the Files app. The first launch offers to import it. **Choose zip** and **Choose folder** open anything else Files can
+reach, such as a USB drive. After importing a zip from its own folder the app offers to delete it. Until then the device needs
+room for both the zip and the installed files.
+
+- `GameFiles.plist` in the app lists every path, size and SHA-256. Only listed files are installed, each after its hash
+  matches. An extra top folder and unrelated files are ignored. Zips may be stored or deflated, with ZIP64.
+- Translated code matches one exact EXE and DLL set. A different version is named and refused, and the port has to be rebuilt
+  from it.
+- Files live in `Application Support/<name>/data`. They survive updates that keep the bundle ID, signing team and `--name`.
+  Deleting the app deletes them and the saves.
+- When a rebuild changes some game files, the app asks for those only. The full zip or one holding just the changed files
+  works. Files the program has written to are kept.
+- Installing a slim build over a full one checks the copy already there and uses it, so no import is needed.
+
+`tools/game_data.py zip <gamedir> <new.zip>` makes the zip separately. The IPA still contains the program's translated code
+and the zip contains the game, so both stay private.
+
 ### Bundling Direct3D 9 shaders for PE32 on device and simulator
 
 The iOS host can load a precompiled Metal library. If a Mac conversion has already recorded Direct3D 9 recipes, compile those recipes for the iOS SDK and include the resulting library in the Xcode project. The Metal toolchain must be installed in Xcode. Use the same minimum OS version for both steps.

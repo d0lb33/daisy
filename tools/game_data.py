@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Describe and zip a staged game folder for an iOS app built with --external-data.
+
+  game_data.py zip <gamedir> <new.zip>      every file the app will ask for, checked after writing
+  game_data.py check <GameFiles.plist> <gamedir>
+
+The app carries GameFiles.plist (path, size, SHA-256) instead of the files. On first launch it imports them from a zip or
+a folder and refuses anything that differs (ios/game_import.m)."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import os
+from pathlib import Path
+import plistlib
+import sys
+import tempfile
+import unicodedata
+import zipfile
+
+MANIFEST = "GameFiles.plist"
+STORE_ABOVE = 16 << 20   # game archives rarely shrink; storing them keeps both ends fast
+
+
+def scan(gamedir):
+    """(files, empty folders) as sorted relative POSIX paths, without Finder's own files."""
+    root = Path(gamedir)
+    if not root.is_dir():
+        raise SystemExit(f"Missing game folder {root}")
+    files, dirs, seen = [], [], {}
+    for path in sorted(root.rglob("*")):
+        if path.name == ".DS_Store" or path.name.startswith("._"):
+            continue
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            raise SystemExit(f"Review symlink before exporting {path}")
+        key = unicodedata.normalize("NFC", rel).lower()
+        if key in seen:
+            raise SystemExit(f"{rel} and {seen[key]} are the same name on Windows")
+        seen[key] = rel
+        if path.is_dir():
+            if not any(path.iterdir()):
+                dirs.append(rel)
+        elif path.is_file():
+            files.append(rel)
+        else:
+            raise SystemExit(f"Unsupported file {path}")
+    if not files:
+        raise SystemExit(f"No files in {root}")
+    return files, dirs
+
+
+def sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest() if hasattr(hashlib, "file_digest") else _sha256(f)
+
+
+def _sha256(f):
+    h = hashlib.sha256()
+    while block := f.read(4 << 20):
+        h.update(block)
+    return h.hexdigest()
+
+
+def write_manifest(gamedir, dest, name, code):
+    """code: relative paths of the modules translated into the app. They must match for the app to run at all."""
+    root = Path(gamedir)
+    files, dirs = scan(root)
+    code = {c.lower() for c in code}
+    unknown = code - {f.lower() for f in files}
+    if unknown:
+        raise SystemExit(f"Translated modules missing from the game folder: {', '.join(sorted(unknown))}")
+    with ThreadPoolExecutor() as pool:
+        hashes = list(pool.map(lambda rel: sha256(root / rel), files))
+    rows = []
+    for rel, digest in zip(files, hashes):
+        st = (root / rel).stat()
+        rows.append({"path": rel, "size": st.st_size, "sha256": digest, "mtime": max(0, int(st.st_mtime)),
+                     "code": rel.lower() in code})
+    Path(dest).write_bytes(plistlib.dumps({"format": 1, "name": name, "files": rows, "folders": dirs},
+                                          fmt=plistlib.FMT_BINARY))
+    return len(rows), sum(r["size"] for r in rows)
+
+
+def check_manifest(manifest, gamedir):
+    """Fail unless gamedir still has the names and sizes the manifest lists."""
+    want = {f["path"]: f["size"] for f in plistlib.loads(Path(manifest).read_bytes())["files"]}
+    have = {rel: (Path(gamedir) / rel).stat().st_size for rel in scan(gamedir)[0]}
+    if want != have:
+        diff = sorted(k for k in want.keys() | have.keys() if want.get(k) != have.get(k))
+        raise SystemExit(f"Game folder and {MANIFEST} differ: {', '.join(diff[:5])}")
+
+
+def write_zip(gamedir, dest):
+    root, dest = Path(gamedir).resolve(), Path(dest).resolve()
+    if os.path.lexists(dest):
+        raise SystemExit(f"{dest} already exists")
+    if dest.suffix.lower() != ".zip" or dest.is_relative_to(root):
+        raise SystemExit("Choose a new .zip outside the game directory")
+    files, dirs = scan(root)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        part = Path(tmp) / "game.zip"
+        with zipfile.ZipFile(part, "w", allowZip64=True, strict_timestamps=False) as z:
+            for rel in dirs:
+                z.writestr(zipfile.ZipInfo(rel + "/"), b"")
+            for rel in files:
+                big = (root / rel).stat().st_size > STORE_ABOVE
+                z.write(root / rel, rel, zipfile.ZIP_STORED if big else zipfile.ZIP_DEFLATED, 1)
+        with zipfile.ZipFile(part) as z:
+            sizes = {i.filename: i.file_size for i in z.infolist() if not i.is_dir()}
+            if sizes != {rel: (root / rel).stat().st_size for rel in files} or z.testzip() is not None:
+                raise SystemExit("The zip failed verification")
+        os.link(part, dest)   # never replaces an existing file
+    return len(files), dest.stat().st_size
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    z = sub.add_parser("zip")
+    z.add_argument("gamedir")
+    z.add_argument("zip")
+    c = sub.add_parser("check")
+    c.add_argument("manifest")
+    c.add_argument("gamedir")
+    a = p.parse_args()
+    if a.cmd == "zip":
+        n, size = write_zip(a.gamedir, a.zip)
+        print(f"{a.zip}: {n} files, {size} bytes")
+    else:
+        check_manifest(a.manifest, a.gamedir)
+        print("Names and sizes match")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
