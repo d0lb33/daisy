@@ -189,7 +189,9 @@ static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0,
     snprintf(name, sizeof name, "%s_%016llx", sh->info.ps ? "ps" : "vs", fnv64(sh->code, 4 * sh->ncode));
     if (variant) snprintf(name + strlen(name), sizeof name - strlen(name), "_v%08x", variant);
     NSString *ns = [NSString stringWithUTF8String:name];
-    if (g_aot) { id<MTLFunction> f = [g_aot newFunctionWithName:ns]; if (f) return f; }
+    id<MTLFunction> cached = d->libs[ns];
+    if (cached) return [cached retain];
+    if (g_aot) { id<MTLFunction> f = [g_aot newFunctionWithName:ns]; if (f) { d->libs[ns] = f; return f; } }
     { id<MTLFunction> f = source_function(ns); if (f) return f; }
     learn(name, sh->info.ps ? 1 : 0, &k, &link, 0, sh->code, sh->ncode);
     { id<MTLFunction> f = make_source(name); if (!f) report_missing(name); return f; }
@@ -212,8 +214,29 @@ void d3d_harvest_shader(res *sh) {
     if ([[NSBundle mainBundle] pathForResource:[NSString stringWithUTF8String:name] ofType:@"metal" inDirectory:SHADERLIB @"-src"]) return;   /* carried as source */
     vlink none = {0}; learn(name, sh->info.ps ? 1 : 0, &k, &none, 0, sh->code, sh->ncode);
 }
+/* Only include state actually read by the Metal descriptor or shader.
+   Bindings still use the complete draw state, even on a cache hit. */
+static NSData *pipeline_key(const pkey *k, const elem *el, int nel, res *ps) {
+    pkey key = *k;
+    uint32_t streams = 0;
+    for (int i = 0; i < nel; i++) streams |= 1u << el[i].stream;
+    for (int i = 0; i < 16; i++) {
+        if (!(streams & (1u << i))) key.strides[i] = key.stepfn[i] = 0;
+        if (ps && (!(ps->info.samp_used & (1u << i)) || ps->info.samp_type[i] ||
+                   key.pk.samp_kind[i] == 2)) key.pk.samp_kind[i] = 0;
+    }
+    if (ps) {
+        key.pk.depth_mask &= ps->info.samp_used;
+        key.pk.proj_mask &= ps->info.major < 2 ? ps->info.samp_used : 0;
+    }
+    if (!key.blend[0]) memset(key.blend+1, 0, 7*sizeof(uint32_t));
+    else if (!key.blend[4]) memset(key.blend+5, 0, 3*sizeof(uint32_t));
+    for (int i = 0; i < 4; i++) if (!key.rtfmt[i]) key.blend[8] &= ~(0xfu << (4*i));
+    return [NSData dataWithBytes:&key length:sizeof key];
+}
+
 static id<MTLRenderPipelineState> pipeline(device *d, pkey *k, const elem *el, int nel, res *vs, res *ps) {
-    NSData *key = [NSData dataWithBytes:k length:sizeof *k];
+    NSData *key = pipeline_key(k, el, nel, ps);
     id<MTLRenderPipelineState> p = d->pipes[key];
     if (p) return (id)p == (id)[NSNull null] ? nil : p;
     id<MTLFunction> vf = vs ? shader_function(d, vs, &k->vk, ps) : nil, pf = ps ? shader_function(d, ps, &k->pk, 0) : nil;
