@@ -242,6 +242,7 @@ static void *guestThreadMain(void *arg) {
     __weak typeof(self) weakSelf = self;
     GuestLaunchCtx *ctx = calloc(1, sizeof(*ctx));
     ctx->completion = ^(NSString *summary) {
+        NSLog(@"[DAISY iOS] %@", summary ?: @"Stopped.");
         dispatch_async(dispatch_get_main_queue(), ^{
             pe2_ios_remove_windows();
             weakSelf.running = NO;

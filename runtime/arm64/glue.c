@@ -84,7 +84,7 @@ int pe2_arm64_init_window(char *err, size_t errcap) {
     uintptr_t probe_off = (uintptr_t)&g_alias_probe - (uintptr_t)lo;
     mach_port_t task = mach_task_self();
     /* On iOS/iPadOS, try 4 GB-aligned bases starting at 4 GiB upward using public vm_allocate/vm_remap. */
-    for (uint64_t mult = 1; mult <= 64; mult++) {
+    for (uint64_t mult = 1; mult <= 512; mult++) {
         vm_address_t base = (vm_address_t)(mult * WINDOW);
         vm_address_t start = base;
         if (vm_allocate(task, &start, PE2_HOSTALIAS, VM_FLAGS_FIXED) != KERN_SUCCESS) continue;

@@ -19,6 +19,10 @@ This fork extends [DAISY](https://github.com/nullmoth/daisy) with an iOS / iPadO
 
 ## Quick Start
 
+Follow the [porting guide](WINDOWS-GAME-PORTING.md) to stage the game, test on Mac and keep a [per-game record](PORT-RECORD.md). Both PE32 and PE32+ accept `--sdk iphoneos`, `--sdk iphonesimulator` or `--sdk both`. PE32 generates two projects in SDK subdirectories for `both`. PE32+ uses a single project. Regenerate old projects in a fresh directory to include the runtime changes.
+
+Add `--build` to compile unsigned Release products. Add `--ipa /path/to/MyGame.ipa` to build and package the device target, retain the executable and matching dSYM, and write a SHA-256 sidecar. Use `--build-number 2` to distinguish logs across releases and `--display-name "My Game"` for the home screen. Use Python 3.11+ for packaging.
+
 ```bash
 # Convert a 32-bit Windows game into an iPad Xcode project:
 python3 tools/build_ios.py /path/to/game build/MyGame MyGame.exe --auto \
@@ -75,7 +79,7 @@ For standalone VA-ceiling and signal PC-redirect testing without your own 64-bit
 - **64-bit Windows (`PE32+` / `w64` → `arm64`):** Supported end-to-end in `tools/build_ios.py` (`--sdk iphoneos | iphonesimulator | both`) via `pe2mac/lift_a64.py`, `tools/a64thunks.py`, iOS-ported `w64/`, and `ios/AppHost64.m` (D3D9/D3D11/D3D12, GDI/GDI+, WASAPI/WinMM, XInput). Desktop OpenGL (WGL) and 64-bit Steam provisioning are not supported yet, and physical iPad VA-ceiling verification via `DaisyProbe64` is still pending.
 - **License:** Inherited from upstream DAISY (**PolyForm Noncommercial 1.0.0**). Personal/non-commercial use only; never redistribute game assets or bypass copy protection/DRM.
 
-### Bundling Direct3D 9 shaders on a 32-bit device build
+### Bundling Direct3D 9 shaders for PE32 on device and simulator
 
 The iOS host can load a precompiled Metal library. If a Mac conversion has already recorded Direct3D 9 recipes, compile those recipes for the iOS SDK and include the resulting library in the Xcode project. The Metal toolchain must be installed in Xcode. Use the same minimum OS version for both steps.
 
@@ -86,9 +90,11 @@ python3 tools/build_ios.py /path/to/game build/ios/MyGame MyGame.exe --auto \
   --shader-library build/ios/shaders.metallib
 ```
 
-The library covers the recorded variants. A draw using a missing variant can be skipped. To expand coverage, run the relevant scene on the Mac, rebuild the library and build the app again. Keep game data, recipes, Metal libraries, provisioning files and exported apps outside version control.
+Alternatively, pass `--shader-recipes /path/to/learn/d3d9` directly to `build_ios.py`. With `--sdk both` the tool compiles each library for its destination. A prebuilt `--shader-library` is for one SDK only. For standalone simulator compilation add `--sdk iphonesimulator` to `ios_shaderlib.py`.
 
-The optional `--asset-catalog /path/to/Assets.xcassets` flag adds an asset catalog with an AppIcon set. Use `--device-family universal` to target both iPhone and iPad. PE32 builds still require a physical device for runtime testing.
+PE32 uses bundled functions first, then attempts to compile missing programmable or fixed-function Metal variants in process. The first draw can stall. Failed variants can still skip a draw. To expand coverage, run the relevant scene on the Mac, rebuild the library and build the app again. Keep game data, recipes, Metal libraries, provisioning files and exported apps outside version control.
+
+The optional `--asset-catalog /path/to/Assets.xcassets` flag adds an asset catalog with an AppIcon set. Use `--device-family universal` to target both iPhone and iPad. Test physical memory limits, performance and input latency on hardware.
 
 ### Touch controller
 

@@ -542,9 +542,13 @@ static void exit_said(const char *how, uint32_t code, uint32_t ret) {
     char where[160]; pe2_describe_code(ret, where, sizeof where);
     fprintf(stderr, "pe2: %s(%u) called from %s\n", how, code, where);
 }
-__attribute__((weak)) void pe2_host_exit(uint32_t code, uint32_t caller);
-NATIVE(kernel32, ExitProcess, 1) { fflush(0); exit_said("ExitProcess", a[0], a[-1]); fflush(0); if (pe2_host_exit) pe2_host_exit(a[0], a[-1]); _exit(a[0]); }
-NATIVE(kernel32, TerminateProcess, 2) { fflush(0); if (a[0] == 0xffffffff) { exit_said("TerminateProcess", a[1], a[-1]); fflush(0); if (pe2_host_exit) pe2_host_exit(a[1], a[-1]); _exit(a[1]); } return 0; }
+#ifdef PE2_IOS_GDI
+void pe2_host_exit(uint32_t code, uint32_t caller);
+#else
+static inline void pe2_host_exit(uint32_t code, uint32_t caller) { (void)code; (void)caller; }
+#endif
+NATIVE(kernel32, ExitProcess, 1) { fflush(0); exit_said("ExitProcess", a[0], a[-1]); fflush(0); pe2_host_exit(a[0], a[-1]); _exit(a[0]); }
+NATIVE(kernel32, TerminateProcess, 2) { fflush(0); if (a[0] == 0xffffffff) { exit_said("TerminateProcess", a[1], a[-1]); fflush(0); pe2_host_exit(a[1], a[-1]); _exit(a[1]); } return 0; }
 NATIVE(kernel32, CreateProcessA, 10) { set_last_error(2); return 0; }
 NATIVE(kernel32, CreateProcessW, 10) { set_last_error(2); return 0; }
 NATIVE(kernel32, OpenProcess, 3) { if (a[2] == (uint32_t)getpid()) return 0xffffffffu; set_last_error(5); return 0; }   /* this process: steam_api.dll checks "Steam" is alive this way */

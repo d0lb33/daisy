@@ -1,4 +1,4 @@
-"""Compile a DAISY D3D9 recipe directory into an iPhoneOS Metal library."""
+"""Compile a DAISY D3D9 recipe directory into a device or simulator Metal library."""
 import argparse
 import concurrent.futures
 import os
@@ -7,7 +7,8 @@ import subprocess
 import tempfile
 
 
-def build(recipes, out, target, workers):
+def build(recipes, out, target, workers, sdk="iphoneos"):
+    triple = "air64-apple-ios" + target + ("-simulator" if sdk == "iphonesimulator" else "")
     root = Path(__file__).resolve().parents[1]
     files = sorted(recipes.glob("*.recipe"))
     if not files:
@@ -24,7 +25,7 @@ def build(recipes, out, target, workers):
             name = recipe.stem
             src, air = tmp / (name + ".metal"), tmp / (name + ".air")
             for cmd in ([tool, recipe, src, name],
-                        ["xcrun", "-sdk", "iphoneos", "metal", "-target", "air64-apple-ios" + target,
+                        ["xcrun", "-sdk", sdk, "metal", "-target", triple,
                          "-fno-fast-math", "-w", "-c", src, "-o", air]):
                 result = subprocess.run(cmd, capture_output=True, text=True)
                 if result.returncode:
@@ -32,7 +33,7 @@ def build(recipes, out, target, workers):
                     return None
             return air
 
-        print(f"Compiling {len(files)} D3D9 shaders for iOS {target}", flush=True)
+        print(f"Compiling {len(files)} D3D9 shaders for {sdk} {target}", flush=True)
         with concurrent.futures.ThreadPoolExecutor(workers) as pool:
             airs = []
             for i, obj in enumerate(pool.map(compile_one, files), 1):
@@ -44,7 +45,7 @@ def build(recipes, out, target, workers):
             raise SystemExit(f"{len(files) - len(airs)} shaders failed")
         # Relative paths keep long input lists under the system argument limit.
         result = tmp / "shaders.metallib"
-        subprocess.run(["xcrun", "-sdk", "iphoneos", "metallib", "-o", result.resolve(),
+        subprocess.run(["xcrun", "-sdk", sdk, "metallib", "-o", result.resolve(),
                         *(f.name for f in airs)], cwd=tmp, check=True)
         os.replace(result, out)
         print(f"Built {out} with {len(airs)} shaders")
@@ -55,6 +56,7 @@ if __name__ == "__main__":
     p.add_argument("recipes", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--min-ios", default="18.0")
+    p.add_argument("--sdk", choices=["iphoneos", "iphonesimulator"], default="iphoneos")
     p.add_argument("--jobs", default=6, type=int)
     args = p.parse_args()
-    build(args.recipes, args.out, args.min_ios, args.jobs)
+    build(args.recipes, args.out, args.min_ios, args.jobs, args.sdk)

@@ -1,0 +1,277 @@
+# Porting a Windows game with DAISY
+
+Start with one reproducible scene on the Mac. Follow it through project generation, the simulator, and a signed device build. A game that draws a title screen can still fail on its first 3D scene, save, or audio initialization.
+
+Use [the port record](PORT-RECORD.md) for each game. Keep the completed record in your private work directory. [IOS.md](IOS.md) covers the platform runtime, Steam provisioning, input and diagnostics. Check `git rev-parse HEAD` before relying on a particular fix.
+
+## Choose the route
+
+DAISY translates the Windows executable and selected DLLs to native code ahead of time. The host supplies implementations of Windows interfaces. There are three separate questions to answer when a scene fails.
+
+1. Did the translator cover the instructions and all modules that actually execute?
+2. Does the runtime implement the Windows behavior they expect?
+3. Can this particular host display the output, play audio and deliver input?
+
+| Windows input | Mac test | iOS generator in this fork | First check |
+|---|---|---|---|
+| Native x86, PE32 | `tools/build.py` with `--arch arm64` | `--sdk iphoneos`, `iphonesimulator` or `both` | Guest address space, TLS, exceptions, D3D9, library imports |
+| Native x86-64, PE32+ | `tools/daisy64.py` with `--arch arm64` | `--sdk iphoneos`, `iphonesimulator` or `both` | 64-bit module list, thunks, graphics backend, address reservation |
+| Managed executable, embedded runtime, engine bootstrapper | Identify the actual game binary first | Determine whether that runtime supports an iOS target | Read [Managed](MANAGED.md) and [Unity](UNITY.md) before assuming a native PE route |
+| Launcher, installer, updater or service | Find the installed payload | Use its executable and required data | Record launch arguments, working directory, dependencies, accounts and services |
+
+The PE32+ generator rejects `--shader-library` and ignores the PE32 movie and Steam provisioning options. PE32 ignores the PE32+ `--args`, `--base64` and `--offline` options. `--device-family universal` means iPhone and iPad. It does not produce a combined device and simulator IPA. A game requiring a Windows driver, unsupported online service or unsupported protection may have no usable route. Keep its requirements in the record.
+
+## 1. Make an isolated working copy
+
+Use a copy you can run and an installer or installed folder you trust. Leave the original intact. Keep media, game files, generated code, profiles, logs, saves and signing material outside the Git checkout. Avoid a shared bundle ID or a shared DAISY title across unrelated games.
+
+The commands use Bash on an Apple silicon Mac. Run the blocks in one shell. Start in the fork root and change the example values first. Use a **new** `work` directory for every baseline. The installed converter can replace a previous conversion with the same name.
+
+```bash
+set -euo pipefail
+repo="$(git rev-parse --show-toplevel)"
+source_dir="/absolute/path/to/installed/game"
+name=ExampleGame
+exe=ExampleGame.exe
+bid=local.daisy.ExampleGame
+work="$HOME/Developer/Ports/$name/run-01"
+resources=/Applications/DAISY.app/Contents/Resources
+py="$resources/py/arm64/bin/python3"
+export PATH="$resources/bin:$PATH"
+umask 077
+test -d "$source_dir" && test -f "$source_dir/$exe"
+mkdir -p "$(dirname "$work")"
+mkdir "$work"
+mkdir "$work/Logs" "$work/MacApps" "$work/MacData"
+ditto "$source_dir" "$work/Game"
+game="$work/Game"
+cd "$repo"
+git rev-parse HEAD
+xcode-select -p
+xcodebuild -version
+xcrun --sdk iphoneos --show-sdk-version
+xcrun --sdk iphonesimulator --show-sdk-version
+"$py" -I -B -c 'import sys, capstone; print(sys.version, capstone.__version__)'
+file "$game/$exe"
+shasum -a 256 "$game/$exe"
+df -h "$work"
+```
+
+Use full Xcode for iOS builds. For Direct3D 9 libraries also check `xcrun --sdk iphoneos --find metal` and `xcrun --sdk iphoneos --find metallib`. Budget for the staging copy, translation intermediates, DerivedData, app, ZIP64 archive, signing copies and installed data. A symlink named `data` in an Xcode project can point to the whole game tree.
+
+**Starting with Setup.exe?** Keep companion bins and cabinets together. DAISY's conversion UI accepts supported installers and archives. For a supported installer, the command below tries to unpack and identify candidates in a fresh directory. It does not supply a general Windows setup environment. If the unpacker cannot interpret a custom package, stage a complete installed tree from an authorized installation. Pick the directory containing the real EXE as `source_dir` above. Preserve any parent directories needed for relative paths.
+
+```bash
+# Optional installer intake. Set repo, resources, py and PATH as above.
+intake_dir="$(mktemp -d "$HOME/Downloads/daisy-intake.XXXXXXXX")"
+"$py" -I -B "$repo/tools/intake.py" "/absolute/path/Setup.exe" \
+  "$intake_dir/Extracted" >"$intake_dir/result.json" 2>"$intake_dir/intake.log"
+```
+
+## 2. Identify the program and verify the Mac baseline
+
+Run intake on the working copy. Folder mode can populate missing DirectX helper DLLs from bundled cabinets. Inspect the candidates, selected EXE, bitness, engine and arguments. A launcher and its game can have different bitness. Keep the full relative path for a nested EXE. The examples below assume the game root is the EXE directory.
+
+```bash
+DAISY_EXE="$exe" "$py" -I -B "$repo/tools/intake.py" \
+  "$game" "$work/Intake" >"$work/Logs/intake.json" 2>"$work/Logs/intake.log"
+"$py" -m json.tool "$work/Logs/intake.json"
+find "$game" -type f \( -iname '*.exe' -o -iname '*.dll' \) -exec file {} + \
+  >"$work/Logs/modules.txt"
+```
+
+### Sandboxed conversion
+
+The installed DAISY app and the development checkout have separate code. Drag the folder into DAISY, select the game EXE, keep the sandbox enabled and check the output name. For a separate test location, the installed 1.3 converter also supports the following variables. Confirm the final `DONE` path, sandbox note and `daisy-root` pointer. Keep the first failure log before modifying anything.
+
+```bash
+DAISY_ARCH=arm64 DAISY_FULL_ACCESS=0 DAISY_EXE="$exe" DAISY_TITLE="$name" \
+DAISY_APPS="$work/MacApps" DAISY_GAMES="$work/MacData" \
+  bash "$resources/convert.sh" "$game" 2>&1 | tee "$work/Logs/conversion.log"
+app="$work/MacApps/$name.app"
+root="$(cat "$app/Contents/Resources/daisy-root")"
+codesign --verify --deep --strict "$app"
+codesign -d --entitlements - "$app"
+printf 'Game root %s\n' "$root"
+open "$app"
+```
+
+Check `~/Library/Application Support/DAISY/last-build.log`, `~/Library/Logs/DAISY` and the app's game root. Copy relevant logs into this run's directory before another conversion replaces them. Check for `com.apple.security.app-sandbox`, the expected data location and working preference writes. A sandboxed app may still have network access.
+
+### When the Mac needs fork fixes
+
+The fork builds both the PE32 Mac executable and the iOS host. Use the installed application's prepared `data` tree as a source for a separate copy. `--auto` can add redistributables to the folder it scans.
+
+```bash
+cd "$repo"
+ditto "$root/data" "$work/MacInput"
+mkdir "$work/MacObjects"
+"$py" -I -B -u tools/build.py "$work/MacInput" "$work/MacObjects" \
+  "$exe" --auto --arch arm64 2>&1 | tee "$work/Logs/mac-arm64.log"
+```
+
+That command builds an executable. A sandbox test still needs the app wrapper. In the reference port we cloned the converter's app, replaced the executable named by `CFBundleExecutable`, signed the shader helper with sandbox inheritance, signed the outer app with the title's original entitlements, then verified both. Use the new title's data path in its sandbox grant. A cloned wrapper still points to the original game root until explicitly changed. Avoid testing saves against your only copy. Use `DAISY_GUI32=0` only to test the classic game window layer when automatic selection chose the full GUI layer incorrectly.
+
+For PE32+ review `tools/daisy64.py` and [the Mac 64-bit notes](MAC64.md). Its argument order differs. Keep the installed sandboxed conversion as the baseline.
+
+**Mac checkpoint** — reach a menu, load into an interactive scene, move the character or camera, play a movie, verify sound with your ears, change a preference, and check a save after a cold relaunch. Record each separately. A static scan warning alone does not prove that the game executes an unsupported block.
+
+## 3. Freeze the module list and capture shaders
+
+Start with automatic discovery on a disposable copy. Compare actual loader messages against the static import list. Libraries loaded by name later, including codecs, audio middleware and older DirectX helpers, can be missed. Use same-architecture redistributables from the title or their supported installer. Recursively check their imports. Keep data files and DLLs together. Decide which modules DAISY provides natively.
+
+For iOS, choose **either** `--auto` **or** an explicit ordered list after the EXE. PE32 automatic discovery replaces the supplied list and handles `steam_api.dll` separately. An explicit list must include all required guest DLLs. Avoid registering two implementations for one DLL. For titles needing Steam, use the supported ownership verification path described in [IOS.md](IOS.md). Keep provisioning files private and use fresh output directories for different titles. A working custom installation is weak evidence for a stock store build.
+
+On a PE32 Direct3D 9 game, exercise several scenes on the Mac. Look for `*.recipe` files under the converted game's `learn/d3d9`. Include menu, video, shadows, character models, driving and effects. For the one-command workflow in step 4, skip the standalone compilation below. Use it to prepare a library for a single SDK once and reuse it across builds. A Mac Metal library and a simulator Metal library are separate artifacts.
+
+```bash
+cd "$repo"
+recipes="$root/learn/d3d9"
+find "$recipes" -name '*.recipe' | wc -l
+mkdir -p "$work/Shaders"
+"$py" -I -B -u tools/ios_shaderlib.py "$recipes" "$work/Shaders/shaders.metallib" \
+  --min-ios 18.0 --jobs 6 2>&1 | tee "$work/Logs/metal-device.log"
+```
+
+Skip this block for other renderers. If no recipes exist, check which backend the title chose and whether the Mac can write to the learning directory. On a missing shader, record its exact name and scene. Recapture, rebuild and replay that scene. The generated PE32 iOS host also tries to translate and compile missing variants on the GPU driver at first use. It caches successful functions for this run. Precompile common variants to reduce stutter. A translation or compilation error can still skip a draw.
+
+## 4. Save the per-game options and build
+
+Use Python 3.11+ for the IPA exporter. The generator accepts a trusted `@file` with **one argument per line**. Put the executable first, followed by any explicit DLLs, then flags and values. No shell quotes, comments, blank lines, environment expansion or command substitutions. An argument with spaces belongs on one line. Keep the file private. In this example the shell writes the file, so it resolves variables before the generator reads it.
+
+```bash
+cd "$repo"
+options="$work/port.args"
+printf '%s\n' "$exe" --auto --name "$name" --display-name "Example Game" \
+  --bundle-id "$bid" --device-family universal --min-ios 18.0 \
+  --app-version 1.0 > "$options"
+
+# Optional for PE32 D3D9 when recipes exist. Use exactly one shader mode.
+# printf '%s\n' --shader-recipes "$root/learn/d3d9" >> "$options"
+# Optional when the catalog contains a valid AppIcon set.
+# printf '%s\n' --asset-catalog "$work/Assets.xcassets" >> "$options"
+
+number=1
+out="$work/Build-$number"
+ipa="$work/$name-$number.ipa"
+"$py" -I -B -u tools/build_ios.py "$game" "$out" "@$options" \
+  --build-number "$number" --sdk both --build --ipa "$ipa" \
+  2>&1 | tee "$work/Logs/build-$number.log"
+```
+
+For a manual DLL set, replace `"$exe" --auto` in the `printf` command with e.g. `"$exe" Audio.dll Video.dll`. Supply a complete list for PE32. Preserve the file alongside the exact fork revision and input hashes. Use a separate file for another edition. Check the module list, lift warnings and any omitted optional libraries in the build log. Reduce `DAISY_JOBS` if the machine is memory constrained.
+
+| Goal | Options after `@port.args` | Result |
+|---|---|---|
+| Inspect the generated project | `--sdk iphoneos` | Device Xcode project. No signing or Xcode build |
+| Fast simulator iteration | `--sdk iphonesimulator --build` | Simulator Release app only |
+| Unsigned device export | `--sdk iphoneos --ipa /new/path/Game.ipa` | Device Release app, verified archive, checksum and symbols |
+| Both targets in one run | `--sdk both --build --ipa /new/path/Game.ipa` | Two Release apps and the device archive |
+
+For a **single SDK** the project lives directly in `$out`. For **both SDKs**, PE32 has independent projects at `$out/iphoneos` and `$out/iphonesimulator`. PE32+ has one project at `$out` with SDK-specific guest archives. Each product is at `<project directory>/Derived/Build/Products/Release-<sdk>/<name>.app`. The device and simulator use different Mach-O platforms even on the same ARM64 CPU. Build against the correct SDK. Relabeling device objects can conceal an ABI mismatch.
+
+Store data, profiles, generated files and DerivedData separately for each title. A new output directory avoids stale objects, helper credentials and resources. The generator rejects an output directory inside the game and a `data` link pointing at another game. Use `--shader-library /path/to/shaders.metallib` only with its matching single SDK. To rebuild a standalone library for Simulator, pass `--sdk iphonesimulator` to `tools/ios_shaderlib.py`.
+
+## 5. Run an isolated simulator test
+
+Pick a compatible booted or shutdown simulator. A temporary simulator and an unused bundle ID protect existing saves. Installing over the same ID updates that app. Confirm the target before starting. For the combined command above, use the following paths.
+
+```bash
+sim="$out"
+device="$out"
+if test -d "$out/iphonesimulator/$name.xcodeproj"; then
+  sim="$out/iphonesimulator"
+  device="$out/iphoneos"
+fi
+simapp="$sim/Derived/Build/Products/Release-iphonesimulator/$name.app"
+devapp="$device/Derived/Build/Products/Release-iphoneos/$name.app"
+xcrun vtool -show-build "$simapp/$name"
+xcrun vtool -show-build "$devapp/$name"
+xcrun simctl list devices available
+```
+
+Expect `IOSSIMULATOR` and `IOS` respectively. Use the simulator app directly.
+
+```bash
+sid="replace-with-simulator-UDID"
+xcrun simctl bootstatus "$sid" -b
+open -a Simulator
+xcrun simctl install "$sid" "$simapp"
+xcrun simctl launch "$sid" "$bid"
+container="$(xcrun simctl get_app_container "$sid" "$bid" data)"
+logs="$container/Documents/DAISY Logs"
+tail -n 60 "$logs/Current.log"
+xcrun simctl io "$sid" screenshot "$work/Logs/sim-$number.png"
+```
+
+Read boot status text even on a zero exit code. Record migration warnings. On multi-display devices select the active display when capturing a screenshot. An inactive display can return an entirely black image. Wait for first-run file seeding before treating a slow start as a hang. The host creates a writable data tree under Application Support. Modified files can survive an update. Test a clean install and an upgrade separately.
+
+### Confirm the game receives input
+
+For an XInput title, exercise the first controller read, D-pad, A/Back, both sticks, both triggers and a held stick plus a simultaneous button. Verify the action in the game. Tap the gear and enable **Input log** briefly. Look for player-one reads and a packet change while touching a button. A UI highlight proves only that UIKit saw the touch. A stationary read count suggests a different input API or a stalled guest. Prompts can depend on the most recent input.
+
+Check taps on empty canvas, hidden controls, auto-hide after ten seconds, the first waking tap, stick cancellation after backgrounding and external controller takeover. Hiding the overlay preserves the player-one connection. Touches between controls reach pointer input. See [controller behavior](IOS.md#touch-controller). Turn tracing off before measuring performance.
+
+## 6. Verify, sign and test on a device
+
+```bash
+(cd "$work" && shasum -a 256 -c "$name-$number.ipa.sha256")
+cat "$ipa.symbols/UUID.txt"
+xcrun dwarfdump --uuid "$ipa.symbols/$name.app.dSYM"
+plutil -p "$devapp/Info.plist"
+```
+
+`--ipa` uses the Release device build with signing disabled. The exporter checks the platform, executable permissions, absence of a signature, data paths and sizes, ZIP contents, executable mode and CRCs. It supports ZIP64, stores large assets without recompressing them and refuses symlinks or existing output names. Use a local filesystem that supports hard links, such as APFS. The checksum identifies the exact unsigned archive. Compare input file hashes separately for bitwise provenance.
+
+For an existing unsigned build, run `"$py" -I -B tools/package_ios.py "$devapp" "$game" "$work/another-build.ipa" --symbols`. The sibling `.app.dSYM` must match the executable UUID. Keep the `.ipa.symbols` folder private. The executable and debug data stay outside the IPA.
+
+Sign a copy using your own provisioning and a signer that handles the archive size. Alternatively, open the device Xcode project, select the intended team, identifier and physical destination, then build and run. Record the actual installed bundle ID, version, build, model, OS and image UUID. A new Xcode build can have a different UUID, so retain its symbols too. A simulator launch, a Mac running an iPad app and a successful CRC check each leave physical-device behavior unverified.
+
+Use the same scene and settings on both platforms. Capture a cold start, menu, movie, first real 3D scene, busy scene, save and reload, background and resume, audio route change and a sustained run. Check storage, memory and thermal state. Change one graphics setting or code revision at a time. Record frame times after the first shader pass as well as cold-start stalls.
+
+## 7. Triage from evidence
+
+| Observation | First discriminating check | Where to look |
+|---|---|---|
+| Launch ends before the menu | Confirm executable, working directory, bitness, dynamic imports and guest exit code | Intake, generated manifest, loader and `ios/AppHost*.m` |
+| Missing preferences or save warning | Verify the sandbox path and actual file creation | PE32 directory creation, guest Documents, `ios/seed_data.m` |
+| Sound starts but video stays black | Check active display, window size, draw counts, shader names and decoding activity | `ios/user32_uikit.m`, `runtime/d3d9_draw.m`, movie backend |
+| Pink overlays or stretched geometry | Compare screen-space POSITIONT draws, texture formats, vertex uploads and base indices | `runtime/d3d9_device.m`, `runtime/bc_upload.h`, `runtime/d3d9_draw.m` |
+| First large scene crashes | Symbolicate first. Check transient allocation and encoder lifetime across a ring spill | Metal backtrace, draw sizes, memory and exception logs |
+| Mixer initializes but audio is silent | Check available devices, selected sample format, first non-silent mix and actual output | `runtime/dsound.c` and host audio session |
+| Frame rate collapses | Separate shader compilation from drawable waits, CPU work and thermal limits | Profile the same Release scene on hardware and simulator |
+| Keyboard prompts persist | Check the game's XInput reads, ordinals, controller packet changes and last input | `ios/TouchController.m` and the guest input backend |
+| Device disappears without a final log | Check OS crash or memory termination reports and remaining storage | Device diagnostics, matching dSYM and last heartbeat |
+
+PE32 projects compile the D3D9 shader translators into the iOS runtime. Unsupported BC1/2/3 textures are unpacked to RGBA8 when the GPU lacks BC support. This increases memory use. Explicit buffer uploads and index rebasing also cost CPU time. The fixed-function and programmable shader paths cache successful fallback functions. These fixes address specific failure modes. They do not guarantee compatibility with another engine or graphics API.
+
+### Collect a crash report
+
+Before repeated retries, share through the gear menu or copy **DAISY Logs** from the app in Files. Save `Current.log` immediately, `Previous.log` after a restart, and `Older.log` if present. The host periodically rotates large logs. Include the exact scene, last action, time, build number, model, OS, display mode, input source and any `.ips` report. Remove personal paths and credentials before sharing. On Simulator, `ditto "$logs" "$work/Logs/session-$number"` preserves the current set.
+
+Match the binary image UUID from the report to the saved dSYM. For an address in the app image only, use the actual image load address and absolute program counter from the same run. For an image-relative offset, add that offset to the load address first.
+
+```bash
+dwarf="$ipa.symbols/$name.app.dSYM/Contents/Resources/DWARF/$name"
+xcrun dwarfdump --uuid "$dwarf"
+# Substitute real hexadecimal addresses from the report.
+xcrun atos -arch arm64 -o "$dwarf" -l "$image_load_address" "$absolute_pc"
+```
+
+A guest Windows address has a different address space. Use the translated module map and guest trace for that address. Keep the first reliable reproducer and retest it after each fix.
+
+## Regression checks for the fork
+
+Run from the fork root. The SDK test uses the bundled PE fixtures, creates a temporary tree and removes it on exit. It builds four products and verifies both unsigned exports. The 64-bit probe expects a special host import for its arithmetic test. Use `tests/ipados64/demo/data/counter64.exe` as the standalone GUI smoke test.
+
+```bash
+python3 -B -m unittest discover -s tests/ios -v
+PYTHON="$py" tests/ios/ports.sh
+tests/ios/touch_ui.sh "$sid"  # booted ARM64 simulator
+# Mac regressions need clang, lld-link and llvm-dlltool on PATH.
+export PYTHON="$py"
+"$py" -I -B tests/pe32/jump.py
+for check in tls work cvtpi mkdir; do tests/pe32/"$check".sh; done
+```
+
+Promote fixes into the shared translator, host, renderer or build tools when they follow an API contract or hardware capability. Keep scene names, DLL sets, saves, account data, artwork and visual quality choices in the private port directory. Regenerate from scratch with an unrelated fixture before treating a project-local change as reusable.

@@ -32,7 +32,9 @@ python3 tools/build_ios.py /path/to/game build/MyGame MyGame.exe --auto \
 ```
 
 - For a **32-bit Steam game** that requires Steam at launch, add `--provision-steam` to verify ownership with Steam running and signed in on your Mac (or `--prepare-wifi` for live verification over Wi-Fi). Without either, Steam calls fail straight away: the build tool warns, and when the game stops the app shows why. Pass `--steam-appid 0` for a Steam game that runs without Steam.
-- For a **64-bit Windows program** that you also want to test in Xcode's **iPad Simulator** without signing, add `--sdk both` (or `--sdk iphonesimulator`). You can pass a relative executable path such as `x64/MyGame.exe` to select a specific build inside subfolders.
+- For **32-bit or 64-bit** simulator builds use `--sdk iphonesimulator --build`. Use `--sdk both --build` to compile separate native products for device and simulator. PE32 creates two projects under the SDK names. PE32+ creates a single project.
+- Add `--ipa /absolute/path/MyGame.ipa` to a device build to export a verified unsigned ZIP64-capable archive, a SHA-256 checksum and matching debug symbols. Requires Python 3.11+ and Xcode.
+- Follow the [Windows game porting guide](docs/WINDOWS-GAME-PORTING.md) for Mac sandbox testing, reusable build options, D3D9 shader recipes, simulator testing, device signing and crash reports. Copy the [port record](docs/PORT-RECORD.md) for each title.
 - The example generates an iPad app. Add `--device-family universal` to include iPhone support.
 - The build lifts and compiles in parallel: one job per CPU core, but at most one per 2 GB of memory, since lifting a big program takes that much. To choose the number yourself, set `DAISY_JOBS`, for example `DAISY_JOBS=4 python3 tools/build_ios.py …`.
 - If you change the build tool itself, run its unit tests. They need neither Xcode nor game files:

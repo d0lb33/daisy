@@ -1,4 +1,4 @@
-#ifdef DAISY_BUILDER   /* build tool only: never part of a built app */
+#if defined(DAISY_BUILDER) || defined(DAISY_IOS_D3D9)
 /* D3D9 fixed function -> MSL. Covers what 2D overlays, menus and simple geometry use: pre-transformed (XYZRHW)
  * and world/view/projection transformed vertices, vertex diffuse/specular, texture coordinate transforms, and the
  * texture stage cascade (COLOROP/ALPHAOP). Lighting is reduced to material/vertex colour.

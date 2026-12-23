@@ -98,8 +98,8 @@ static MTLBlendOperation bop(uint32_t o) {
 
 /* Every shader is one Metal function in Resources/shaders.metallib, made when the app was built (tools/build_shaderlib.py):
    vs_/ps_<hash of its bytecode>, plus a suffix for draw-state variants; ffv_/ffp_<hash of the state> for fixed function.
-   The app cannot make shaders. One that is missing is a build defect: it is reported, its recipe is written to
-   PE2_LEARN_DIR for the next build, and the draw is skipped. */
+   For missing variants, PE32 iOS uses its in-process translator and macOS can use shtool.
+   If neither produces a function, report the missing name and skip the draw. */
 /* where shaders the library lacks are recorded for the next build: PE2_LEARN_DIR, or (64-bit) the d3d9 folder of the
    app's learn folder, kept apart from the Direct3D 11 bytecode there. The 64-bit library is shaders9.metallib. */
 #ifdef DAISY_W64
@@ -167,6 +167,23 @@ static void learn(const char *name, uint32_t kind, const shader_key *k, const vl
     if (k) r.key = *k; if (l) r.link = *l; if (f) r.ff = *f;
     FILE *o = fopen(path, "wb"); if (!o) return; fwrite(&r, sizeof r, 1, o); if (n) fwrite(code, 4, n, o); fclose(o);
 }
+#ifdef DAISY_IOS_D3D9
+/* iOS has no external shtool. Compile only missing variants, then reuse by recipe name. */
+static id<MTLFunction> compile_msl(device *d, NSString *key, NSString *entry, char *source) {
+    if (!source) return nil;
+    MTLCompileOptions *opts = [MTLCompileOptions new];
+    opts.fastMathEnabled = NO;
+    NSError *err = nil;
+    id<MTLLibrary> lib = [d->dev newLibraryWithSource:[NSString stringWithUTF8String:source] options:opts error:&err];
+    free(source);
+    id<MTLFunction> fn = [lib newFunctionWithName:entry];
+    if (fn) d->libs[key] = fn;
+    fprintf(stderr, "d3d: variant %s %s\n", key.UTF8String, fn ? "compiled" : (err.localizedDescription.UTF8String ?: "missing"));
+    [lib release];
+    [opts release];
+    return fn;
+}
+#endif
 static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0, res *ps_for_link) {
     load_library(d);
     shader_key k = *k0;
@@ -194,14 +211,39 @@ static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0,
     if (g_aot) { id<MTLFunction> f = [g_aot newFunctionWithName:ns]; if (f) { d->libs[ns] = f; return f; } }
     { id<MTLFunction> f = source_function(ns); if (f) return f; }
     learn(name, sh->info.ps ? 1 : 0, &k, &link, 0, sh->code, sh->ncode);
-    { id<MTLFunction> f = make_source(name); if (!f) report_missing(name); return f; }
+#ifdef DAISY_IOS_D3D9
+    id<MTLFunction> fn = nil;
+    if (strlen(name) < sizeof k.fname) {
+        snprintf(k.fname, sizeof k.fname, "%s", name);
+        char err[512] = {0};
+        char *src = shader_to_msl(sh->code, sh->ncode, &k, link.n ? &link : NULL, err, sizeof err);
+        if (!src) fprintf(stderr, "d3d: cannot translate %s: %s\n", name, err);
+        fn = compile_msl(d, ns, ns, src);
+    }
+#else
+    id<MTLFunction> fn = make_source(name);
+#endif
+    if (!fn) report_missing(name);
+    return fn;
 }
-static id<MTLFunction> ff_function(const ff_key *f, const vlink *link, int ps) {
+static id<MTLFunction> ff_function(device *d, const ff_key *f, const vlink *link, int ps) {
     struct { ff_key f; vlink l; } key; memset(&key, 0, sizeof key); key.f = *f; if (!ps) key.l = *link;
     char name[48]; snprintf(name, sizeof name, "%s_%016llx", ps ? "ffp" : "ffv", fnv64(&key, sizeof key));
-    id<MTLFunction> fn = [g_aot newFunctionWithName:[NSString stringWithUTF8String:name]];
-    if (!fn) fn = source_function([NSString stringWithUTF8String:name]);
-    if (!fn) { learn(name, ps ? 3 : 2, 0, link, f, 0, 0); fn = make_source(name); if (!fn) report_missing(name); }
+    NSString *ns = [NSString stringWithUTF8String:name];
+    id<MTLFunction> fn = d->libs[ns];
+    if (fn) return [fn retain];
+    fn = [g_aot newFunctionWithName:ns];
+    if (!fn) fn = source_function(ns);
+    if (!fn) {
+        learn(name, ps ? 3 : 2, 0, link, f, 0, 0);
+#ifdef DAISY_IOS_D3D9
+        char *src = ps ? ff_ps_msl(f) : ff_vs_msl(f, link->n ? link : NULL);
+        fn = compile_msl(d, ns, ps ? @"ps_main" : @"vs_main", src);
+#else
+        fn = make_source(name);
+#endif
+        if (!fn) report_missing(name);
+    }
     return fn;
 }
 /* PE2_LEARN_DIR: every shader the game creates, drawn or not */
@@ -242,8 +284,8 @@ static id<MTLRenderPipelineState> pipeline(device *d, pkey *k, const elem *el, i
     id<MTLFunction> vf = vs ? shader_function(d, vs, &k->vk, ps) : nil, pf = ps ? shader_function(d, ps, &k->pk, 0) : nil;
     if (!vs || !ps) {
         load_library(d); vlink link = {0}; if (ps) link = ps->info.link;
-        if (!vs) vf = ff_function(&k->ff, &link, 0);
-        if (!ps) pf = ff_function(&k->ff, &link, 1);
+        if (!vs) vf = ff_function(d, &k->ff, &link, 0);
+        if (!ps) pf = ff_function(d, &k->ff, &link, 1);
     }
     if (!vf || !pf) { [vf release]; [pf release]; d->pipes[key] = [NSNull null]; return nil; }
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
@@ -416,6 +458,10 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
     else { nel = fvf_decl(s->fvf, el); layout_id = 0x80000000u | s->fvf; }
     if (!nel) { static int w; if (!w++) fprintf(stderr, "d3d: draw with no vertex layout\n"); return D3D_OK; }
     res *vs = R(s->vs), *ps = R(s->ps);
+    /* POSITIONT vertices are already in screen space. Keep the pixel shader
+       and leave the bound state intact for the next draw. */
+    for (int i = 0; vs && i < nel; ++i)
+        if (el[i].usage == 9 && el[i].index == 0) vs = NULL;
     pkey k; memset(&k, 0, sizeof k);
     k.vs = vs ? vs->sh_id : 0; k.ps = ps ? ps->sh_id : 0; k.layout_id = layout_id;
     uint32_t inst = 1;
@@ -662,8 +708,21 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
         } else {
             res *ib = R(s->indices); if (!ib) return D3D_OK;
             i16 = ib->fmt == 101; ib->bk->last_use = d->submit;
+            if (((uint64_t)start + nv) * (i16 ? 2 : 4) > ib->size) return D3D_OK;
+#ifdef DAISY_IOS_D3D9
+            /* Use a contiguous index range with the signed base already applied. */
+            if (nv > UINT32_MAX / 4) return D3D_OK;
+            uint32_t *dst;
+            ioff = ring_alloc(d, nv * 4, 16, (void **)&dst, &ibuf);
+            if (!dst) return D3D_OK;
+            for (uint32_t i = 0; i < nv; ++i)
+                dst[i] = (uint32_t)base + (i16 ? ((uint16_t *)ib->bk->mem)[start+i] : ((uint32_t *)ib->bk->mem)[start+i]);
+            base = 0;
+            i16 = 0;
+#else
             ibuf = ib->bk->buf; ioff = start * (i16 ? 2 : 4);
             if (ioff & 3) { void *dst; ioff = ring_alloc(d, nv * 2, 4, &dst, &ibuf); if (!dst) return D3D_OK; memcpy(dst, ib->bk->mem + start * 2, nv * 2); }
+#endif
         }
         [e drawIndexedPrimitives:mp indexCount:nv indexType:i16 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32 indexBuffer:ibuf indexBufferOffset:ioff
                    instanceCount:inst baseVertex:up_ib ? 0 : base baseInstance:0];

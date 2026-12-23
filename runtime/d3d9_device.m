@@ -6,6 +6,9 @@
  * draw or clear for the bound targets and closes when targets change, an upload needs a blit, or the frame ends.
  */
 #include "d3d9_priv.h"
+#ifdef DAISY_IOS_D3D9
+#include "bc_upload.h"
+#endif
 #include <TargetConditionals.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -157,7 +160,11 @@ static res *tex_create(device *d, int kind, uint32_t w, uint32_t h, uint32_t dep
     t->faces = kind == K_CUBE ? 6 : 1;
     MTLTextureDescriptor *td = [MTLTextureDescriptor new];
     td.textureType = kind == K_CUBE ? MTLTextureTypeCube : kind == K_VOL ? MTLTextureType3D : MTLTextureType2D;
-    td.pixelFormat = fi->mtl; td.width = w; td.height = h; td.depth = kind == K_VOL ? dep : 1; td.mipmapLevelCount = t->levels;
+    td.pixelFormat = fi->mtl;
+#ifdef DAISY_IOS_D3D9
+    if (fi->block == 4 && !d->dev.supportsBCTextureCompression) td.pixelFormat = MTLPixelFormatRGBA8Unorm;
+#endif
+    td.width = w; td.height = h; td.depth = kind == K_VOL ? dep : 1; td.mipmapLevelCount = t->levels;
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
     if ((usage & 3) || fi->depth) td.usage |= MTLTextureUsageRenderTarget;
     td.storageMode = MTLStorageModePrivate;
@@ -198,7 +205,7 @@ static res *surf_create(device *d, uint32_t w, uint32_t h, uint32_t fmt, uint32_
 static void readback(device *d, res *t, uint32_t l, uint32_t face) {
     uint32_t i = face * t->levels + l, pitch, rows; level_pitch(t, l, &pitch, &rows);
     uint32_t w, h, dd; level_dims(t, l, &w, &h, &dd);
-    if (t->fi->cv || t->fi->depth) return;
+    if (t->fi->cv || t->fi->depth || (t->fi->block == 4 && t->tex.pixelFormat == MTLPixelFormatRGBA8Unorm)) return;
     id<MTLBuffer> b = [d->dev newBufferWithLength:pitch * rows * dd options:MTLResourceStorageModeShared];
     enc_end(d); cmd_begin(d);
     id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder];
@@ -236,8 +243,15 @@ static void upload_sub(device *d, res *t, uint32_t l, uint32_t face) {
     uint32_t i = face * t->levels + l, pitch, rows; level_pitch(t, l, &pitch, &rows);
     uint32_t w, h, dd; level_dims(t, l, &w, &h, &dd);
     if (!t->shadow[i] || t->fi->depth) return;
-    uint32_t dpitch = t->fi->cv ? w * 4 : pitch;
+    int decode = t->fi->block == 4 && t->tex.pixelFormat == MTLPixelFormatRGBA8Unorm;
+    if (decode) rows = h;
+    uint32_t dpitch = (t->fi->cv || decode) ? w * 4 : pitch;
     id<MTLBuffer> b = [d->dev newBufferWithLength:dpitch * rows * dd options:MTLResourceStorageModeShared];
+    if (!b) return;
+#ifdef DAISY_IOS_D3D9
+    if (decode) unpack_bc(t->shadow[i], b.contents, w, h, dd, (t->fmt >> 24) - '0');
+    else
+#endif
     if (t->fi->cv) { for (uint32_t z = 0; z < dd; z++) for (uint32_t y = 0; y < rows; y++) convert_row(t->fi, t->shadow[i] + z * pitch * rows + y * pitch, (uint8_t *)b.contents + z * dpitch * rows + y * dpitch, w); }
     else memcpy(b.contents, t->shadow[i], pitch * rows * dd);
     enc_end(d); cmd_begin(d);
@@ -255,11 +269,21 @@ static backing *bk_new(device *d, uint32_t size) {
         backing *b = *pp;
         if (b->size >= size && b->size <= size * 2 + 4096 && b->last_use <= atomic_load(&d->done)) { *pp = b->next; b->next = 0; return b; }
     }
+    if (size > UINT32_MAX - 0xfff) return 0;
     backing *b = calloc(1, sizeof *b);
+    if (!b) return 0;
     b->size = (size + 0xfff) & ~0xfffu;
-    b->mem = P(pages_alloc(b->size));
-    if (!b->mem) { fprintf(stderr, "d3d: out of low memory for a %u byte buffer\n", size); free(b); return 0; }
+    gp addr = pages_alloc(b->size);
+    if (!addr) { fprintf(stderr, "d3d: out of low memory for a %u byte buffer\n", size); free(b); return 0; }
+    b->mem = P(addr);
+#ifdef DAISY_IOS_D3D9
+    /* Guest pages are not necessarily valid Metal no-copy allocations on iOS. */
+    b->buf = [d->dev newBufferWithLength:b->size options:MTLResourceStorageModeShared];
+    if (b->buf) memcpy(b->buf.contents, b->mem, size);
+#else
     b->buf = [d->dev newBufferWithBytesNoCopy:b->mem length:b->size options:MTLResourceStorageModeShared deallocator:nil];
+#endif
+    if (!b->buf) { pages_free(addr, b->size); free(b); return 0; }
     return b;
 }
 static void bk_retire(device *d, backing *b) { b->next = d->free_bk; d->free_bk = b; }
@@ -584,14 +608,21 @@ static uint32_t buf_lock(res *b, uint32_t off, gp pp, uint32_t flags) {
     } else if (!(flags & 0x1000) && !(flags & 0x10)) {
         if (b->bk->last_use > atomic_load(&d->done)) wait_for(d, b->bk->last_use);
     }
+    b->locked_off = flags;
     PUTPTR(pp, b->bk->mem + off);
     return D3D_OK;
 }
+static uint32_t buf_unlock(res *b) {
+#ifdef DAISY_IOS_D3D9
+    if (!(b->locked_off & 0x10)) memcpy(b->bk->buf.contents, b->bk->mem, b->size);
+#endif
+    return D3D_OK;
+}
 COM(D3DVB, Lock, 5) { return buf_lock(R(a[0]), a[1], a[3], a[4]); }
-COM(D3DVB, Unlock, 1) { return D3D_OK; }
+COM(D3DVB, Unlock, 1) { return buf_unlock(R(a[0])); }
 COM(D3DVB, GetDesc, 2) { res *b = R(a[0]); uint32_t *o = P(a[1]); o[0] = 0; o[1] = 6; o[2] = b->usage; o[3] = b->pool; o[4] = b->size; o[5] = b->fvf; return 0; }
 COM(D3DIB, Lock, 5) { return buf_lock(R(a[0]), a[1], a[3], a[4]); }
-COM(D3DIB, Unlock, 1) { return D3D_OK; }
+COM(D3DIB, Unlock, 1) { return buf_unlock(R(a[0])); }
 COM(D3DIB, GetDesc, 2) { res *b = R(a[0]); uint32_t *o = P(a[1]); o[0] = b->fmt; o[1] = 7; o[2] = b->usage; o[3] = b->pool; o[4] = b->size; return 0; }
 
 /* ---------------- copies ---------------- */

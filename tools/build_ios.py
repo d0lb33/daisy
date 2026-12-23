@@ -175,7 +175,9 @@ def _ios_env(dev_dir):
 
 
 def _ios_cc(sdk, min_ios):
-    return ["xcrun", "--sdk", "iphoneos", "clang", "-target", f"arm64-apple-ios{min_ios}", "-isysroot", sdk]
+    name, path = sdk
+    triple = f"arm64-apple-ios{min_ios}" + ("-simulator" if name == "iphonesimulator" else "")
+    return ["xcrun", "--sdk", name, "clang", "-target", triple, "-isysroot", path]
 
 
 def _lift32(job):
@@ -190,8 +192,8 @@ def _lift32(job):
         os.path.getmtime(path),
     )
     stamp = d + ".ios.base"
-    if os.path.exists(o) and os.path.exists(stamp) and open(stamp).read() == f"{hex(base)}:{min_ios}" and os.path.getmtime(o) > newest:
-        return job, None, f"{os.path.basename(path)}: up to date (ios-arm64)"
+    if os.path.exists(o) and os.path.exists(stamp) and open(stamp).read() == f"{hex(base)}:{min_ios}:{sdk}:{path}" and os.path.getmtime(o) > newest:
+        return job, None, f"{os.path.basename(path)}: up to date ({sdk[0]}-arm64)"
     for stale in (o, stamp):
         if os.path.exists(stale):
             os.remove(stale)
@@ -254,7 +256,7 @@ def lift_and_compile_all_32(jobs):
             print(f"COMBINE FAILED {path}\n{k.stderr[:3000]}", flush=True)
             continue
         with open(out + ".a64.ios.base", "w") as f:
-            f.write(f"{hex(base)}:{min_ios}")
+            f.write(f"{hex(base)}:{min_ios}:{sdk}:{path}")
 
 
 def detect_steam_appid(gamedir):
@@ -308,17 +310,18 @@ def write_manifest(outdir, app_name, bundle_id, exe_name, regs, jobs, steam_appi
     return manifest_path
 
 
-def write_info_plist(outdir, app_name, bundle_id, steam_appid):
+def write_info_plist(outdir, app_name, bundle_id, steam_appid, display_name=None, build_number=1,
+                     app_version="1.0"):
     plist = {
         "CFBundleDevelopmentRegion": "$(DEVELOPMENT_LANGUAGE)",
-        "CFBundleDisplayName": app_name,
+        "CFBundleDisplayName": display_name or app_name,
         "CFBundleExecutable": "$(EXECUTABLE_NAME)",
         "CFBundleIdentifier": "$(PRODUCT_BUNDLE_IDENTIFIER)",
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": "$(PRODUCT_NAME)",
         "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": "1.0",
-        "CFBundleVersion": "1",
+        "CFBundleShortVersionString": app_version,
+        "CFBundleVersion": str(build_number),
         "LSRequiresIPhoneOS": True,
         "UIApplicationSceneManifest": {
             "UIApplicationSupportsMultipleScenes": False,
@@ -372,7 +375,7 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
                     sources, resources, guest_lib, runtime_dir, ios_dir,
                     extra_frameworks=None, extra_header_paths=None, preproc_defs=None,
                     other_ldflags=None, supported_platforms="iphoneos", sdk_guest_libs=None,
-                    sdkroot="iphoneos"):
+                    sdkroot="iphoneos", build_number=1, app_version="1.0"):
     proj_dir = os.path.join(outdir, f"{app_name}.xcodeproj")
     os.makedirs(proj_dir, exist_ok=True)
 
@@ -460,7 +463,7 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
         "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
         "CLANG_ENABLE_OBJC_ARC": "YES",
         "CODE_SIGN_STYLE": "Automatic",
-        "CURRENT_PROJECT_VERSION": "1",
+        "CURRENT_PROJECT_VERSION": str(build_number),
         "ENABLE_DEBUG_DYLIB": "NO",
         "GCC_PREPROCESSOR_DEFINITIONS": ["$(inherited)", "DAISY_TOUCH_CONTROLLER=1", "DAISY_IOS_DIAGNOSTICS=1"] + list(
             preproc_defs if preproc_defs is not None else ["PE2_IOS_GDI=1", "DAISY_EXTERNAL_GUEST_WINDOW=1"]
@@ -470,7 +473,7 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
         "IPHONEOS_DEPLOYMENT_TARGET": min_ios,
         "LD_RUNPATH_SEARCH_PATHS": ["$(inherited)", "@executable_path/Frameworks"],
         "LIBRARY_SEARCH_PATHS": ["$(inherited)", "$(SRCROOT)"],
-        "MARKETING_VERSION": "1.0",
+        "MARKETING_VERSION": app_version,
         "OTHER_LDFLAGS": ["$(inherited)"] + list(
             other_ldflags if other_ldflags is not None else ["-Wl,-U,_pe2_layer_trace", "-Wl,-U,_pe2_present_surface"]
         ),
@@ -929,13 +932,9 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         sdk_guest_libs[sdk_name] = guest_lib
         print(f"Archived 64-bit guest code ({sdk_name}): {guest_lib}", flush=True)
 
-    write_info_plist(outdir, app_name, bundle_id, 0)
+    write_info_plist(outdir, app_name, bundle_id, 0, args.display_name, args.build_number, args.app_version)
 
     data_link = os.path.join(outdir, "data")
-    if os.path.islink(data_link):
-        os.unlink(data_link)
-    if not os.path.exists(data_link):
-        os.symlink(gamedir, data_link)
     resources = [(data_link, True)] + extra_resources(None, args.asset_catalog)
 
     rt_dir = os.path.join(HERE, "runtime")
@@ -963,15 +962,11 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         other_ldflags=([] if len(sdk_guest_libs) > 1 else [f"-Wl,-force_load,$(SRCROOT)/{os.path.relpath(single_lib, outdir)}"]),
         supported_platforms=supported,
         sdk_guest_libs=(sdk_guest_libs if len(sdk_guest_libs) > 1 else None),
-        sdkroot=sdkroot,
+        sdkroot=sdkroot, build_number=args.build_number, app_version=args.app_version,
     )
     print(f"Generated 64-bit Xcode project: {proj_dir}")
-    if args.sdk == "both":
-        print(f"Next: open {proj_dir} in Xcode (choose iPad Simulator or a paired iPad) and press Run.")
-    elif args.sdk == "iphonesimulator":
-        print(f"Next: open {proj_dir} in Xcode (choose iPad Simulator) and press Run.")
-    else:
-        print(f"Next: open {proj_dir} in Xcode (select your Development Team & iPad) and press Run.")
+    if not args.build and not args.ipa:
+        print(f"Next: open {proj_dir} in Xcode and choose a supported destination.")
 
 
 def uses_guest_api(steam_appid, regs):
@@ -997,8 +992,20 @@ def extra_resources(shader_library, asset_catalog):
     return resources
 
 
+def link_data(outdir, gamedir):
+    link = Path(outdir) / "data"
+    if link.is_symlink():
+        if link.resolve() != Path(gamedir).resolve():
+            raise SystemExit("Output belongs to another game. Use a fresh output directory")
+    elif link.exists():
+        raise SystemExit(f"Refusing to bundle an existing directory or file at {link}")
+    else:
+        link.symlink_to(gamedir, target_is_directory=True)
+
+
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, fromfile_prefix_chars="@",
+                                epilog="Reuse a trusted @options-file with one argument per line.")
     p.add_argument("gamedir", help="Directory containing the Windows program (32-bit or 64-bit) and its assets")
     p.add_argument("outdir", help="Output build directory for lifted objects and generated .xcodeproj")
     p.add_argument("exe", help="Main Windows executable filename inside gamedir")
@@ -1010,13 +1017,20 @@ def main():
     p.add_argument("--steam-appid", type=int, default=None, help="Steam AppID (0 to disable; auto-detected if omitted)")
     p.add_argument("--provision-steam", action="store_true", help="Verify ownership on Mac Steam and embed SteamProfile.plist")
     p.add_argument("--prepare-wifi", action="store_true", help="Generate TLS-pinned WiFiPairing.plist for live LAN verification")
-    p.add_argument("--shader-library", help="iOS shaders.metallib built from D3D9 recipes (32-bit only)")
+    shader = p.add_mutually_exclusive_group()
+    shader.add_argument("--shader-recipes", help="Compile a PE32 D3D9 recipe directory for each selected SDK")
+    shader.add_argument("--shader-library", help="iOS shaders.metallib built from D3D9 recipes (32-bit only)")
     p.add_argument("--asset-catalog", help="Optional .xcassets folder containing AppIcon")
     p.add_argument("--movies-dir", help="Optional folder of pre-transcoded MP4 cutscenes to bundle")
     p.add_argument("--min-ios", default="18.0", help="Minimum iOS / iPadOS deployment target (default: 18.0)")
     p.add_argument("--device-family", choices=["ipad", "universal"], default="ipad")
     p.add_argument("--sdk", choices=["iphoneos", "iphonesimulator", "both"], default="iphoneos",
-                   help="Target SDK for 64-bit builds (default: iphoneos; use 'both' or 'iphonesimulator' for iPad Simulator)")
+                   help="Target SDK. PE32 both creates separate iphoneos/ and iphonesimulator/ projects")
+    p.add_argument("--display-name", help="Home screen label, independent of the target name")
+    p.add_argument("--app-version", default="1.0", help="User-facing app version, e.g. 1.2.3")
+    p.add_argument("--build-number", type=int, default=1, help="Positive CFBundleVersion for matching crash reports")
+    p.add_argument("--build", action="store_true", help="Build unsigned Release products for the chosen SDKs")
+    p.add_argument("--ipa", type=Path, help="Build and verify an unsigned device IPA, checksum and symbols")
     p.add_argument("--base64", default=DEFAULT_BASE64, help="Base virtual address for relocated 64-bit modules (default: 0x10000000000)")
     p.add_argument("--args", default="", help="Optional comma-separated command-line arguments for 64-bit programs")
     p.add_argument("--offline", action="store_true", help="Disable outbound network access for 64-bit programs")
@@ -1024,19 +1038,37 @@ def main():
 
     gamedir = os.path.abspath(args.gamedir)
     outdir = os.path.abspath(args.outdir)
+    if Path(outdir).resolve().is_relative_to(Path(gamedir).resolve()):
+        p.error("Keep generated files outside the game directory")
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", args.app_version):
+        p.error("--app-version must have one to three numeric components")
+    if args.build_number < 1:
+        p.error("--build-number must be positive")
+    if args.ipa:
+        if sys.version_info < (3, 11):
+            p.error("--ipa requires Python 3.11 or newer")
+        if args.sdk == "iphonesimulator":
+            p.error("--ipa needs iphoneos or both")
+        if args.ipa.resolve().is_relative_to(Path(gamedir).resolve()) or args.ipa.suffix != ".ipa":
+            p.error("Choose a new .ipa outside the game directory")
+        if any(os.path.lexists(str(args.ipa) + ext) for ext in ("", ".sha256", ".symbols")):
+            p.error("Archive or sidecar already exists. Choose a new --ipa name")
+    if args.sdk == "both" and args.shader_library:
+        p.error("Use --shader-recipes for both SDKs or supply one library per invocation")
     os.makedirs(outdir, exist_ok=True)
     app_name = check_name(args.name) if args.name is not None else (
         re.sub(r"[^A-Za-z0-9]", "", os.path.splitext(os.path.basename(args.exe))[0]) or "DaisyGame")
     bundle_id = check_bundle_id(args.bundle_id or f"local.daisy.{file_stem(app_name).replace('_', '-')}")
 
-    env, sdk = xcode_env("iphoneos")
-    dev_dir = env.get("DEVELOPER_DIR", "")
-    print(f"Using iOS SDK: {sdk}")
+    modes = ["iphoneos", "iphonesimulator"] if args.sdk == "both" else [args.sdk]
 
     exe_path = find_exe(gamedir, args.exe)
     if is_pe64(exe_path):
-        if args.shader_library:
-            raise SystemExit("--shader-library currently supports PE32 only")
+        link_data(outdir, gamedir)
+        env, _ = xcode_env("iphoneos")
+        dev_dir = env.get("DEVELOPER_DIR", "")
+        if args.shader_library or args.shader_recipes:
+            raise SystemExit("--shader-library and --shader-recipes currently support PE32 only")
         ignored = [flag for flag, used in (
             ("--provision-steam", args.provision_steam), ("--prepare-wifi", args.prepare_wifi),
             ("--steam-appid", bool(args.steam_appid)), ("--movies-dir", bool(args.movies_dir)),
@@ -1045,11 +1077,41 @@ def main():
             warn(f"{', '.join(ignored)} {'is' if len(ignored) == 1 else 'are'} not supported for 64-bit programs "
                  "yet and will be ignored.")
         build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_path)
+        for target in modes:
+            build_product(args, outdir, app_name, gamedir, target, env)
         return
 
-    if args.sdk != "iphoneos":
-        raise SystemExit(f"--sdk {args.sdk}: {os.path.basename(exe_path)} is a 32-bit program, and 32-bit programs "
-                         "are built for physical devices only.")
+    for target in modes:
+        dest = os.path.join(outdir, target) if args.sdk == "both" else outdir
+        os.makedirs(dest, exist_ok=True)
+        link_data(dest, gamedir)
+        env, sdk_path = xcode_env(target)
+        print(f"Using {target} SDK: {sdk_path}")
+        build_ios_32(args, gamedir, dest, app_name, bundle_id, env, (target, sdk_path), exe_path)
+        build_product(args, dest, app_name, gamedir, target, env)
+
+
+def build_product(args, outdir, name, gamedir, target, env):
+    package = args.ipa if target == "iphoneos" else None
+    if not args.build and not package:
+        return
+    project = Path(outdir) / (name + ".xcodeproj")
+    derived = Path(outdir) / "Derived"
+    platform = "iOS Simulator" if target == "iphonesimulator" else "iOS"
+    subprocess.run(["xcodebuild", "-project", project, "-scheme", name, "-configuration", "Release",
+                    "-sdk", target, "-destination", "generic/platform=" + platform,
+                    "-derivedDataPath", derived, "ARCHS=arm64", "CODE_SIGNING_ALLOWED=NO", "build"],
+                   check=True, env=env)
+    app = derived / "Build" / "Products" / ("Release-" + target) / (name + ".app")
+    print(f"Built {app}", flush=True)
+    if package:
+        subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "tools", "package_ios.py"),
+                        app, gamedir, package, "--symbols"], check=True, env=env)
+
+
+def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path):
+    dev_dir = env.get("DEVELOPER_DIR", "")
+    target, _ = sdk
     ignored = [flag for flag, used in (
         ("--base64", args.base64 != DEFAULT_BASE64), ("--args", bool(args.args)), ("--offline", args.offline),
     ) if used]
@@ -1101,7 +1163,7 @@ def main():
     guest_lib = os.path.join(outdir, f"lib{file_stem(app_name)}Guest.a")
     if os.path.exists(guest_lib):
         os.remove(guest_lib)
-    subprocess.run(["xcrun", "--sdk", "iphoneos", "libtool", "-static", "-o", guest_lib] + [j[3] + ".ios.o" for j in jobs],
+    subprocess.run(["xcrun", "--sdk", target, "libtool", "-static", "-o", guest_lib] + [j[3] + ".ios.o" for j in jobs],
                    check=True, env=env)
     print(f"Archived guest code: {guest_lib}")
 
@@ -1124,18 +1186,17 @@ def main():
 
     movies_dir_name = os.path.basename(os.path.abspath(args.movies_dir)) if args.movies_dir else "Films"
     manifest_c = write_manifest(outdir, app_name, bundle_id, exe_basename, regs, jobs, steam_appid, movies_dir_name)
-    write_info_plist(outdir, app_name, bundle_id, steam_appid)
+    write_info_plist(outdir, app_name, bundle_id, steam_appid, args.display_name, args.build_number, args.app_version)
 
-    # Link game data folder cleanly (symlink into outdir/data so Xcode bundles it as a folder reference).
     data_link = os.path.join(outdir, "data")
-    if os.path.islink(data_link) or os.path.exists(data_link):
-        if os.path.islink(data_link):
-            os.unlink(data_link)
-    if not os.path.exists(data_link):
-        os.symlink(gamedir, data_link)
-
     resources = [(data_link, True)]
-    resources += extra_resources(args.shader_library, args.asset_catalog)
+    library = args.shader_library
+    if args.shader_recipes:
+        library = os.path.join(outdir, "shaders.metallib")
+        subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "tools", "ios_shaderlib.py"),
+                        args.shader_recipes, library, "--sdk", target, "--min-ios", args.min_ios],
+                       check=True, env=env)
+    resources += extra_resources(library, args.asset_catalog)
     if args.movies_dir and os.path.isdir(args.movies_dir):
         movies_link = os.path.join(outdir, movies_dir_name)
         if os.path.islink(movies_link):
@@ -1156,6 +1217,8 @@ def main():
         if not f.endswith((".c", ".m")) or f in RUNTIME_SKIP:
             continue
         flags = "-fno-objc-arc -w" if f in MRC_FILES else "-w"
+        if f in ("d3d9_device.m", "d3d9_draw.m", "d3d9_shader.c", "d3d9_ff.c"):
+            flags += " -DDAISY_IOS_D3D9"
         if f in ("dsound.c",):
             flags += " -O2"
         sources.append((os.path.join(rt_dir, f), flags))
@@ -1175,9 +1238,11 @@ def main():
     proj_dir = write_xcodeproj(
         outdir, app_name, bundle_id, args.min_ios, args.device_family, args.team_id,
         sources, resources, guest_lib, rt_dir, ios_dir,
+        supported_platforms=target, sdkroot=target, build_number=args.build_number, app_version=args.app_version,
     )
     print(f"Generated Xcode project: {proj_dir}")
-    print(f"Next: open {proj_dir} in Xcode (select your Development Team & iPad) and press Run.")
+    if not args.build and not args.ipa:
+        print(f"Next: open {proj_dir} in Xcode and select a {target} destination.")
 
 
 if __name__ == "__main__":
