@@ -858,7 +858,9 @@ class Rewriter:
                 # Mac function's plain ret cannot take that, so it becomes the rewritten one first
                 pre = ['mov r9d, dword ptr [esp]', 'cmp r9d, 0xa0000000', f'jae {k}h', 'call _pe2_fix_r9',
                        'mov dword ptr [esp], r9d', f'{k}h:']
-            return pre + [f'mov r11d, {self.operand(ops[0])}', 'cmp r11d, 0xa0000000', f'jae {k}', 'call _pe2_fix_r11', f'{k}:', 'jmp r11']
+            # A near jump with a 16-bit operand clears the high half of EIP.
+            move = 'movzx' if o.size == 2 else 'mov'
+            return pre + [f'{move} r11d, {self.operand(o)}', 'cmp r11d, 0xa0000000', f'jae {k}', 'call _pe2_fix_r11', f'{k}:', 'jmp r11']
         if m == 'ret':
             n = ops[0].imm if ops else 0
             k = self.L(rva) + '_r'
