@@ -213,12 +213,21 @@ void pe2_set_mode(gp h, int mw, int mh) {
     g_display_h = (uint32_t)mh;
     GuestWindow *w = windowFor(h);
     if (w) {
+        /* A game may hand Direct3D a hidden one-pixel popup, expecting
+           exclusive fullscreen mode to make its rendering surface visible. */
+        bool reveal = !w->visible && w->width == 1 && w->height == 1 &&
+                      (w->style & 0x80000000u) && !(w->style & childStyle);
+        if (reveal) {
+            w->visible = true;
+            w->style |= visibleStyle;
+        }
         w->width = mw;
         w->height = mh;
         dispatch_async(dispatch_get_main_queue(), ^{
             UIView *v = g_views[@(h)];
             if ([v isKindOfClass:DaisyGuestPanel.class]) {
                 DaisyGuestPanel *p = (DaisyGuestPanel *)v;
+                if (reveal) p.hidden = NO;
                 p.guestSize = CGSizeMake(mw, mh);
                 p.canvas.bounds = CGRectMake(0, 0, mw, mh);
                 [p setNeedsLayout];
