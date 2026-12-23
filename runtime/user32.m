@@ -180,7 +180,9 @@ void pe2_set_mouse_capture(int on) {
 }
 
 void pe2_pump_events(void) {
-    if (!g_app) return;
+    /* A render thread can call Present while the main thread waits for it.
+       Leave AppKit events to the main thread's message pump. */
+    if (![NSThread isMainThread] || !g_app) return;
     @autoreleasepool {
         NSEvent *e;
         while ((e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES])) {
