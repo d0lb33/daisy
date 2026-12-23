@@ -793,12 +793,91 @@ NATIVE(kernel32, UnmapViewOfFile, 1) {
     mmap(P(a[0]), sz, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0); pages_free(a[0], sz); return 1;
 }
 NATIVE(kernel32, FlushViewOfFile, 2) { return msync(P(a[0] & ~0xfffu), (a[1] ? a[1] : 4096) + (a[0] & 0xfff), MS_SYNC) == 0; }
-/* thread-pool work runs at once on the submitting thread */
-typedef struct { uint32_t cb, ctx; } tpw;
-NATIVE(kernel32, CreateThreadpoolWork, 3) { tpw *w = lo_alloc(sizeof *w, 1); w->cb = a[0]; w->ctx = a[1]; return A32(w); }
-NATIVE(kernel32, SubmitThreadpoolWork, 1) { tpw *w = P(a[0]); uint32_t args[3] = {0, w->ctx, a[0]}; pe2_callback(w->cb, args, 3); return 0; }
-NATIVE(kernel32, WaitForThreadpoolWorkCallbacks, 2) { return 0; }
-NATIVE(kernel32, CloseThreadpoolWork, 1) { lo_free(P(a[0])); return 0; }
+/* Submit must return before the callback needs the submitting thread's locks.
+   Keep a bounded set of workers so each can reuse its guest stack and TLS. */
+typedef struct { uint32_t cb, ctx, pending, running, closed, waiters; } tpw;
+typedef struct tp_job { tpw *work; struct tp_job *next; } tp_job;
+static pthread_mutex_t tp_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t tp_ready = PTHREAD_COND_INITIALIZER, tp_done = PTHREAD_COND_INITIALIZER;
+static tp_job *tp_head, *tp_tail;
+static unsigned tp_workers, tp_idle;
+
+static void tp_release(tpw *w) {
+    if (w->closed && !w->pending && !w->running && !w->waiters) lo_free(w);
+}
+
+static void *tp_worker(void *unused) {
+    pe2_teb = pe2_new_teb(1 << 20);
+    pe2_thread_attach(1);
+    pthread_mutex_lock(&tp_lock);
+    for (;;) {
+        tp_idle++;
+        while (!tp_head) pthread_cond_wait(&tp_ready, &tp_lock);
+        tp_idle--;
+        tp_job *j = tp_head;
+        if (!(tp_head = j->next)) tp_tail = NULL;
+        tpw *w = j->work;
+        w->pending--; w->running++;
+        pthread_mutex_unlock(&tp_lock);
+        uint32_t args[3] = {A32(j), w->ctx, A32(w)};
+        pe2_callback(w->cb, args, 3);
+        lo_free(j);
+        pthread_mutex_lock(&tp_lock);
+        w->running--;
+        pthread_cond_broadcast(&tp_done);
+        tp_release(w);
+    }
+}
+NATIVE(kernel32, CreateThreadpoolWork, 3) {
+    tpw *w = lo_alloc(sizeof *w, 1);
+    if (!w) { set_last_error(8); return 0; }
+    w->cb = a[0]; w->ctx = a[1]; return A32(w);
+}
+NATIVE(kernel32, SubmitThreadpoolWork, 1) {
+    tpw *w = P(a[0]); tp_job *j = lo_alloc(sizeof *j, 1);
+    if (!j) { set_last_error(8); return 0; }
+    j->work = w;
+    pthread_mutex_lock(&tp_lock);
+    if (tp_workers < 8 && (!tp_idle || tp_head)) {
+        pthread_t th;
+        pthread_attr_t attr; pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 1 << 20);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (!pthread_create(&th, &attr, tp_worker, NULL)) tp_workers++;
+        pthread_attr_destroy(&attr);
+    }
+    if (!tp_workers) { pthread_mutex_unlock(&tp_lock); lo_free(j); set_last_error(8); return 0; }
+    w->pending++;
+    if (tp_tail) tp_tail->next = j; else tp_head = j;
+    tp_tail = j;
+    pthread_cond_signal(&tp_ready);
+    pthread_mutex_unlock(&tp_lock); return 0;
+}
+NATIVE(kernel32, WaitForThreadpoolWorkCallbacks, 2) {
+    tpw *w = P(a[0]);
+    pthread_mutex_lock(&tp_lock);
+    w->waiters++;
+    if (a[1]) {
+        tp_job **p = &tp_head;
+        tp_tail = NULL;
+        while (*p) {
+            tp_job *j = *p;
+            if (j->work == w) { *p = j->next; w->pending--; lo_free(j); }
+            else { tp_tail = j; p = &j->next; }
+        }
+        pthread_cond_broadcast(&tp_done);
+    }
+    while (w->pending || w->running) pthread_cond_wait(&tp_done, &tp_lock);
+    w->waiters--;
+    tp_release(w);
+    pthread_mutex_unlock(&tp_lock); return 0;
+}
+NATIVE(kernel32, CloseThreadpoolWork, 1) {
+    tpw *w = P(a[0]);
+    pthread_mutex_lock(&tp_lock);
+    w->closed = 1; tp_release(w);
+    pthread_mutex_unlock(&tp_lock); return 0;
+}
 NATIVE(kernel32, FreeLibraryWhenCallbackReturns, 2) { return 0; }
 /* Microsoft's concurrency runtime (linked into WinMerge) looks these Vista functions up with GetProcAddress once it
    sees a Vista-or-later version, and later calls the pointers without checking them: a missing one is a jump to
