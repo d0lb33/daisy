@@ -81,6 +81,12 @@ class ExecutableTest(unittest.TestCase):
 
 
 class ResourceTest(unittest.TestCase):
+    def test_guest_api(self):
+        regs = [("app.exe",), ("Steam_API.dll",)]
+        self.assertTrue(build_ios.uses_guest_api(0, regs))
+        self.assertFalse(build_ios.uses_guest_api(1, regs))
+        self.assertFalse(build_ios.uses_guest_api(0, regs[:1]))
+
     def test_extra_resources(self):
         self.assertEqual(build_ios.extra_resources(None, None), [])
         with tempfile.TemporaryDirectory() as d:

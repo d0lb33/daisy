@@ -167,7 +167,9 @@ static void *guestThreadMain(void *arg) {
         snprintf(exeWin, sizeof exeWin, "%s\\%s", pe2_gamedir_win, pe2_module_rel(pe2_program_exe));
         pe2_set_cmdline(exeWin, 0, NULL);
 
+#ifndef DAISY_GUEST_STEAM_API
         if (pe2_ios_steam_appid) pe2_ios_steam_begin();
+#endif
 
         NSString *summary = nil;
         g_exit_armed = 1;
@@ -180,9 +182,11 @@ static void *guestThreadMain(void *arg) {
         }
         g_exit_armed = 0;
 
+#ifndef DAISY_GUEST_STEAM_API
         NSString *steamProblem = pe2_ios_steam_appid ? pe2_ios_steam_problem() : nil;
         if (steamProblem) summary = [summary stringByAppendingFormat:@"\n\n%@", steamProblem];
         if (pe2_ios_steam_appid) pe2_ios_steam_finish();
+#endif
         if (completion) completion(summary);
     }
     return NULL;

@@ -970,6 +970,10 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         print(f"Next: open {proj_dir} in Xcode (select your Development Team & iPad) and press Run.")
 
 
+def uses_guest_api(steam_appid, regs):
+    return not steam_appid and any(name.lower() == "steam_api.dll" for name, *_ in regs)
+
+
 def extra_resources(shader_library, asset_catalog):
     """Xcode must copy shaders.metallib verbatim and compile an optional asset catalog."""
     resources = []
@@ -1152,9 +1156,16 @@ def main():
             flags += " -O2"
         sources.append((os.path.join(rt_dir, f), flags))
     sources.append((os.path.join(rt_dir, "arm64", "glue.c"), "-O2 -w"))
+    # A native DLL takes precedence over a lifted one in the loader. Avoid
+    # registering the inactive bridge over an explicitly supplied guest DLL.
+    guest_api = uses_guest_api(steam_appid, regs)
     for f in sorted(os.listdir(ios_dir)):
+        if guest_api and f == "steam_ios.m":
+            continue
         if f.endswith((".c", ".m")) and f not in IOS32_SKIP:
             flags = "-O2" if f == "gdi_uikit.m" else ""
+            if guest_api and f == "AppHost.m":
+                flags = "-DDAISY_GUEST_STEAM_API=1"
             sources.append((os.path.join(ios_dir, f), flags))
 
     proj_dir = write_xcodeproj(
