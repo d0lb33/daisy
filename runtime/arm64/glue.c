@@ -457,6 +457,12 @@ void a64_crash_report(int sig, siginfo_t *si, void *uc_) {
     fprintf(stderr, "pe2: signal %d pc=%#llx addr=%p", sig, (unsigned long long)pc, si->si_addr);
     if (fa - (uint64_t)(uintptr_t)pe2_mem < WINDOW) fprintf(stderr, " (guest address %#x)", (uint32_t)fa);
     fputc('\n', stderr);
+#ifdef DAISY_IOS_DIAGNOSTICS
+    fprintf(stderr, "pe2: native lr=%#llx fp=%#llx sp=%#llx\n",
+            (unsigned long long)__darwin_arm_thread_state64_get_lr(*s),
+            (unsigned long long)__darwin_arm_thread_state64_get_fp(*s),
+            (unsigned long long)__darwin_arm_thread_state64_get_sp(*s));
+#endif
     uint32_t g = guest_of_pc(pc);
     if (g) fprintf(stderr, "pe2: in the lifted block at guest address %#x\n", g);
     else { Dl_info di; if (dladdr((void *)(uintptr_t)pc, &di) && di.dli_sname) fprintf(stderr, "pe2: in %s\n", di.dli_sname); }

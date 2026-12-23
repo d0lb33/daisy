@@ -3,6 +3,9 @@
 #import <os/lock.h>
 #import "TouchController.h"
 #import "TouchState.h"
+#ifdef DAISY_IOS_DIAGNOSTICS
+#import "Diagnostics.h"
+#endif
 
 static os_unfair_lock padLock = OS_UNFAIR_LOCK_INIT;
 static TouchState state;
@@ -254,6 +257,15 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     close.frame = CGRectMake(254,6,46,46);
     close.tintColor = ink(0xdce6ef,.75);
     [_card addSubview:close];
+#ifdef DAISY_IOS_DIAGNOSTICS
+    UIButton *share = [UIButton buttonWithType:UIButtonTypeSystem];
+    [share setImage:symbol(@"square.and.arrow.up",17) forState:UIControlStateNormal];
+    share.accessibilityLabel = @"Share diagnostics logs";
+    share.tintColor = accent();
+    share.frame = CGRectMake(209,6,44,46);
+    [share addTarget:self action:@selector(shareLogs:) forControlEvents:UIControlEventTouchUpInside];
+    [_card addSubview:share];
+#endif
     [self label:@"Touch controller" y:14 size:20].font = [UIFont boldSystemFontOfSize:20];
     _show = [self toggle:@"Show controls" key:showKey y:58];
     _autoHide = [self toggle:@"Auto-hide after 10s" key:autoKey y:102];
@@ -318,6 +330,12 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     [nc addObserver:self selector:@selector(reset) name:UISceneWillDeactivateNotification object:nil];
     return self;
 }
+
+#ifdef DAISY_IOS_DIAGNOSTICS
+- (void)shareLogs:(UIButton *)sender {
+    daisy_logs_share(sender,self);
+}
+#endif
 
 - (void)activate {
     self.hidden = NO;

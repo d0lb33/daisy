@@ -8,6 +8,9 @@
  *  5. Catches ExitProcess / TerminateProcess gracefully via pe2_host_exit so the app displays status & Relaunch.
  */
 #import <UIKit/UIKit.h>
+#ifdef DAISY_IOS_DIAGNOSTICS
+#import "Diagnostics.h"
+#endif
 #ifdef DAISY_TOUCH_CONTROLLER
 #import "TouchController.h"
 #endif
@@ -287,6 +290,9 @@ configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+#ifdef DAISY_IOS_DIAGNOSTICS
+        daisy_logs_start();
+#endif
         return UIApplicationMain(argc, argv, nil, NSStringFromClass(DaisyAppDelegate.class));
     }
 }

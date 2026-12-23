@@ -2,8 +2,14 @@
 set -eu
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp/probe"; rmdir "$tmp"' EXIT
-xcrun --sdk iphonesimulator clang -target arm64-apple-ios18.0-simulator \
-    -fobjc-arc -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
-    -Wall -Werror touch_ui.m -o "$tmp/probe"
+trap 'rm -f "$tmp/probe" "$tmp/logprobe" "$tmp/Current.log" "$tmp/Previous.log"; rmdir "$tmp"' EXIT
+compile_probe() {
+    xcrun --sdk iphonesimulator clang -target arm64-apple-ios18.0-simulator \
+        -fobjc-arc -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
+        -Wall -Werror "$@"
+}
+compile_probe -DDAISY_IOS_DIAGNOSTICS=1 touch_ui.m ../../ios/Diagnostics.m -o "$tmp/probe"
 xcrun simctl spawn "${1:-booted}" "$tmp/probe"
+compile_probe diagnostics.m -o "$tmp/logprobe"
+xcrun simctl spawn "${1:-booted}" "$tmp/logprobe" "$tmp" first
+xcrun simctl spawn "${1:-booted}" "$tmp/logprobe" "$tmp" second

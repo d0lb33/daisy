@@ -8,6 +8,9 @@
  *  5. Forwards hardware keyboard presses and provides the root view/VC for w64/user32.m UIKit windows & alerts.
  */
 #import <UIKit/UIKit.h>
+#ifdef DAISY_IOS_DIAGNOSTICS
+#import "Diagnostics.h"
+#endif
 #ifdef DAISY_TOUCH_CONTROLLER
 #import "TouchController.h"
 #endif
@@ -243,6 +246,9 @@ configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+#ifdef DAISY_IOS_DIAGNOSTICS
+        daisy_logs_start();
+#endif
         return UIApplicationMain(argc, argv, nil, NSStringFromClass(Daisy64AppDelegate.class));
     }
 }

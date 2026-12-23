@@ -108,7 +108,8 @@ the last input may need a first D-pad or stick movement.
   use the entire canvas for pointer input. The gear remains accessible.
 - **Input log** shows the player-one read count, packet number, recent
   buttons and stick axes. Changes read by the game also go to stderr in the
-  Xcode console. Logging is off by default. Preferences are saved per app.
+  session log when diagnostics are enabled. Input logging is off by default.
+  Preferences are saved per app.
 - Player one remains connected when the overlay fades or is hidden. A physical
   controller shares that slot. Its buttons work alongside touch, and a moved
   virtual stick takes over its corresponding axis pair until centered.
@@ -118,3 +119,27 @@ behavior. With an arm64 simulator booted, run `tests/ios/touch_ui.sh <UDID>`
 to exercise UIKit hit testing, control tracking and simultaneous inputs. The
 standalone probe dispatches the registered actions itself because it runs
 without UIApplication. Also test a real game to verify system event delivery.
+
+### Collecting iOS diagnostics
+
+New generated projects use `ios/Diagnostics.m` and
+`DAISY_IOS_DIAGNOSTICS=1`. Diagnostics redirect stderr to
+`Documents/DAISY Logs/Current.log` before the game starts. The next launch
+moves it to `Previous.log` and retains one more generation as `Older.log`.
+The runtime also rolls over files larger than 4 MiB at its next periodic
+check. Capture the logs promptly after a failure. Files stay local unless
+you choose to share them. Review logs for file paths or game details before
+sending.
+
+Open the controller gear and tap the share icon, or open the app's directory
+in Files and select **DAISY Logs**. File sharing makes the app's Documents
+directory visible. The runtime keeps its seeded game data in Application
+Support. A tap on the share icon opens the system share sheet with snapshots
+of the available logs.
+
+Logs include the OS and app build, main image address, process memory,
+thermal state, lifecycle events, the renderer's frame statistics, guest
+signal reports and uncaught Objective-C exception details when available.
+Input tracing is independently switchable. A system kill or a failure before
+the process reaches main can leave no final error line. Keep the matching
+executable and dSYM on the build machine for symbolication.
