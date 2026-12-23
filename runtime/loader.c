@@ -544,6 +544,18 @@ static uint32_t load_module(const char *name) {
     snprintf(m->name, sizeof m->name, "%s", r->name);
     m->base = base; m->size = size; m->entry_rva = rd32(img + opt + 16); m->is_dll = (chars & 0x2000) != 0;
     { uint32_t ce = clr_native_entry(img, opt); if (ce) m->entry_rva = ce; }
+    /* Reserve static TLS in image order, before loading dependencies. The
+       executable can use slot zero directly (FS:[0x2c] followed by [0]),
+       even if an imported DLL also has a TLS directory. DLL initialization
+       must see the executable's TLS, including its initial data. */
+    uint32_t tlsd = rd32(img + opt + 96 + 8 * 9);
+    if (tlsd) {
+        m->has_tls = 1; m->tls_index = g_tls_count++;
+        m->tls_start = rd32(img + tlsd); m->tls_end = rd32(img + tlsd + 4); m->tls_zero = rd32(img + tlsd + 16);
+        uint32_t *idxp = P(rd32(img + tlsd + 8)); *idxp = m->tls_index;
+        tls_for_thread(pe2_teb);
+        if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: static TLS %s slot %u\n", m->name, m->tls_index);
+    }
     pthread_mutex_unlock(&g_ldr);
 
     /* imports */
@@ -572,14 +584,6 @@ static uint32_t load_module(const char *name) {
         fprintf(stderr, "pe2: %s imports %u functions DAISY does not have yet:", m->name, g_nmissing - m_missing0);
         for (uint32_t i = m_missing0; i < g_nmissing; i++) fprintf(stderr, " %s", g_missing[i]);
         fprintf(stderr, "\n");
-    }
-    /* static TLS */
-    uint32_t tlsd = rd32(img + opt + 96 + 8 * 9);
-    if (tlsd) {
-        m->has_tls = 1; m->tls_index = g_tls_count++;
-        m->tls_start = rd32(img + tlsd); m->tls_end = rd32(img + tlsd + 4); m->tls_zero = rd32(img + tlsd + 16);
-        uint32_t *idxp = P(rd32(img + tlsd + 8)); *idxp = m->tls_index;
-        tls_for_thread(pe2_teb);
     }
     m->refs = 1;
     if (m->is_dll) { m->pristine = malloc(m->size); memcpy(m->pristine, img, m->size); }
