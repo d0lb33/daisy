@@ -3,7 +3,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
-#ifdef __wasm__
+#ifdef DAISY_NOT_MAC
 #define SL_GL 1
 #else
 #define SL_GL 0

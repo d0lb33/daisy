@@ -1,7 +1,7 @@
 /* The browser under the runtime: how the program starts, what the page is told, rests, thread numbers and sound.
    The program runs on a worker (PROXY_TO_PTHREAD), so it may wait as it does on Windows while the page stays free. */
 #include "../pe2.h"
-#include "web.h"
+#include "../portable/page.h"
 #include <AudioToolbox/AudioToolbox.h>
 #include <emscripten.h>
 #include <emscripten/threading.h>
@@ -14,25 +14,59 @@
 const struct mach_header_64 _mh_execute_header;
 
 /* ---- threads */
-void web_rest(uint64_t ns) { emscripten_thread_sleep((double)ns / 1e6); }
-uint32_t web_tid_of(pthread_t t) { return ((uint32_t)(uintptr_t)t >> 3) & 0x0fffffff; }
-uint32_t web_tid(void) { return web_tid_of(pthread_self()); }
+void host_rest(uint64_t ns) { emscripten_thread_sleep((double)ns / 1e6); }
+uint32_t host_tid_of(pthread_t t) { return ((uint32_t)(uintptr_t)t >> 3) & 0x0fffffff; }
+uint32_t host_tid(void) { return host_tid_of(pthread_self()); }
 int pthread_main_np(void) { return emscripten_is_main_browser_thread(); }
 
 /* ---- the page. Without one (the tests, under Node) it all goes to the log. */
-void web_status(const char *what) {
+void host_status(const char *what) {
     fprintf(stderr, "web: %s\n", what);
     MAIN_THREAD_EM_ASM({ if (Module.onStatus) Module.onStatus(UTF8ToString($0)); }, what);
 }
-void web_title(const char *title) { MAIN_THREAD_EM_ASM({ if (Module.onTitle) Module.onTitle(UTF8ToString($0)); }, title); }
-void web_pointer(int held) { MAIN_THREAD_ASYNC_EM_ASM({ if (Module.onPointer) Module.onPointer($0); }, held); }
-int web_ask(const char *title, const char *message, int choice) {
+void host_title(const char *title) { MAIN_THREAD_EM_ASM({ if (Module.onTitle) Module.onTitle(UTF8ToString($0)); }, title); }
+void host_pointer(int held) { MAIN_THREAD_ASYNC_EM_ASM({ if (Module.onPointer) Module.onPointer($0); }, held); }
+int host_ask(const char *title, const char *message, int choice) {
     return MAIN_THREAD_EM_ASM_INT({
         const t = UTF8ToString($0) + "\n\n" + UTF8ToString($1);
         if (typeof window == "undefined") return 1;
         if ($2) return window.confirm(t) ? 1 : 0;
         window.alert(t); return 1;
     }, title, message, choice);
+}
+
+/* ---- graphics. The context is on a canvas of its own that is never on the page: a finished frame goes to the page as an
+   image, and the program waits for the page to have shown the one before it. That is its vertical sync. */
+#include <GLES3/gl3.h>
+#include <mach/mach_time.h>
+static double secs(void) { return mach_absolute_time() / 1e9; }
+static _Atomic uint32_t g_sent, g_shown, g_away;   /* frames given to the page and shown by it; it is out of sight */
+FROM_HOST uint32_t *web_frame_words(int i) { return (uint32_t *)(i == 0 ? &g_sent : i == 1 ? &g_shown : &g_away); }
+EM_JS_DEPS(web_host, "$GL,$PThread");
+int host_gl_open(int w, int h) {
+    int ok = EM_ASM_INT({
+        if (typeof OffscreenCanvas == "undefined") return 0;
+        const c = new OffscreenCanvas($0, $1);
+        const id = GL.createContext(c, {alpha: false, depth: false, stencil: false, antialias: false, preserveDrawingBuffer: false, powerPreference: "high-performance", majorVersion: 2, minorVersion: 0});
+        if (!id) return 0;
+        GL.makeContextCurrent(id); const gl = GL.currentContext.GLctx;
+        const has = n => gl.getExtension(n) ? 1 : 0;
+        c.addEventListener("webglcontextlost", () => console.error("d3d: the browser took the graphics context away"));
+        return 1 | has("WEBGL_compressed_texture_s3tc") << 1 | has("EXT_texture_filter_anisotropic") << 2 | has("EXT_color_buffer_float") << 3 | has("EXT_depth_clamp") << 4;
+    }, w, h);
+    if (ok) MAIN_THREAD_EM_ASM({ const w = PThread.pthreads[$0]; if (w) w.addEventListener("message", e => { if (e.data.frame) Module.onFrame(e.data.frame); }); }, pthread_self());
+    return ok;
+}
+void host_gl_size(int w, int h) { EM_ASM({ const c = GL.currentContext.GLctx.canvas; c.width = $0; c.height = $1; }, w, h); }
+double host_gl_show(void) {
+    uint32_t n = ++g_sent;
+    EM_ASM({ const b = GL.currentContext.GLctx.canvas.transferToImageBitmap(); postMessage({frame: b}, [b]); });
+    double t0 = secs();
+    for (uint32_t s; (int32_t)(n - 1 - (s = g_shown)) > 0 || g_away;) {
+        emscripten_futex_wait(g_away ? &g_away : &g_shown, g_away ? 1 : s, 250);
+        if (!g_away && secs() - t0 > 1) break;                       /* the page is busy: the game goes on */
+    }
+    return secs() - t0;
 }
 
 /* ---- sound. The mixers fill buffers for Core Audio's queue; here a thread of the queue's own asks for them and puts them in
@@ -89,7 +123,7 @@ int main(int argc, char **argv) {
 #ifdef WEB_OPFS
     /* the browser's own private file store; the page put the game's files there */
     int bad = wasmfs_create_directory("/store", 0777, wasmfs_create_opfs_backend());
-    if (bad) { web_status("This browser cannot open its private file store."); return 1; }
+    if (bad) { host_status("This browser cannot open its private file store."); return 1; }
 #endif
     if (argc > 1) setenv("PE2_ROOT", argv[1], 1);
     char *none[] = {(char *)pe2_program_exe, 0};
@@ -97,11 +131,11 @@ int main(int argc, char **argv) {
     pe2_set_cwd_win(pe2_gamedir_win);
     char exe[512]; snprintf(exe, sizeof exe, "%s\\%s", pe2_gamedir_win, pe2_module_rel(pe2_program_exe));
     pe2_set_cmdline(exe, 0, 0);
-    web_status("Running");
+    host_status("Running");
     t_armed = 1;
     if (!setjmp(t_exit)) pe2_run(pe2_program_exe);
     t_armed = 0;
-    char said[80]; snprintf(said, sizeof said, "The game ended (code %u).", g_code); web_status(said);
+    char said[80]; snprintf(said, sizeof said, "The game ended (code %u).", g_code); host_status(said);
     fflush(0); emscripten_force_exit((int)g_code);
 }
 

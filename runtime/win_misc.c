@@ -1,6 +1,6 @@
 /* advapi32 (registry), ws2_32/wsock32 (sockets), user32/shell32/dbghelp/psapi pieces the server needs. */
 #include "pe2.h"
-#ifdef __wasm__                              /* only the BSDs keep an address's length in it */
+#ifdef DAISY_NOT_MAC                              /* only the BSDs keep an address's length in it */
 #define SA_SETLEN(x) (void)0
 #else
 #define SA_SETLEN(x) (x)

@@ -567,7 +567,7 @@ NATIVE(advapi32, RegDeleteKeyExW, 4) { pe2_fn f = pe2_native_fn("advapi32.dll", 
 
 /* ---------------- bcrypt: ECDSA P-256 signature checks (the Inno Setup tools verify their own files with them)
    on the system's Security framework; random numbers; key generation and signing are not available ---------------- */
-#ifndef __wasm__
+#ifndef DAISY_NOT_MAC
 #include <Security/Security.h>
 typedef struct { uint32_t magic, kind; SecKeyRef key; uint8_t blob[72]; } bkey;   /* kind: 1 algorithm provider (ECDSA P-256), 2 RNG, 3 public key */
 #define BMAGIC 0x42435259u

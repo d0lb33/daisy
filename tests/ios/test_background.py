@@ -30,7 +30,8 @@ class BackgroundTest(unittest.TestCase):
         for folder in ("runtime", "w64", "ios"):
             for path in (root / folder).rglob("*.[cm]"):
                 text = path.read_text(errors="replace")
-                if "AudioQueueStart(" in text and path.name != "Background.m":
+                own = path.parent.name in ("wasm", "android")       # these are the queue itself, with a pause of their own
+                if "AudioQueueStart(" in text and path.name != "Background.m" and not own:
                     self.assertIn("Background.h", text, path)
 
 

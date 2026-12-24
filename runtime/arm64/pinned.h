@@ -93,7 +93,11 @@ typedef struct { uint64_t a; a64_blk fn; } __attribute__((aligned(16))) a64_way;
 #define A64_XLOAD(k) xmm_t a64x##k = c->x[k];
 /* FPCR.AH, for the program's own code only (A64_AFP). A NaN's sign does not change there, and compilers make constants by
    negating one, so the Mac's code runs without it. Reading the register is free, writing it takes some 40 cycles */
+#ifdef A64_AFP
 #define A64_AH 2ull
+#else
+#define A64_AH 0ull
+#endif
 static inline uint64_t a64_fpcr(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
 static inline void a64_fpmode(uint64_t v) { if (a64_fpcr() != v) __asm__ volatile("msr fpcr, %0" : : "r"(v)); }
 /* A call of the program is a call of the processor, and its return a return, so the processor knows where a return leads
@@ -102,7 +106,12 @@ static inline void a64_fpmode(uint64_t v) { if (a64_fpcr() != v) __asm__ volatil
    another than its own goes there (A64_CALLED). A program that leaves calls without returning (longjmp, an exception, a
    change of stacks) leaves their frames on our stack, which A64_DISPATCHER clears when they are many */
 A64_BLOCK void a64_ret(A64_PARAMS);
-__asm__(".text\n.p2align 2\n_a64_ret: ret\n");      /* every file its own: always in reach */
+#ifdef __APPLE__
+#define A64_SYM(n) "_" #n
+#else
+#define A64_SYM(n) #n
+#endif
+__asm__(".text\n.p2align 2\n" A64_SYM(a64_ret) ": ret\n");      /* every file its own: always in reach */
 #define A64_RET(to) MUSTTAIL return a64_ret(c A64_GPRS(A64_GARG) A64_MARG, A64_ANY(greg_t, A64_NFL), A64_ANY(greg_t, A64_NFA), to, A64_ANY(uint32_t, A64_NOP), A64_ANY(uint32_t, A64_NCF) A64_XMMS(A64_XARG))
 #define A64_RET_FLAGS(to, fl) MUSTTAIL return a64_ret(c A64_GPRS(A64_GARG) A64_MARG, fl, 0, to, FOP(F_RAW, 2), 0 A64_XMMS(A64_XARG))
 #define A64_PIN(n, k, h) register greg_t p_##n __asm__("x" #h) = n;

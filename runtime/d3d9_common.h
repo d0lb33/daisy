@@ -1,6 +1,6 @@
 /* The parts of the Direct3D 9 device that are the same over any graphics system: the objects a program holds, what is
  * bound, every state call, state blocks, declarations and shader objects. Included once by each device: d3d9_device.m
- * (Metal) and wasm/d3d9_web.c (WebGL), which define what a texture and a buffer are made of. */
+ * (Metal) and portable/d3d9_gl.c (OpenGL ES, WebGL), which define what a texture and a buffer are made of. */
 #pragma once
 #include <pthread.h>
 #include <stdio.h>
@@ -226,7 +226,7 @@ extern uint32_t pe2_d3d9_obj;
 COM(IDirect3DDevice9, GetDirect3D, 2) { PUTOBJ(a[1], pe2_d3d9_obj); if (pe2_d3d9_obj) ((uint32_t *)P(pe2_d3d9_obj))[CO_REF]++; return pe2_d3d9_obj ? D3D_OK : D3DERR_INVALIDCALL; }
 COM(IDirect3DDevice9, GetDeviceCaps, 2) { pe2_d3d_caps(P(a[1])); return D3D_OK; }
 COM(IDirect3DDevice9, GetDisplayMode, 3) { DEV; uint32_t *m = P(a[2]); m[0] = d->pp[0]; m[1] = d->pp[1]; m[2] = 60; m[3] = 22; return D3D_OK; }
-COM(IDirect3DDevice9, GetCreationParameters, 2) { DEV; uint32_t *c = P(a[1]); c[0] = 0; c[1] = 1; PUTPTR(A32(c + 2), d->hwnd); c[2 + sizeof(gp) / 4] = 0x40; return D3D_OK; }
+COM(IDirect3DDevice9, GetCreationParameters, 2) { DEV; uint32_t *c = P(a[1]); c[0] = 0; c[1] = 1; memcpy(c + 2, &d->hwnd, sizeof(gp)); c[2 + sizeof(gp) / 4] = 0x40; return D3D_OK; }
 COM(IDirect3DDevice9, SetCursorProperties, 4) { return D3D_OK; }
 COM(IDirect3DDevice9, SetCursorPosition, 4) { return 0; }
 COM(IDirect3DDevice9, ShowCursor, 2) { return 0; }

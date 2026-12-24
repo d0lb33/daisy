@@ -269,16 +269,16 @@ NATIVE(kernel32, DeleteCriticalSection, 1) {
     }
     return 0;
 }
-#ifdef __wasm__
-/* A browser's thread cannot give up its processor. A program that lets go of a lock, gives way and takes it again would
+#ifdef DAISY_NOT_MAC
+/* A browser's thread cannot give up its processor, and Android's goes on at once when another one is free. A program that lets go of a lock, gives way and takes it again would
  * keep everyone else out: Hit & Run's frame does this to let its loading thread in. So giving way after letting go of a
  * lock another thread waits for lasts until that thread has it, or two milliseconds. */
 static _Atomic uint32_t g_cswait[4096], g_csgot[4096]; static __thread uint32_t t_csleft;
 #define CSN(cs) ((cs)[4] & 4095)
-static void cs_block(uint32_t *cs, pthread_mutex_t *m) { uint32_t n = CSN(cs); g_cswait[n]++; pthread_mutex_lock(m); g_cswait[n]--; g_csgot[n]++; emscripten_futex_wake(&g_csgot[n], 8); }
+static void cs_block(uint32_t *cs, pthread_mutex_t *m) { uint32_t n = CSN(cs); g_cswait[n]++; pthread_mutex_lock(m); g_cswait[n]--; g_csgot[n]++; host_futex_wake(&g_csgot[n], 8); }
 static void give_way(void) {
     uint32_t n = t_csleft; if (!n) return;
-    t_csleft = 0; uint32_t was = g_csgot[n]; if (g_cswait[n]) emscripten_futex_wait(&g_csgot[n], was, 2);
+    t_csleft = 0; uint32_t was = g_csgot[n]; if (g_cswait[n]) host_futex_wait(&g_csgot[n], was, 2);
 }
 #else
 #define cs_block(cs, m) pthread_mutex_lock(m)
@@ -295,7 +295,7 @@ NATIVE(kernel32, TryEnterCriticalSection, 1) {
 }
 NATIVE(kernel32, LeaveCriticalSection, 1) {
     uint32_t *cs = P(a[0]); cs[1]--; if (--cs[2] == 0) cs[3] = 0; pthread_mutex_unlock(cs_mutex(cs));
-#ifdef __wasm__
+#ifdef DAISY_NOT_MAC
     t_csleft = CSN(cs);
 #endif
     return 0;

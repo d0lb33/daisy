@@ -3,7 +3,7 @@
 #pragma once
 #include "../w64/xpad_state.h"
 
-#if defined(DAISY_TOUCH_CONTROLLER) || defined(PE2_TEST_PAD)
+#if defined(DAISY_TOUCH_CONTROLLER) || defined(PE2_TEST_PAD) || defined(__ANDROID__)
 int pe2_di_pad(xpad *p);  /* NULL queries presence without consuming a tap */
 #else
 static inline int pe2_di_pad(xpad *p) { (void)p; return 0; }

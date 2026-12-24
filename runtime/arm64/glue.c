@@ -55,7 +55,21 @@ static void set_win_err(char *err, size_t cap, const char *msg) {
     if (err && cap) snprintf(err, cap, "%s", msg);
 }
 
-#ifndef __wasm__
+#if defined(__ANDROID__)
+/* The launcher (runtime/android/boot.c) has reserved the window and had this library loaded inside it, at PE2_HOSTALIAS.
+   So the runtime's own data has a guest address as it stands, and no alias is needed. */
+extern const char __ehdr_start[], _end[];
+int pe2_arm64_init_window(char *err, size_t errcap) {
+    if (pe2_mem) return 0;
+    uint64_t lo = (uint64_t)(uintptr_t)__ehdr_start, base = lo & ~(WINDOW - 1);
+    if ((uint32_t)lo != PE2_HOSTALIAS) { set_win_err(err, errcap, "the game was not loaded at its place in the 4 GB guest window"); return -1; }
+    if (mprotect((void *)(uintptr_t)(base + 0x10000), PE2_HOSTALIAS - 0x10000, PROT_READ | PROT_WRITE)) { set_win_err(err, errcap, "cannot open the 4 GB guest window"); return -1; }
+    pe2_mem = (uint8_t *)(uintptr_t)base; pe2_img_lo = lo; pe2_img_hi = (uint64_t)(uintptr_t)_end;
+    return 0;
+}
+static void die(const char *m) { fprintf(stderr, "pe2: %s\n", m); fflush(stderr); _exit(70); }
+__attribute__((constructor(101))) static void window_init(void) { char err[160] = {0}; if (pe2_arm64_init_window(err, sizeof err)) die(err); }
+#elif !defined(__wasm__)
 static int find_own_image(uint64_t *out_lo, uint64_t *out_hi) {
     const struct mach_header_64 *h = (const struct mach_header_64 *)&_mh_execute_header;
     intptr_t slide = 0;
@@ -511,13 +525,21 @@ void a64_fx(cpu_t *c, int op) { (void)op; a64_unimpl(c, 0, "x87 operation"); }
 void a64_crash_report(int sig, siginfo_t *si, void *uc_) { (void)si; (void)uc_; fprintf(stderr, "pe2: signal %d\n", sig); if (t_cpu) dump(t_cpu); }
 #else
 void a64_crash_report(int sig, siginfo_t *si, void *uc_) {
+#ifdef __ANDROID__
+    const mcontext_t *s = &((ucontext_t *)uc_)->uc_mcontext; uint64_t pc = s->pc;
+#define HOST_X(k) s->regs[k]
+#else
     _STRUCT_ARM_THREAD_STATE64 *s = &((ucontext_t *)uc_)->uc_mcontext->__ss;
     uint64_t pc = __darwin_arm_thread_state64_get_pc(*s);
+#define HOST_X(k) s->__x[k]
+#endif
     uint64_t fa = (uint64_t)(uintptr_t)si->si_addr;
     fprintf(stderr, "pe2: signal %d pc=%#llx addr=%p", sig, (unsigned long long)pc, si->si_addr);
     if (fa - (uint64_t)(uintptr_t)pe2_mem < WINDOW) fprintf(stderr, " (guest address %#x)", (uint32_t)fa);
     fputc('\n', stderr);
-#ifdef DAISY_IOS_DIAGNOSTICS
+#ifdef __ANDROID__
+    fprintf(stderr, "pe2: native lr=%#llx fp=%#llx sp=%#llx\n", (unsigned long long)s->regs[30], (unsigned long long)s->regs[29], (unsigned long long)s->sp);
+#elif defined(DAISY_IOS_DIAGNOSTICS)
     fprintf(stderr, "pe2: native lr=%#llx fp=%#llx sp=%#llx\n",
             (unsigned long long)__darwin_arm_thread_state64_get_lr(*s),
             (unsigned long long)__darwin_arm_thread_state64_get_fp(*s),
@@ -525,7 +547,7 @@ void a64_crash_report(int sig, siginfo_t *si, void *uc_) {
 #endif
     uint32_t g = guest_of_pc(pc);
 #ifdef A64_PINNED_REGS
-    if (g && t_cpu) for (int k = 0; k < 8; k++) t_cpu->r[k] = (uint32_t)s->__x[21 + k];   /* where a block gets them, and mostly keeps them */
+    if (g && t_cpu) for (int k = 0; k < 8; k++) t_cpu->r[k] = (uint32_t)HOST_X(21 + k);   /* where a block gets them, and mostly keeps them */
 #endif
     if (g) fprintf(stderr, "pe2: in the lifted block at guest address %#x\n", g);
     else { Dl_info di; if (dladdr((void *)(uintptr_t)pc, &di) && di.dli_sname) fprintf(stderr, "pe2: in %s\n", di.dli_sname); }

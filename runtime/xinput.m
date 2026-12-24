@@ -1,7 +1,12 @@
 /* Games import XInput by ordinal as well as by name. Use the same controller
    mapping as the 64-bit runtime. Rumble is not implemented. */
 #include "pe2.h"
+#ifdef DAISY_NOT_MAC
+#include "../w64/xpad_state.h"
+uint32_t xstate(uint32_t i, uint32_t *packet, xpad *out, int guide);      /* runtime/android/android_host.c */
+#else
 #include "../w64/xpad.h"
+#endif
 
 static uint32_t xi_state(uint32_t *a, int guide) {
     if (!a[1]) return 87;

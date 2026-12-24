@@ -67,7 +67,9 @@ void a64_trap(cpu_t *c, greg_t addr, int kind) __attribute__((noreturn));
 #ifdef __wasm__
 #include "../wasm/pinned.h"
 #else
+#ifndef __ANDROID__                /* phones without it are common there */
 #define A64_AFP 1
+#endif
 #include "pinned.h"
 #endif
 #else

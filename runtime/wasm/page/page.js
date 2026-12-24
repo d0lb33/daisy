@@ -90,7 +90,7 @@ async function play() {
     Atomics.add(game.HEAPU32, shown, 1); Atomics.notify(new Int32Array(game.HEAPU32.buffer), shown);
   };
   requestAnimationFrame(beat);
-  document.addEventListener("visibilitychange", () => { const h = document.hidden ? 1 : 0; Atomics.store(game.HEAPU32, away, h); Atomics.notify(new Int32Array(game.HEAPU32.buffer), away); if (h) { game._web_release_all(); sound?.suspend(); } else sound?.resume(); });
+  document.addEventListener("visibilitychange", () => { const h = document.hidden ? 1 : 0; Atomics.store(game.HEAPU32, away, h); Atomics.notify(new Int32Array(game.HEAPU32.buffer), away); if (h) { game._host_release_all(); sound?.suspend(); } else sound?.resume(); });
   input(screen, () => wants);
   addEventListener("beforeunload", e => e.preventDefault());         /* closing the page by accident would lose the game */
 }
@@ -113,22 +113,22 @@ function pad() {
     const [lx, ly, rx, ry] = g.axes, far = 0.3; if (lx < -far) now.add("KeyA"); if (lx > far) now.add("KeyD"); if (ly < -far) now.add("KeyW"); if (ly > far) now.add("KeyS");
     if (rx < -far) now.add("Numpad4"); if (rx > far) now.add("Numpad6"); if (ry < -far) now.add("Numpad8"); if (ry > far) now.add("Numpad2");
   }
-  const send = (k, down) => { if (typeof k === "number") game._web_mouse(k + (down ? 0 : 1), -1, -1); else game._web_key(KEYS[k][1], KEYS[k][0], down ? 1 : 0, 0); };
+  const send = (k, down) => { if (typeof k === "number") game._host_mouse(k + (down ? 0 : 1), -1, -1); else game._host_key(KEYS[k][1], KEYS[k][0], down ? 1 : 0, 0); };
   for (const k of padHeld) if (!now.has(k)) send(k, false); for (const k of now) if (!padHeld.has(k)) send(k, true); padHeld = now;
 }
 function input(screen, wants) {
   const key = (e, down) => {
     const k = KEYS[e.code]; if (!k || e.metaKey) return; e.preventDefault();
-    const ch = !down ? 0 : e.key.length === 1 && !e.ctrlKey && !e.altKey ? e.key.charCodeAt(0) : { Enter: 13, Backspace: 8, Tab: 9, Escape: 27 }[e.key] || 0; game._web_key(k[1], k[0], down ? 1 : 0, ch);
+    const ch = !down ? 0 : e.key.length === 1 && !e.ctrlKey && !e.altKey ? e.key.charCodeAt(0) : { Enter: 13, Backspace: 8, Tab: 9, Escape: 27 }[e.key] || 0; game._host_key(k[1], k[0], down ? 1 : 0, ch);
   };
-  addEventListener("keydown", e => key(e, true)); addEventListener("keyup", e => key(e, false)); addEventListener("blur", () => game._web_release_all());
+  addEventListener("keydown", e => key(e, true)); addEventListener("keyup", e => key(e, false)); addEventListener("blur", () => game._host_release_all());
   const locked = () => document.pointerLockElement === screen;
   const spot = e => { const b = screen.getBoundingClientRect(), s = Math.min(b.width / screen.width, b.height / screen.height); return [(e.clientX - b.left - (b.width - screen.width * s) / 2) / s, (e.clientY - b.top - (b.height - screen.height * s) / 2) / s].map((v, i) => Math.max(0, Math.min(v, (i ? screen.height : screen.width) - 1))); };
-  screen.addEventListener("pointermove", e => { if (locked()) game._web_turn(e.movementX, e.movementY); else game._web_mouse(0, ...spot(e)); });
-  const button = (e, down) => { const b = e.button === 0 ? 1 : e.button === 2 ? 3 : 0; if (!b) return; e.preventDefault(); const p = locked() ? [-1, -1] : spot(e); game._web_mouse(b + (down ? 0 : 1), ...p); };
+  screen.addEventListener("pointermove", e => { if (locked()) game._host_turn(e.movementX, e.movementY); else game._host_mouse(0, ...spot(e)); });
+  const button = (e, down) => { const b = e.button === 0 ? 1 : e.button === 2 ? 3 : 0; if (!b) return; e.preventDefault(); const p = locked() ? [-1, -1] : spot(e); game._host_mouse(b + (down ? 0 : 1), ...p); };
   screen.addEventListener("pointerdown", e => { screen.focus(); if (wants() && !locked()) screen.requestPointerLock()?.catch?.(() => {}); if (!locked()) screen.setPointerCapture(e.pointerId); button(e, true); });
   screen.addEventListener("pointerup", e => button(e, false)); screen.addEventListener("contextmenu", e => e.preventDefault());
-  screen.addEventListener("wheel", e => { e.preventDefault(); game._web_wheel(-Math.sign(e.deltaY) * 120); }, { passive: false });
+  screen.addEventListener("wheel", e => { e.preventDefault(); game._host_wheel(-Math.sign(e.deltaY) * 120); }, { passive: false });
 }
 
 $("zip").onclick = () => $("zipfile").click(); $("folder").onclick = () => $("dirfiles").click();

@@ -1,11 +1,10 @@
-/* user32 for a browser: windows, messages, the keyboard and the pointer. Made after ios/user32_uikit.m: windows are records,
-   the one with a Direct3D device shows on the page's canvas, and the page (runtime/wasm/page.js) calls web_key, web_mouse
-   and web_turn as things happen. */
+/* user32 where there is no Mac: windows, messages, the keyboard and the pointer. Made after ios/user32_uikit.m: windows are records,
+   the one with a Direct3D device shows on the page's canvas or the phone's screen, and the app around the game (page.h) calls host_key, host_mouse
+   and host_turn as things happen. */
 #include "../pe2.h"
 #include "../input.h"
 #include "../../w64/pointer_state.h"
-#include "web.h"
-#include <emscripten.h>
+#include "page.h"
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -42,7 +41,7 @@ int pe2_dik_pop(uint8_t *scan, int *down, uint32_t *time, uint32_t *seq) {
     return 1;
 }
 void pe2_pump_events(void) { /* the page sends its events on its own thread */ }
-void pe2_set_mouse_capture(int on) { pe2_mouse_captured = on ? 1 : 0; web_pointer(on); }
+void pe2_set_mouse_capture(int on) { pe2_mouse_captured = on ? 1 : 0; host_pointer(on); }
 
 /* ---- Win32 constants & tables ---- */
 enum {
@@ -357,7 +356,7 @@ static uint32_t createWindowImpl(const uint32_t *a, bool wide) {
     }
 
     const char *title = wide ? wideText(a[2], -1) : ansiText(a[2], -1);
-    if (!child && title[0]) web_title(title);
+    if (!child && title[0]) host_title(title);
     bool visible = (a[3] & visibleStyle) != 0;
     w->visible = visible;
     if (!child) g_active_hwnd = handle;
@@ -399,7 +398,7 @@ NATIVE(user32, SetCapture, 1) { return a[0]; }
 NATIVE(user32, ReleaseCapture, 0) { return 1; }
 NATIVE(user32, ClipCursor, 1) {
     pthread_mutex_lock(&g_qlock);
-    g_seen.clipped = a[0] != 0; if (!a[0]) web_pointer(0);
+    g_seen.clipped = a[0] != 0; if (!a[0]) host_pointer(0);
     if (a[0]) memcpy(g_seen.clip, P(a[0]), sizeof g_seen.clip);
     pthread_mutex_unlock(&g_qlock);
     return 1;
@@ -568,7 +567,7 @@ NATIVE(user32, FindWindowW, 2) { return a[1] ? 0 : n_user32_FindWindowA(a); }
 static uint32_t showMessageBox(const char *title, const char *message, uint32_t flags) {
     static const uint8_t yes[8] = {1, 1, 5, 6, 6, 2, 11, 1}, no[8] = {1, 2, 3, 7, 7, 2, 2, 1};
     fprintf(stderr, "message box: %s: %s\n", title, message);
-    return web_ask(title, message, (flags & 7) != 0) ? yes[flags & 7] : no[flags & 7];
+    return host_ask(title, message, (flags & 7) != 0) ? yes[flags & 7] : no[flags & 7];
 }
 
 NATIVE(user32, MessageBoxA, 4) { return showMessageBox(ansiText(a[2], -1), ansiText(a[1], -1), a[3]); }
@@ -673,24 +672,24 @@ NATIVE(user32, GetDC, 1) { return a[0] ? a[0] : desktopHwnd; }
 NATIVE(user32, ReleaseDC, 2) { return 1; }
 
 /* ---- what the page calls, on its own thread */
-EMSCRIPTEN_KEEPALIVE void web_key(int vk, int scan, int down, int ch) {
+FROM_HOST void host_key(int vk, int scan, int down, int ch) {
     if (scan <= 0 || scan > 255 || vk <= 0 || vk > 255) return;
     if (down && pe2_dik[scan]) { if (ch && g_active_hwnd) postMessage((GuestMessage){.window = g_active_hwnd, .message = WM_CHAR, .wparam = (uint16_t)ch, .lparam = 1}); return; }
     uint32_t lp = sendKey((uint8_t)vk, (uint8_t)scan, down);
     if (down && ch && g_active_hwnd) postMessage((GuestMessage){.window = g_active_hwnd, .message = WM_CHAR, .wparam = (uint16_t)ch, .lparam = lp});
 }
 /* what: 0 moved, 1 left down, 2 left up, 3 right down, 4 right up. The place is in the program's pixels. */
-EMSCRIPTEN_KEEPALIVE void web_mouse(int what, double x, double y) {
+FROM_HOST void host_mouse(int what, double x, double y) {
     static const uint32_t m[] = {WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP};
     if (x < 0) { x = g_cursor_x; y = g_cursor_y; }                    /* a held pointer: its buttons are where it is */
     if (what >= 0 && what < 5) updatePointer(g_active_hwnd, x, y, m[what]);
 }
-EMSCRIPTEN_KEEPALIVE void web_turn(double dx, double dy) { turnPointer(g_active_hwnd, dx, dy); }
-EMSCRIPTEN_KEEPALIVE void web_wheel(int d) { pe2_mouse_dz += d; }
-EMSCRIPTEN_KEEPALIVE int web_width(void) { return (int)g_display_w; }
-EMSCRIPTEN_KEEPALIVE int web_height(void) { return (int)g_display_h; }
+FROM_HOST void host_turn(double dx, double dy) { turnPointer(g_active_hwnd, dx, dy); }
+FROM_HOST void host_wheel(int d) { pe2_mouse_dz += d; }
+FROM_HOST int host_width(void) { return (int)g_display_w; }
+FROM_HOST int host_height(void) { return (int)g_display_h; }
 /* the page is out of sight or lost the keyboard: nothing stays held */
-EMSCRIPTEN_KEEPALIVE void web_release_all(void) {
+FROM_HOST void host_release_all(void) {
     for (int s = 1; s < 256; s++) if (pe2_dik[s]) { pe2_dik[s] = 0; pe2_dik_event((uint8_t)s, 0); }
     memset(pe2_vk, 0, sizeof pe2_vk); memset(pe2_mouse_btn, 0, sizeof pe2_mouse_btn); g_lbtn_down = g_rbtn_down = false;
 }

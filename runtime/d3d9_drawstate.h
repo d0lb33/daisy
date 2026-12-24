@@ -1,5 +1,5 @@
 /* What a draw is made of, from the Direct3D state alone: the vertex layout, and the constants and keys of the shaders and
- * of the fixed-function stages. Shared by the Metal (d3d9_draw.m) and WebGL (wasm/d3d9_web.c) renderers. */
+ * of the fixed-function stages. Shared by the Metal (d3d9_draw.m) and OpenGL ES (portable/d3d9_gl.c) renderers. */
 #pragma once
 #include "d3d9_priv.h"
 #include <stdlib.h>

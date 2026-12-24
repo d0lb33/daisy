@@ -11,7 +11,7 @@
 #include <wchar.h>
 #include <spawn.h>
 #include <sys/mount.h>
-#ifdef __wasm__
+#ifdef DAISY_NOT_MAC
 #include <sys/vfs.h>
 #else
 #include <CommonCrypto/CommonDigest.h>
@@ -141,7 +141,7 @@ NATIVE(d3d9, D3DPERF_SetOptions, 1) { return 0; }
 /* ---- C runtime (ucrt names) ---- */
 CDECL(msvcrt, mbrlen) { mbstate_t st; memset(&st, 0, sizeof st); return (uint32_t)mbrlen(P(a[0]), a[1], &st); }
 
-#ifndef __wasm__
+#ifndef DAISY_NOT_MAC
 /* ---- hashes (CryptCreateHash over CommonCrypto): MD5, SHA-1, SHA-256 ---- */
 typedef struct { uint32_t alg, used; union { CC_MD5_CTX m; CC_SHA1_CTX s1; CC_SHA256_CTX s2; } c; uint8_t out[32]; int done; } cryh;
 static cryh g_h[64];
@@ -255,7 +255,7 @@ NATIVE(advapi32, LsaFreeMemory, 1) { return 0; }
 
 /* sndPlaySound / PlaySound with a file name (SND_FILENAME, or a plain name for sndPlaySound): the system sound
    player, which plays a .wav once without blocking. A resource or alias name plays nothing. */
-#ifdef __wasm__
+#ifdef DAISY_NOT_MAC
 static uint32_t play_file(char *u) { free(u); return 0; }
 #else
 #include <AudioToolbox/AudioToolbox.h>

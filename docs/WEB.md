@@ -25,12 +25,12 @@ Before you put a page online: `site` holds the game's translated program, which 
 | Processor | The same translated C (`pe2mac/lift_a64.py`), compiled by Emscripten. `runtime/wasm/pinned.h` gives its macros their WebAssembly meaning |
 | Memory | One 2 GB block, and a guest address is an address in it. The game's modules and heap are below 1 GB, Emscripten's own data above |
 | Threads | Workers with shared memory. A thread cannot give up its processor, so `Sleep(0)` hands a released lock to the thread waiting for it (`runtime/k32_core.c`) |
-| Direct3D 9 | WebGL 2 (`runtime/wasm/d3d9_web.c`). The shader translator writes GLSL there and Metal's language elsewhere, from the same code. Direct3D 8 goes through a d3d8to9 bridge, as on iOS |
-| Windows and input | `runtime/wasm/user32_web.c`, and the page's `page.js` for keys, the pointer and controllers |
+| Direct3D 9 | WebGL 2 (`runtime/portable/d3d9_gl.c`). The shader translator writes GLSL there and Metal's language elsewhere, from the same code. Direct3D 8 goes through a d3d8to9 bridge, as on iOS |
+| Windows and input | `runtime/portable/user32.c`, and the page's `page.js` for keys, the pointer and controllers |
 | Sound | DirectSound mixes as usual, and an audio worklet plays it |
 | Files | Emscripten's WASMFS over the browser's origin private file system |
 
-`runtime/wasm/host.h` stands in for the few Mac functions the shared runtime calls.
+`runtime/portable/host.h` stands in for the few Mac functions the shared runtime calls.
 
 ## Controls
 

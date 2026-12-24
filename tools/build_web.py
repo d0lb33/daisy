@@ -32,15 +32,18 @@ def layout(gamedir, exe, dlls):
     return out
 
 
+def rt_name(path): return 'rt_' + ('port_' if os.path.basename(os.path.dirname(path)) == 'portable' else '') + os.path.basename(path)
+
+
 def newest(paths): return max(os.path.getmtime(p) for p in paths)
 
 
-def lift(job, src):
+def lift(job, src, env=ENV):
     path, pfx, base, _ = job; d = os.path.join(src, pfx + '.a64'); stamp = d + '.stamp'
     tools = [os.path.join(HERE, 'pe2mac', f) for f in os.listdir(os.path.join(HERE, 'pe2mac')) if f.endswith('.py')]
     if os.path.exists(stamp) and open(stamp).read() == f'{base:#x}' and os.path.getmtime(stamp) > newest(tools + [path]): return
     shutil.rmtree(d, ignore_errors=True)
-    r = subprocess.run([sys.executable, '-I', '-B', os.path.join(HERE, 'pe2mac', 'lift_a64.py'), path, pfx, d, '--base', hex(base)], env=ENV, capture_output=True, text=True)
+    r = subprocess.run([sys.executable, '-I', '-B', os.path.join(HERE, 'pe2mac', 'lift_a64.py'), path, pfx, d, '--base', hex(base)], env=env, capture_output=True, text=True)
     if r.returncode: raise SystemExit(f'could not translate {path}\n{r.stdout[-2000:]}{r.stderr[-3000:]}')
     open(stamp, 'w').write(f'{base:#x}'); print('translated', os.path.basename(path), flush=True)
 
@@ -54,10 +57,10 @@ def fresh(obj, cmd):
     except (OSError, IndexError): return False
 
 
-def compile_all(units, jobs):
+def compile_all(units, jobs, cc=('emcc', *COMMON)):
     todo = []
     for src, obj, flags in units:
-        cmd = ['emcc', *COMMON, *flags, '-MMD', '-MF', obj + '.d', '-c', src, '-o', obj]
+        cmd = [*cc, *flags, '-MMD', '-MF', obj + '.d', '-c', src, '-o', obj]
         if not fresh(obj, ' '.join(cmd)): todo.append((src, obj, cmd))
     if not todo: return
     print(f'compiling {len(todo)} of {len(units)} files', flush=True); t0 = time.time(); bad = []
@@ -95,18 +98,18 @@ def main():
     man = os.path.join(src, 'manifest.c'); text = open(new).read(); os.remove(new)
     if not os.path.exists(man) or open(man).read() != text: open(man, 'w').write(text)
 
-    rt = os.path.join(HERE, 'runtime'); web = os.path.join(rt, 'wasm')
-    inc = ['-I' + os.path.join(rt, 'arm64'), '-I' + rt]; host = ['-include', os.path.join(web, 'host.h'), '-I' + os.path.join(web, 'include'), *inc, '-DDAISY_IOS_D3D9']
+    rt = os.path.join(HERE, 'runtime'); web, port = os.path.join(rt, 'wasm'), os.path.join(rt, 'portable')
+    inc = ['-I' + os.path.join(rt, 'arm64'), '-I' + rt]; host = ['-include', os.path.join(port, 'host.h'), '-I' + os.path.join(port, 'include'), *inc, '-DDAISY_IOS_D3D9']
     units = []
     for _, pfx, _, _ in mods:
         d = os.path.join(src, pfx + '.a64')
         units += [(os.path.join(d, f), os.path.join(obj, f + '.o'), ['-O' + a.opt, '-I' + d, *inc]) for f in sorted(os.listdir(d)) if f.endswith('.c')]
     files = [os.path.join(rt, f) for f in sorted(os.listdir(rt)) if f.endswith('.c') and f not in SKIP]
-    files += [os.path.join(rt, 'arm64', 'glue.c'), os.path.join(rt, 'd3d9_api.m'), man] + [os.path.join(web, f) for f in sorted(os.listdir(web)) if f.endswith('.c')]
+    files += [os.path.join(rt, 'arm64', 'glue.c'), os.path.join(rt, 'd3d9_api.m'), man] + [os.path.join(d, f) for d in (port, web) for f in sorted(os.listdir(d)) if f.endswith('.c')]
     variant = [] if a.node else ['-DWEB_OPFS']
     for f in files:
         v = variant if f.endswith('web_host.c') else ['-x', 'c'] if f.endswith('.m') else []
-        units.append((f, os.path.join(obj, 'rt_' + os.path.basename(f) + ('.node' if a.node else '') + '.o'), ['-O2', *v, *host]))
+        units.append((f, os.path.join(obj, rt_name(f) + ('.node' if a.node else '') + '.o'), ['-O2', *v, *host]))
     compile_all(units, a.jobs)
 
     # the program's addresses are the memory's own: below 1 GB is the program's, and what the C side uses is above

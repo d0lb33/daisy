@@ -11,10 +11,13 @@
 #endif
 #ifdef __wasm__
 #define PE2_OWN_STACK 1                      /* a browser's own stack is below 4 GB too, where the check on its address passes */
-#define PE2_NATIVES "pe2nat"
 #else
 #define PE2_OWN_STACK 0
+#endif
+#ifdef __APPLE__
 #define PE2_NATIVES "__DATA,pe2nat"
+#else
+#define PE2_NATIVES "pe2nat"
 #endif
 
 #ifdef DAISY_W64

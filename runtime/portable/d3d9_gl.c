@@ -1,21 +1,18 @@
-/* Direct3D 9 on WebGL 2: the resources, the draws and the frame. What a program holds and sets is d3d9_common.h, and the
+/* Direct3D 9 on OpenGL ES 3 and WebGL 2, which is the same with less: the resources, the draws and the frame. What a program holds and sets is d3d9_common.h, and the
  * shaders come from d3d9_shader.c and d3d9_ff.c as GLSL.
  *
- * The program's thread owns the context, on a canvas of its own that is never on the page, so every call here finishes
- * where it is made. A finished frame goes to the page as an image, and the program waits for the page to have shown the
- * one before it: that is its vertical sync. All pictures, the back buffer too, are kept with their first row first.
+ * The program's thread owns the context, so every call here finishes where it is made. The app around the game shows a
+ * finished frame and waits for the screen (page.h). All pictures, the back buffer too, are kept with their first row first.
  */
 #include "../d3d9_priv.h"
 #include "../d3d9_drawstate.h"
-#include "web.h"
+#include "page.h"
 #include <GLES3/gl3.h>
-#include <emscripten.h>
-#include <emscripten/threading.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
-static int g_tr = -1;
+static int g_tr = -1, g_has;                       /* g_has: host_gl_open's answer */
 #define TR(...) do { if (g_tr < 0) g_tr = getenv("PE2_TRACE_D3D") != 0; if (g_tr) fprintf(stderr, __VA_ARGS__); } while (0)
 void pe2_window_size(gp h, int *cw, int *ch);
 void pe2_d3d_caps(uint32_t *c);
@@ -61,7 +58,7 @@ static void bind_tex(int i, uint32_t target, uint32_t tex) { if (on.u[i].tex != 
 static void bind_fbo(uint32_t f) { if (on.fbo != f) { glBindFramebuffer(GL_FRAMEBUFFER, f); on.fbo = f; } }
 static void gl_check(const char *what) {
     static int left = 12; GLenum e; if (left <= 0) return;
-    while (left > 0 && (e = glGetError())) { left--; fprintf(stderr, "d3d: WebGL error %#x at %s (frame %llu)\n", e, what, pe2_frame_no()); }
+    while (left > 0 && (e = glGetError())) { left--; fprintf(stderr, "d3d: OpenGL error %#x at %s (frame %llu)\n", e, what, pe2_frame_no()); }
 }
 
 /* ---------------- framebuffers */
@@ -140,6 +137,29 @@ static uint8_t *lock_sub(device *d, res *t, uint32_t l, uint32_t face, uint32_t 
     *pitch_out = pitch; if (slice_out) *slice_out = pitch * rows;
     return t->shadow[i];
 }
+/* DXT1 to DXT5 as RGBA8, for a context that cannot read them */
+static int unpacks(const fmtinfo *fi);
+static void dxt_block(const uint8_t *b, uint32_t fmt, uint8_t out[4][4][4]) {
+    uint8_t a[4][4]; int bc1 = fmt == BC1; const uint8_t *c = bc1 ? b : b + 8; uint16_t c0 = c[0] | c[1] << 8, c1 = c[2] | c[3] << 8; int p[4][4];
+    for (int k = 0; k < 2; k++) { uint16_t v = k ? c1 : c0; int r = v >> 11, g = v >> 5 & 63, l = v & 31; p[k][0] = r << 3 | r >> 2; p[k][1] = g << 2 | g >> 4; p[k][2] = l << 3 | l >> 2; p[k][3] = 255; }
+    int three = bc1 && c0 <= c1;
+    for (int k = 0; k < 3; k++) { p[2][k] = three ? (p[0][k] + p[1][k]) / 2 : (2 * p[0][k] + p[1][k]) / 3; p[3][k] = three ? 0 : (p[0][k] + 2 * p[1][k]) / 3; }
+    p[2][3] = 255; p[3][3] = three ? 0 : 255;
+    if (fmt == BC2) for (int i = 0; i < 16; i++) a[i / 4][i % 4] = (b[i / 2] >> (i & 1) * 4 & 15) * 17;
+    else if (fmt == BC3) {
+        int e[8] = {b[0], b[1]}; uint64_t bits = 0; for (int i = 0; i < 6; i++) bits |= (uint64_t)b[2 + i] << 8 * i;
+        for (int i = 2; i < 8; i++) e[i] = e[0] > e[1] ? ((8 - i) * e[0] + (i - 1) * e[1]) / 7 : i < 6 ? ((6 - i) * e[0] + (i - 1) * e[1]) / 5 : i == 6 ? 0 : 255;
+        for (int i = 0; i < 16; i++) a[i / 4][i % 4] = e[bits >> 3 * i & 7];
+    }
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) { const int *q = p[c[4 + y] >> 2 * x & 3]; for (int k = 0; k < 4; k++) out[y][x][k] = q[k]; if (!bc1) out[y][x][3] = a[y][x]; }
+}
+static void dxt_unpack(const uint8_t *s, uint32_t fmt, uint32_t w, uint32_t h, uint32_t dd, uint8_t *o) {
+    uint32_t n = fmt == BC1 ? 8 : 16;
+    for (uint32_t z = 0; z < dd; z++, o += w * h * 4) for (uint32_t y = 0; y < h; y += 4) for (uint32_t x = 0; x < w; x += 4, s += n) {
+        uint8_t b[4][4][4]; dxt_block(s, fmt, b); uint32_t cw = w - x < 4 ? w - x : 4, ch = h - y < 4 ? h - y : 4;
+        for (uint32_t j = 0; j < ch; j++) memcpy(o + ((y + j) * w + x) * 4, b[j], cw * 4);
+    }
+}
 static void send_sub(device *d, res *t, uint32_t l, uint32_t face) {
     double t0 = secs(); uint32_t i = face * t->levels + l, pitch, rows, w, h, dd; level_pitch(t, l, &pitch, &rows); level_dims(t, l, &w, &h, &dd);
     if (!t->tex || !t->shadow[i] || t->fi->depth) return;
@@ -149,10 +169,11 @@ static void send_sub(device *d, res *t, uint32_t l, uint32_t face) {
         for (uint32_t y = 0; y < h * dd; y++) to_rgba(t->fi, data + y * pitch, o + y * w * 4, w);
         data = o; n = w * h * dd * 4;
     }
+    int raw = unpacks(t->fi); if (raw) { uint8_t *o = scratch(w * h * dd * 4); dxt_unpack(data, t->fi->gl, w, h, dd, o); data = o; n = w * h * dd * 4; }
     int k = kind_of(t); bind_tex(20, g_target[k], t->tex); GLenum at = k == 3 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : g_target[k];
-    if (t->fi->block == 4) { if (k == 4) glCompressedTexSubImage3D(at, l, 0, 0, 0, w, h, dd, t->fi->gl, n, data); else glCompressedTexSubImage2D(at, l, 0, 0, w, h, t->fi->gl, n, data); }
-    else if (k == 4) glTexSubImage3D(at, l, 0, 0, 0, w, h, dd, t->fi->layout, t->fi->type, data);
-    else glTexSubImage2D(at, l, 0, 0, w, h, t->fi->layout, t->fi->type, data);
+    if (t->fi->block == 4 && !raw) { if (k == 4) glCompressedTexSubImage3D(at, l, 0, 0, 0, w, h, dd, t->fi->gl, n, data); else glCompressedTexSubImage2D(at, l, 0, 0, w, h, t->fi->gl, n, data); }
+    else if (k == 4) glTexSubImage3D(at, l, 0, 0, 0, w, h, dd, raw ? GL_RGBA : t->fi->layout, raw ? GL_UNSIGNED_BYTE : t->fi->type, data);
+    else glTexSubImage2D(at, l, 0, 0, w, h, raw ? GL_RGBA : t->fi->layout, raw ? GL_UNSIGNED_BYTE : t->fi->type, data);
     if ((t->usage & 0x400) && l == 0 && t->levels > 1) glGenerateMipmap(g_target[k]);
     gl_check("texture upload");
     d->t_upload += secs() - t0; d->n_up++; d->up_bytes += n;
@@ -161,6 +182,18 @@ static void send_sub(device *d, res *t, uint32_t l, uint32_t face) {
  * texture is done in memory, and the drawing thread makes it and sends what was written when it first uses it. */
 static pthread_t g_gl_thread;
 static void upload_sub(device *d, res *t, uint32_t l, uint32_t face) { (void)d; t->stale[face * t->levels + l] = 1; atomic_store(&t->any_stale, 1); }
+static int unpacks(const fmtinfo *fi) { return fi->block == 4 && !(g_has & GL_S3TC); }
+#ifndef __EMSCRIPTEN__
+/* what a program never wrote reads as zeros, not as what the memory held before */
+static void blank(res *t, uint32_t l, uint32_t face) {
+    uint32_t w, h, dd, pitch, rows; level_dims(t, l, &w, &h, &dd); level_pitch(t, l, &pitch, &rows); int k = kind_of(t), packed = t->fi->block == 4 && !unpacks(t->fi);
+    uint32_t n = packed ? pitch * rows * dd : w * h * dd * 16; uint8_t *z = calloc(1, n); GLenum at = k == 3 ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : g_target[k];
+    GLenum layout = t->fi->layout && !packed ? t->fi->layout : GL_RGBA, type = t->fi->type ? t->fi->type : GL_UNSIGNED_BYTE;
+    if (packed) { if (k == 4) glCompressedTexSubImage3D(at, l, 0, 0, 0, w, h, dd, t->fi->gl, n, z); else glCompressedTexSubImage2D(at, l, 0, 0, w, h, t->fi->gl, n, z); }
+    else if (k == 4) glTexSubImage3D(at, l, 0, 0, 0, w, h, dd, layout, type, z); else glTexSubImage2D(at, l, 0, 0, w, h, layout, type, z);
+    free(z);
+}
+#endif
 static uint32_t ready(res *t) {
     if (t->tex && !atomic_load_explicit(&t->any_stale, memory_order_relaxed)) return t->tex;
     if (t->pool == 2 || t->pool == 3) return 0;    /* system memory and scratch: only ever copied from or to */
@@ -168,8 +201,13 @@ static uint32_t ready(res *t) {
     device *d = g_dev; const fmtinfo *fi = t->fi;
     if (!t->tex) {
         glGenTextures(1, &t->tex); int k = kind_of(t); bind_tex(20, g_target[k], t->tex);
-        if (k == 4) glTexStorage3D(GL_TEXTURE_3D, t->levels, fi->gl, t->w, t->h, t->d); else glTexStorage2D(g_target[k], t->levels, fi->gl, t->w, t->h);
-        gl_check("texture storage");               /* WebGL's textures start as zeros */
+        GLenum as = unpacks(fi) ? GL_RGBA8 : fi->gl;
+        if (k == 4) glTexStorage3D(GL_TEXTURE_3D, t->levels, as, t->w, t->h, t->d); else glTexStorage2D(g_target[k], t->levels, as, t->w, t->h);
+        gl_check("texture storage");
+#ifndef __EMSCRIPTEN__                             /* (a browser does this by itself) */
+        if (!fi->depth) for (uint32_t i = 0; i < t->levels * t->faces; i++) if (!t->stale[i]) blank(t, i % t->levels, i / t->levels);
+        gl_check("clearing a texture");
+#endif
         if (fi->depth && t->kind == K_TEX) {       /* a new depth surface is far away everywhere */
             uint32_t was = on.fbo; bind_fbo(one_target(surface_for(t, 0, 0))); whole(); float one = 1; int zero = 0;
             glClearBufferfv(GL_DEPTH, 0, &one); if (fi->stencil) glClearBufferiv(GL_STENCIL, 0, &zero); if (was != ~0u) bind_fbo(was);
@@ -215,24 +253,6 @@ static void res_free(device *d, res *t) {
 }
 
 /* ---------------- the device and its frames */
-static _Atomic uint32_t g_sent, g_shown, g_away;   /* frames given to the page and shown by it; it is out of sight */
-EMSCRIPTEN_KEEPALIVE uint32_t *web_frame_words(int i) { return (uint32_t *)(i == 0 ? &g_sent : i == 1 ? &g_shown : &g_away); }
-EM_JS_DEPS(d3d9_web, "$GL,$PThread");
-static int open_context(int w, int h) {
-    int ok = EM_ASM_INT({
-        if (typeof OffscreenCanvas == "undefined") return 0;
-        const c = new OffscreenCanvas($0, $1);
-        const id = GL.createContext(c, {alpha: false, depth: false, stencil: false, antialias: false, preserveDrawingBuffer: false, powerPreference: "high-performance", majorVersion: 2, minorVersion: 0});
-        if (!id) return 0;
-        GL.makeContextCurrent(id); const gl = GL.currentContext.GLctx;
-        const has = n => gl.getExtension(n) ? 1 : 0;
-        c.addEventListener("webglcontextlost", () => console.error("d3d: the browser took the graphics context away"));
-        return 1 | has("WEBGL_compressed_texture_s3tc") << 1 | has("EXT_texture_filter_anisotropic") << 2 | has("EXT_color_buffer_float") << 3 | has("EXT_depth_clamp") << 4;
-    }, w, h);
-    if (ok) MAIN_THREAD_EM_ASM({ const w = PThread.pthreads[$0]; if (w) w.addEventListener("message", e => { if (e.data.frame) Module.onFrame(e.data.frame); }); }, pthread_self());
-    return ok;
-}
-static int g_has;
 static void make_backbuffer(device *d) {
     uint32_t w = d->pp[0], h = d->pp[1];
     if (!w || !h) { int cw, ch; pe2_window_size(d->hwnd, &cw, &ch); w = cw; h = ch; d->pp[0] = w; d->pp[1] = h; }
@@ -242,7 +262,7 @@ static void make_backbuffer(device *d) {
     d->ds_auto = d->pp[9] ? surf_create(d, w, h, d->pp[10], 2) : 0;
     d->rt[0] = d->bb; d->ds = d->ds_auto;
     if (bb) res_release(bb); if (ds) res_release(ds);
-    EM_ASM({ const c = GL.currentContext.GLctx.canvas; c.width = $0; c.height = $1; }, w, h);
+    host_gl_size(w, h);
     extern void pe2_set_mode(gp, int, int); if (!d->pp[8]) pe2_set_mode(d->hwnd, w, h);
     set_default_viewport(d);
 }
@@ -250,8 +270,8 @@ COM(IDirect3D9, CreateDevice, 7) {
     uint32_t ppv[14]; gp ph = pp_in(ppv, P(a[5])); uint32_t *pp = ppv;
     fprintf(stderr, "d3d: CreateDevice %ux%u fmt %u windowed %u depth %u/%u\n", pp[0], pp[1], pp[2], pp[8], pp[9], pp[10]);
     device *d = calloc(1, sizeof *d);
-    if (!g_has && !(g_has = open_context(pp[0] ? pp[0] : 640, pp[1] ? pp[1] : 480))) { web_status("This browser has no WebGL 2 for the game."); return D3DERR_NOTAVAILABLE; }
-    if (!(g_has & 2)) fprintf(stderr, "d3d: this browser cannot use DXT textures\n");
+    if (!g_has && !(g_has = host_gl_open(pp[0] ? pp[0] : 640, pp[1] ? pp[1] : 480))) { host_status("There is no OpenGL ES 3 or WebGL 2 here for the game."); return D3DERR_NOTAVAILABLE; }
+    if (!(g_has & GL_S3TC)) fprintf(stderr, "d3d: no DXT textures here: they are unpacked, at four to eight times the memory\n");
     g_gl_thread = pthread_self(); g_dev = d; glPixelStorei(GL_UNPACK_ALIGNMENT, 1); glPixelStorei(GL_PACK_ALIGNMENT, 1); glDisable(GL_DITHER); on.mask = 15; on.zw = 1;
     memcpy(d->pp, pp, 56); d->hwnd = ph ? ph : a[3];
     state_defaults(d); make_backbuffer(d); state_defaults(d); set_default_viewport(d);
@@ -288,14 +308,8 @@ static uint32_t present(device *d) {
     whole(); glBindFramebuffer(GL_READ_FRAMEBUFFER, f); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0); on.fbo = ~0u;
     glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);          /* the page has its first row last */
     gl_check("present");
-    uint32_t n = ++g_sent;
-    EM_ASM({ const b = GL.currentContext.GLctx.canvas.transferToImageBitmap(); postMessage({frame: b}, [b]); });
-    double t0 = secs();
-    for (uint32_t s; (int32_t)(n - 1 - (s = g_shown)) > 0 || g_away;) {
-        emscripten_futex_wait(g_away ? &g_away : &g_shown, g_away ? 1 : s, 250);
-        if (!g_away && secs() - t0 > 1) break;                       /* the page is busy: the game goes on */
-    }
-    d->t_wait += secs() - t0; if (secs() - t0 > 1) g_rep.last = 0;
+    double waited = host_gl_show();
+    d->t_wait += waited; if (waited > 1) g_rep.last = 0;                /* the time away is no frame */
     res_sweep(d); frame_report(d);
     extern void pe2_pump_events(void), pe2_autoclick_frame(uint64_t); pe2_autoclick_frame(g_total_frames); pe2_pump_events();
     return D3D_OK;
@@ -436,9 +450,20 @@ typedef struct { uint32_t vs, ps; shader_key pk; uint8_t points; ff_key ff; } pk
 typedef struct program {
     pkey k; uint32_t id; struct program *next;
     int8_t loc[31];                                /* input slot (attr_slot_for) -> attribute number, -1 = not read */
-    uint32_t inputs; int32_t bgra_at, vc, pc, vi, pi, vb, pb, dl[9]; int nv, np; uint32_t bgra;
+    uint32_t inputs; int32_t bgra_at, vc, pc, vi, pi, vb, pb, dl[9]; int nv, np, vwhole, pwhole; uint32_t bgra;
     int fresh; drv_t dv; float (*vsf)[4], (*psf)[4]; int32_t vsi[16][4], psi[16][4]; uint32_t vsb[16], psb[16];
 } program;
+/* A driver keeps only as much of an array of constants as the shader reads, and what is past that may be another one's place.
+ * An index the shader works out keeps the whole array. Elements must follow each other for a part to be sent. */
+static void active_sizes(program *p) {
+    GLint n = 0, size; GLenum type; char name[64]; glGetProgramiv(p->id, GL_ACTIVE_UNIFORMS, &n);
+    for (int i = 0; i < n; i++) {
+        glGetActiveUniform(p->id, i, sizeof name, 0, &size, &type, name); int v = !strcmp(name, "VC[0]") || !strcmp(name, "VC");
+        if (!v && strcmp(name, "PC[0]") && strcmp(name, "PC")) continue;
+        if (v && size < p->nv) p->nv = size; if (!v && size < p->np) p->np = size;
+        int32_t at = v ? p->vc : p->pc; if (size > 1 && glGetUniformLocation(p->id, v ? "VC[1]" : "PC[1]") != at + 1) *(v ? &p->vwhole : &p->pwhole) = 1;
+    }
+}
 typedef struct { uint64_t h; uint32_t id; } shader_obj;
 static uint64_t fnv64(const void *p, size_t n) { const uint8_t *b = p; uint64_t h = 0xcbf29ce484222325ull; while (n--) { h ^= *b++; h *= 0x100000001b3ull; } return h; }
 static uint32_t compile(GLenum kind, char *text, const char *what) {   /* the same text is one shader */
@@ -469,7 +494,7 @@ static program *make_program(device *d, const pkey *k, res *vs, res *ps) {
         p->vc = glGetUniformLocation(p->id, "VC"); p->pc = glGetUniformLocation(p->id, "PC"); p->vi = glGetUniformLocation(p->id, "VI"); p->pi = glGetUniformLocation(p->id, "PI");
         p->vb = glGetUniformLocation(p->id, "VB"); p->pb = glGetUniformLocation(p->id, "PB"); p->bgra_at = glGetUniformLocation(p->id, "bgra");
         for (int i = 0; i < 16; i++) { char s[8]; snprintf(s, sizeof s, "s%d", i); int l = glGetUniformLocation(p->id, s); if (l >= 0) glUniform1i(l, i); if (i < 4) { snprintf(s, sizeof s, "vs%d", i); l = glGetUniformLocation(p->id, s); if (l >= 0) glUniform1i(l, 16 + i); } }
-        p->nv = vs ? vs->info.nconst : 64; p->np = ps ? ps->info.nconst < 224 ? ps->info.nconst : 224 : 64; p->vsf = calloc(p->nv, 16); p->psf = calloc(p->np, 16);
+        p->nv = vs ? vs->info.nconst : 64; p->np = ps ? ps->info.nconst < 224 ? ps->info.nconst : 224 : 64; active_sizes(p); p->vsf = calloc(p->nv, 16); p->psf = calloc(p->np, 16);
         if (vs) for (int i = 0; i < 16; i++) { if (vs->info.vin_used[i]) { int s = attr_slot_for(vs->info.vin_usage[i], vs->info.vin_index[i]); if (s >= 0) { p->loc[s] = i; p->inputs |= 1u << i; } } }
         else {
             p->loc[0] = 0; p->inputs = 1; if (k->ff.attr_diffuse >= 0) { p->loc[5] = 1; p->inputs |= 2; } if (k->ff.attr_specular >= 0) { p->loc[6] = 2; p->inputs |= 4; }
@@ -487,8 +512,8 @@ static program *find_program(device *d, const pkey *k, res *vs, res *ps) {
     program *p = make_program(d, k, vs, ps); p->next = tab[h & 1023]; return tab[h & 1023] = p;
 }
 /* send the part of an array of four-component constants that changed */
-static void send_vec4(int32_t loc, float (*have)[4], const float (*want)[4], int n, int all) {
-    if (loc < 0) return; int lo = 0, hi = n;
+static void send_vec4(int32_t loc, float (*have)[4], const float (*want)[4], int n, int all, int whole) {
+    if (loc < 0) return; if (whole && memcmp(have, want, 16 * n)) all = 1; int lo = 0, hi = n;
     if (!all) { while (lo < hi && !memcmp(have[lo], want[lo], 16)) lo++; while (hi > lo && !memcmp(have[hi - 1], want[hi - 1], 16)) hi--; }
     if (hi > lo) { memcpy(have[lo], want[lo], 16 * (hi - lo)); glUniform4fv(loc + lo, hi - lo, want[lo]); }
 }
@@ -501,7 +526,7 @@ static void send_ints(int32_t li, int32_t lb, int32_t (*hi)[4], const int32_t (*
 static uint32_t wrap(uint32_t a) { return a == 2 ? GL_MIRRORED_REPEAT : a == 3 || a == 4 ? GL_CLAMP_TO_EDGE : a == 5 ? GL_MIRRORED_REPEAT : GL_REPEAT; }   /* no border colours in WebGL */
 static uint32_t sampler(const uint32_t *ss, int levels, int compare) {
     static struct { uint32_t k, id; } all[256]; static int n;
-    uint32_t maxmip = ss[9] < (uint32_t)levels ? ss[9] : 0, aniso = (ss[6] == 3 || ss[5] == 3) && ss[10] > 1 && (g_has & 4) ? ss[10] > 16 ? 16 : ss[10] : 1, mip = levels > 1 ? ss[7] & 3 : 0;
+    uint32_t maxmip = ss[9] < (uint32_t)levels ? ss[9] : 0, aniso = (ss[6] == 3 || ss[5] == 3) && ss[10] > 1 && (g_has & GL_ANISO) ? ss[10] > 16 ? 16 : ss[10] : 1, mip = levels > 1 ? ss[7] & 3 : 0;
     uint32_t k = (ss[1] & 7) | (ss[2] & 7) << 3 | (ss[3] & 7) << 6 | (ss[5] & 3) << 9 | (ss[6] & 3) << 11 | mip << 13 | aniso << 15 | (maxmip & 15) << 20 | (uint32_t)compare << 24;
     for (int i = 0; i < n; i++) if (all[i].k == k) return all[i].id;
     uint32_t s; glGenSamplers(1, &s); int linear = ss[6] >= 2 || compare;
@@ -632,7 +657,7 @@ static uint32_t draw_one(device *d, uint32_t prim, uint32_t count, int indexed, 
         p->dv = dv;
     }
     float C[64][4]; if (!vs || !ps) fixed_constants(C, s);
-    send_vec4(p->vc, p->vsf, vs ? s->vsf : C, p->nv, all); send_vec4(p->pc, p->psf, ps ? s->psf : C, p->np, all);
+    send_vec4(p->vc, p->vsf, vs ? s->vsf : C, p->nv, all, p->vwhole); send_vec4(p->pc, p->psf, ps ? s->psf : C, p->np, all, p->pwhole);
     send_ints(p->vi, p->vb, p->vsi, s->vsi, p->vsb, s->vsb, all); send_ints(p->pi, p->pb, p->psi, s->psi, p->psb, s->psb, all);
     /* the vertices. WebGL has no first vertex for indexed draws, so each input starts at it instead. */
     uint32_t nv = vcount(prim, count), up_buf = 0, up_off = 0, got = 0, bgra = 0; int32_t first = indexed && !up_ib ? (int32_t)base : 0;
@@ -673,6 +698,8 @@ uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint
                      uint32_t start, const void *up_vb, uint32_t up_stride, const void *up_ib, uint32_t up_ifmt) {
     double t0 = secs(), other = d->t_shader + d->t_upload; uint32_t r = draw_one(d, prim, count, indexed, base, min_index, num_verts, start, up_vb, up_stride, up_ib, up_ifmt);
     d->t_draw += secs() - t0 - (d->t_shader + d->t_upload - other);
+    static int each = -1; if (each < 0) each = getenv("PE2_GL_CHECK") != 0;      /* PE2_GL_CHECK=1: names the draw that is wrong, slowly */
+    if (each && glGetError()) { res *t = R(d->s.tex[0]); fprintf(stderr, "d3d: OpenGL error at draw %llu of frame %llu: prim %u n %u indexed %d up %d, program %u, target %ux%u/%#x, texture %#x %ux%u levels %u stale %u\n", d->draws, pe2_frame_no(), prim, count, indexed, up_vb != 0, on.prog, d->rt[0] ? d->rt[0]->w : 0, d->rt[0] ? d->rt[0]->h : 0, d->rt[0] ? d->rt[0]->fmt : 0, t ? t->fmt : 0, t ? t->w : 0, t ? t->h : 0, t ? t->levels : 0, t ? t->any_stale : 0); }
     if (!(d->draws & 255)) gl_check("draws"); return r;
 }
 COM(IDirect3DDevice9, DrawPrimitive, 4) { return draw_common(g_dev, a[1], a[3], 0, a[2], 0, 0, 0, 0, 0, 0, 0); }
