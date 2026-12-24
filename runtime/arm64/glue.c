@@ -7,6 +7,9 @@
      up in the block map, calls a native when the address is an import stub, and ends a nested call at its sentinel.
    - pe2_call_game: a native calling program code (entry point, DllMain, window procedures, thread starts). */
 #include "../pe2.h"
+#ifndef A64_STORED                 /* the 32-bit Mac route (tools/build_m32.py): blocks that keep their registers in cpu_t */
+#define A64_PINNED_REGS 1
+#endif
 #include "x86cpu.h"
 #include <TargetConditionals.h>
 #include <dlfcn.h>
@@ -186,8 +189,7 @@ uint32_t pe2_a32_bad(const void *p) {
 }
 
 /* ---------------------------------------------------------------- the block map */
-typedef void (*blk_fn)(cpu_t *);
-static uint32_t *g_keys; static blk_fn *g_fns; static uint64_t g_cap;
+static uint32_t *g_keys; static a64_blk *g_fns; static uint64_t g_cap;
 static const pe2_entry **g_byfn; static uint64_t g_nbyfn;     /* every block sorted by host address: crash reports */
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 
@@ -206,13 +208,13 @@ static void map_init(void) {
             const pe2_entry *e = &r->desc->map[i];
             uint64_t k = hash32(e->orig) & (g_cap - 1);
             while (g_fns[k] && g_keys[k] != e->orig) k = (k + 1) & (g_cap - 1);
-            g_keys[k] = e->orig; g_fns[k] = (blk_fn)(uintptr_t)e->neu; g_byfn[g_nbyfn++] = e;
+            g_keys[k] = e->orig; g_fns[k] = (a64_blk)(uintptr_t)e->neu; g_byfn[g_nbyfn++] = e;
         }
     qsort(g_byfn, g_nbyfn, sizeof *g_byfn, byfn_cmp);
 }
-static inline blk_fn lookup(uint32_t a) {
+static inline a64_blk lookup(uint32_t a) {
     uint64_t k = hash32(a) & (g_cap - 1);
-    for (;;) { blk_fn f = g_fns[k]; if (!f || g_keys[k] == a) return f; k = (k + 1) & (g_cap - 1); }
+    for (;;) { a64_blk f = g_fns[k]; if (!f || g_keys[k] == a) return f; k = (k + 1) & (g_cap - 1); }
 }
 /* the guest block a host pc is in (the nearest block start below it) */
 static uint32_t guest_of_pc(uint64_t pc) {
@@ -223,6 +225,12 @@ static uint32_t guest_of_pc(uint64_t pc) {
 }
 
 /* ---------------------------------------------------------------- natives */
+extern uint8_t pe2_nomaths[] __attribute__((weak));     /* loader.c (the 32-bit Mac route has none, and no such mode) */
+#ifdef A64_PINNED_REGS
+#define OUR_FPMODE() a64_fpmode(a64_fpcr() & ~A64_AH)
+#else
+#define OUR_FPMODE() (void)0
+#endif
 static __thread uint32_t t_last_native, t_repeat;       /* the native running now, and how often it ran before with no other between */
 /* setjmp/longjmp need the program's registers and return address, which a native does not see: call_native leaves
    the emulated cpu here, and a native that moves the program elsewhere (longjmp) sets t_jump to the new target. */
@@ -276,6 +284,7 @@ static uint32_t call_native(cpu_t *c, uint32_t t) {
         }
     }
     t_cpu = c;
+    if (!pe2_nomaths || !pe2_nomaths[idx]) OUR_FPMODE();
     uint64_t r = pe2_dispatch(idx, (uint32_t *)P(esp + 4));
     if (t_jump) { uint32_t to = t_jump; t_jump = 0; c->r[EAX] = (uint32_t)r; return to; }   /* longjmp: registers already set */
     c->r[EAX] = (uint32_t)r; c->r[EDX] = (uint32_t)(r >> 32);
@@ -306,15 +315,30 @@ static void lvl_drop(cpu_t *c, uint32_t t) {
     c->eip = t; _longjmp(l->jb, 1);
 }
 
-void a64_go(cpu_t *c) {
+/* on the way into a block: where the program's own returns and calls find it from now on, and in its floating point mode,
+   which a native does not run in (pinned.h) */
+#ifdef A64_PINNED_REGS
+#define KNOWN(t) a64_known(t)
+static inline a64_blk found(uint32_t t, a64_blk f) { a64_way_write(a64_way_of(t), t, f); a64_fpmode(a64_fpcr() | A64_AH); return f; }
+#define IN_PROGRAM() a64_fpmode(a64_fpcr() | A64_AH)
+#else
+static inline a64_blk found(uint32_t t, a64_blk f) { return f; }
+#define KNOWN(t) 0
+#define IN_PROGRAM() (void)0
+#endif
+static inline int ended(uint32_t t) { return t == SENTINEL; }
+/* the block c->eip leads to, with the registers in cpu_t. 0: a native, which has run; c->eip is its return address (or the end
+   of a call from here, c->eip as it was) */
+static a64_blk a64_next(cpu_t *c) {
     uint32_t t = c->eip;
     for (;;) {
         /* a safepoint: every return, indirect branch and native call passes here with the registers in cpu_t */
         if (__builtin_expect(__atomic_load_n(c->poll, __ATOMIC_RELAXED), 0)) { c->eip = t; a64_safepoint(c); }
-        blk_fn f = lookup(t);
-        if (f) MUSTTAIL return f(c);
-        if (t == SENTINEL) { if (lvl_dead(c)) lvl_drop(c, t); return; }   /* the end of a native -> guest call */
-        if (t - PE2_STUBS < STUB_END) { if (lvl_dead(c)) lvl_drop(c, t); t = call_native(c, t); continue; }
+        a64_blk f = KNOWN(t);
+        if (!f) f = lookup(t);
+        if (f) return found(t, f);
+        if (ended(t)) { if (lvl_dead(c)) lvl_drop(c, t); return 0; }   /* the end of a native -> guest call */
+        if (t - PE2_STUBS < STUB_END) { if (lvl_dead(c)) lvl_drop(c, t); c->eip = call_native(c, t); IN_PROGRAM(); return 0; }
         /* not a block start: a thunk the program built (Delphi, ATL), or a target that was never found as code */
         fixres r = pe2_fix_target(t, 0);
         if (r.ecx >> 32) c->r[ECX] = (uint32_t)r.ecx;
@@ -329,9 +353,17 @@ void a64_go(cpu_t *c) {
                   fprintf(stderr, "\n"); } }
             fflush(stderr); _exit(73);
         }
-        t = (uint32_t)r.target;
+        c->eip = t = (uint32_t)r.target;
     }
 }
+#ifdef A64_PINNED_REGS
+/* a return can also end a call from here by itself, without a64_next */
+static int over(cpu_t *c, uint32_t t) { if (!ended(t)) return 0; if (lvl_dead(c)) lvl_drop(c, t); return 1; }
+#define OVER(t) over(c, t)
+A64_DISPATCHER(a64_next, OVER, t_lvl)
+#else
+void a64_go(cpu_t *c) { for (;;) { a64_blk f = a64_next(c); if (f) MUSTTAIL return f(c); if (ended(c->eip)) return; } }
+#endif
 
 /* the collector's stop (runtime/tstate.h, k32_core.c) is the Windows route's: a runtime without it (the 32-bit Mac
    route, m32/) gets these defaults, a poll word nothing ever sets. Weak, so tstate.h's own are taken where they are
@@ -403,9 +435,15 @@ static void run(cpu_t *c, uint32_t target, const uint32_t *args, uint32_t n, uin
     /* a handler call (see lvl_dead): dead once the program's stack pointer is back at or above the throw's */
     runlvl lv; lv.up = t_lvl; lv.depth = c->depth; lv.limit = t_handler_call && c->depth > 1 ? sp + 4 * n + 4 + 240 : 0xffffffffu;
     t_handler_call = 0;
+#ifdef A64_PINNED_REGS
+    uint64_t fp = a64_fpcr();
+#endif
     if (_setjmp(lv.jb)) c->depth = lv.depth;             /* runs above this one were dropped: go on at c->eip */
     t_lvl = &lv;
     a64_go(c);
+#ifdef A64_PINNED_REGS
+    a64_fpmode(fp);                                      /* (whatever the runs that were dropped left) */
+#endif
     t_lvl = lv.up;
     c->depth--;
 }
@@ -477,7 +515,10 @@ void a64_crash_report(int sig, siginfo_t *si, void *uc_) {
             (unsigned long long)__darwin_arm_thread_state64_get_sp(*s));
 #endif
     uint32_t g = guest_of_pc(pc);
+#ifdef A64_PINNED_REGS
+    if (g && t_cpu) for (int k = 0; k < 8; k++) t_cpu->r[k] = (uint32_t)s->__x[21 + k];   /* where a block gets them, and mostly keeps them */
+#endif
     if (g) fprintf(stderr, "pe2: in the lifted block at guest address %#x\n", g);
     else { Dl_info di; if (dladdr((void *)(uintptr_t)pc, &di) && di.dli_sname) fprintf(stderr, "pe2: in %s\n", di.dli_sname); }
-    if (t_cpu) dump(t_cpu);    /* the registers as of the last block exit */
+    if (t_cpu) dump(t_cpu);    /* the registers as of the last block exit, or about now */
 }

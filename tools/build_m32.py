@@ -85,7 +85,7 @@ def build_arm64():
             if rc: sys.exit(f'{o}: {err}')
             objs.append(o)
     rt = [f'{H}/m32/{x}' for x in sorted(os.listdir(H + '/m32')) if x.endswith(('.c', '.m'))] + [H + '/runtime/arm64/glue.c', H + '/runtime/lowheap.c']
-    cmd = ['clang', '-target', 'arm64-apple-macos13', '-O1', '-g', '-w', '-I', H + '/m32', '-I', H + '/runtime', '-I', H + '/runtime/arm64',
+    cmd = ['clang', '-target', 'arm64-apple-macos13', '-O1', '-g', '-w', '-DA64_STORED', '-I', H + '/m32', '-I', H + '/runtime', '-I', H + '/runtime/arm64',
            f'-ffile-prefix-map={H}=.', f'-ffile-prefix-map={out}=.', '-o', out + '/program', out + '/gen.c'] + objs + rt + \
           ['-framework', 'Cocoa', '-framework', 'AudioToolbox', '-framework', 'AVFoundation', '-framework', 'QuartzCore', '-framework', 'ImageIO',
            '-framework', 'CoreGraphics', '-framework', 'Carbon', '-framework', 'Quartz', '-lffi']

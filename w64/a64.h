@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #define GUEST64 1
+#define A64_PINNED_REGS 1          /* the lifted code's form of a block (pinned.h) */
 #include "x86cpu.h"
 
 #ifdef A64_GEN

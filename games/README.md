@@ -4,8 +4,8 @@ Build presets and test results for this fork. Each entry identifies where it ran
 
 | Game | Settings | On a device | Known limits |
 |---|---|---|---|
-| L.A. Noire (32-bit, Direct3D 9) | [la-noire.args](la-noire.args) | Plays on iPhone, 20 to 30 fps. That build used a modified copy with a hand-picked DLL list; **these settings, for an unmodified Steam copy, are untested** | Slows down in busy streets |
-| Lawn Mowing Simulator (64-bit, Unity 2021.1 IL2CPP, Direct3D 11) | [lawn-mowing-simulator.args](lawn-mowing-simulator.args) | Menus run at 50 to 58 fps on iPhone, and a level starts at 27 to 28 fps and falls to 13 to 23 as the phone lowers its processor speed. The processor is the limit there, not graphics. Later builds translate loops and sound, lighting and vector code to cheaper instructions; **their speed on a device is untested** | Uses about 2.8 GB of memory in a level. Career asks for a company name: use the keyboard button beside the gear |
+| L.A. Noire (32-bit, Direct3D 9) | [la-noire.args](la-noire.args) | Plays on iPhone, 20 to 30 fps. That build used a modified copy with a hand-picked DLL list; **these settings, for an unmodified Steam copy, are untested** | Slows down in busy streets. Newer builds need about 40% fewer processor cycles on the start screens on a Mac; **their speed on a device is untested** |
+| Lawn Mowing Simulator (64-bit, Unity 2021.1 IL2CPP, Direct3D 11) | [lawn-mowing-simulator.args](lawn-mowing-simulator.args) | Menus run at 50 to 58 fps on iPhone, and a level starts at 27 to 28 fps and falls to 13 to 23 as the phone lowers its processor speed. The processor is the limit there, not graphics. Newer builds keep the program's registers in the processor's own, call and return directly, and hold an even frame rate. On a Mac, mowing at 30 fps went from about 950 to 250 million instructions a frame; **their speed on a device is untested** | Uses about 2.8 GB of memory in a level. Career asks for a company name: use the keyboard button beside the gear |
 
 ### Simulator testing
 

@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 id<CAMetalDrawable> daisy_next_drawable(CAMetalLayer *layer);   // [layer nextDrawable], measured
+void daisy_show(id<MTLCommandBuffer> work, id<CAMetalDrawable> drawable);   // presentDrawable, at the frame rate below
 #endif
 
 // What a renderer knows about the frame it is about to show: seconds of the presenting thread, then counts. Optional.
@@ -14,7 +15,7 @@ typedef struct {
     uint32_t calls, passes, upload_count, upload_kb, textures, new_pipelines;
 } daisy_frame_parts;
 void daisy_frame_detail(const daisy_frame_parts *parts);
-void daisy_frame_shown(void);                                    // once per frame, on the thread that presents
+void daisy_frame_shown(void);                                    // once per frame, on the thread that presents; waits until the next one is due
 void daisy_gpu_ran(double start, double end);                    // a finished command buffer's GPU times
 
 enum { DAISY_GRAPH = 120 };
@@ -33,6 +34,11 @@ void daisy_set_lines(int lines, int most);                       // most: the sc
 int daisy_lines_used(void);                                      // whether the renderer asks for them
 typedef struct { int calm, hold, wait; } daisy_steps;
 int daisy_next_lines(int lines, int most, double busy, double fps, uint32_t free_mb, daisy_steps *s);
+// The most frames a second a program gets to draw. 0 chooses the highest of 30, 40 and 60 that the device holds: an even
+// rate looks smoother than a higher one that keeps changing, and leaves the device cooler.
+void daisy_set_rate(int rate);
+typedef struct { int calm, hold, wait, low, since; } daisy_pace;
+int daisy_next_rate(int rate, int forty, double fps, double work, daisy_pace *s);   // work: ms a frame of whatever is busiest; forty: the screen can show 40
 uint64_t daisy_frames(void);
 void daisy_perf_read(daisy_perf_stats *stats);
 void daisy_metal_hud(int on);                                    // Apple's own HUD on every layer the program draws to

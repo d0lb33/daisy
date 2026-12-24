@@ -45,12 +45,12 @@ static xpad readPad(void) {
 int main(void) {
     @autoreleasepool {
         for (NSString *key in NSUserDefaults.standardUserDefaults.dictionaryRepresentation)      // what an earlier run left
-            if ([key hasPrefix:@"DaisyPad"] || [key hasPrefix:@"DaisyRest"] || [key hasPrefix:@"DaisyPerf"] || [key hasPrefix:@"DaisyMetal"])
+            if ([key hasPrefix:@"DaisyPad"] || [key hasPrefix:@"DaisyRest"] || [key hasPrefix:@"DaisyPerf"] || [key hasPrefix:@"DaisyMetal"] || [key hasPrefix:@"DaisyFrame"])
                 [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
         DaisyTouchPad *hud = [[DaisyTouchPad alloc] initWithFrame:CGRectMake(0,0,951,669)];
         [hud appear];                        // a game that reads no controller: the settings button alone
         [hud layoutIfNeeded];
-        assert(!hud.hidden && [hud settings].groups.count == 3);
+        assert(!hud.hidden && [hud settings].groups.count == 4);
         UIView *gear = [hud valueForKey:@"_gear"];
         UIView *type = [hud valueForKey:@"_type"];
         for (UIView *key in hud.subviews.firstObject.subviews) if (!CGRectContainsPoint(type.frame, key.center)) assert(![hud hitTest:key.center withEvent:nil]);
@@ -214,11 +214,18 @@ int main(void) {
         for (int on=0; on<2; on++) { [rest setOn:on]; [hud changed]; assert(rest_state == on); }
         UISwitch *spin = [hud valueForKey:@"_spin"];
         for (int on=0; on<2; on++) { [spin setOn:on]; [hud changed]; assert(spin_state == on); }
+        UISegmentedControl *rate = [hud valueForKey:@"_rate"];
+        const int rates[] = {0,30,40,60};
+        for (int i=3; i>=0; i--) {
+            rate.selectedSegmentIndex = i;
+            [hud changed];
+            assert([NSUserDefaults.standardUserDefaults integerForKey:@"DaisyFrameRate"] == rates[i]);
+        }
         DaisySettings *list = [hud settings];
         list.view.frame = CGRectMake(0,0,480,1100);     // no UIApplication here, so no window
         [list.view layoutIfNeeded];
-        assert(list.groups.count == 4 && list.navigationItem.rightBarButtonItem.action == @selector(closeSettings));
-        for (NSString *key in @[@"_show",@"_autoHide",@"_haptics",@"_counter",@"_stats",@"_metal",@"_rest",@"_spin",@"_debug",@"_opacity"]) {
+        assert(list.groups.count == 5 && list.navigationItem.rightBarButtonItem.action == @selector(closeSettings));
+        for (NSString *key in @[@"_show",@"_autoHide",@"_haptics",@"_counter",@"_stats",@"_metal",@"_rest",@"_spin",@"_debug",@"_opacity",@"_rate"]) {
             UIView *control = [hud valueForKey:key];
             assert([control isDescendantOfView:list.tableView] && control.accessibilityLabel.length);
             CGRect at = [control convertRect:control.bounds toView:list.tableView];

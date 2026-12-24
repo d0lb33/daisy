@@ -6,10 +6,11 @@
 #include <assert.h>
 enum { BASE = 0x10000000, SIZE = 0x300000 };
 static __thread uint64_t got; static __thread int ours;
-static void block(cpu_t *c) { got = c->eip; c->eip = (uintptr_t)a64_end; a64_go(c); }
+static A64_BLOCK void block(A64_PARAMS) { A64_LOCALS A64_SYNC got = c->eip; A64_RET((uint64_t)(uintptr_t)a64_end); }
 static void fn_a(void) {} static void fn_b(void) {} static void th_a(cpu_t *c) { ours = 1; } static void th_b(cpu_t *c) { ours = 2; }
 __attribute__((used, section("__DATA,a64thk"))) static const a64_thunk thunks[] = {{fn_b, th_b, "b"}, {fn_a, th_a, "a"}};
 static a64_entry64 map[2][100000]; static a64_mod64 code[2] = {{BASE, 0, 0, map[0]}, {BASE + 2 * SIZE, 0, 0, map[1]}};
+uint32_t w64_tlsgen[1088];
 static w64_mod mod[2]; const a64_reg app_a64[3] = {{&mod[0], &code[0]}, {&mod[1], &code[1]}};
 static void *look(void *arg) {
     cpu_t *c = calloc(1, sizeof *c); uint64_t stack[64]; uint32_t x = (uint32_t)(uintptr_t)arg;

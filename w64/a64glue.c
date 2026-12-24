@@ -127,7 +127,6 @@ static const a64_reg *reg_at(uint64_t a) {
 }
 
 /* ---------------------------------------------------------------- the dispatcher's tables */
-typedef void (*blk_t)(cpu_t *);
 /* the first of a module's sorted blocks at or after an address */
 static uint32_t first_at(const a64_reg *r, uint64_t a) {
     const a64_entry64 *m = r->code->map; uint32_t lo = 0, hi = r->code->count;
@@ -147,7 +146,7 @@ static uint32_t near_at(const a64_reg *r, uint64_t b) {
 #define A64_CBN 4096                             /* native entry slots (w64/a64entry.h) */
 __attribute__((visibility("hidden"))) uint64_t a64_cbtgt[A64_CBN];
 void a64_cbslots(void);
-static blk_t block_at(uint64_t a) {
+static a64_blk block_at(uint64_t a) {
     /* one of the callback entry points below, handed back to the program (the previous filter or handler a Set...
        function returns): it stands for the program's own function */
     if (a - (uint64_t)(uintptr_t)a64_cbslots < 8 * A64_CBN) a = a64_cbtgt[(a - (uint64_t)(uintptr_t)a64_cbslots) / 8];
@@ -205,14 +204,14 @@ cpu_t *a64_cpu(void) {
 void a64_go(cpu_t *c);
 /* one level: a call from here into the program (or to a function of ours by its address) */
 static uint64_t run(uint64_t fn, int n, const uint64_t *args, const uint8_t *marker) {
-    cpu_t *c = a64_cpu(); cpu_t save = *c;
+    cpu_t *c = a64_cpu(); cpu_t save = *c; uint64_t fp = a64_fpcr();
     uint64_t sp = a64_frame(c, fn, n, args, (uint64_t)(uintptr_t)marker); c->depth++;
     level lv; lv.up = t_lv; lv.entry_rsp = sp; t_lv = &lv;
     _setjmp(lv.jb);                              /* (no signal mask: a system call per callback) a resume (exception, longjmp) into this level comes back here */
     a64_go(t_cpu);
     t_lv = lv.up;
     uint64_t rax = t_cpu->r[0]; t_x0 = t_cpu->x[0];
-    *t_cpu = save;
+    *t_cpu = save; a64_fpmode(fp);
     return rax;
 }
 uint64_t a64_call64(uint64_t fn, int n, const uint64_t *args) { return run(fn, n, args, a64_end); }
@@ -235,33 +234,57 @@ static __attribute__((noreturn)) void no_code(cpu_t *c, uint64_t a) {
     fprintf(stderr, "w64: no code at %#llx (rsp %#llx, return address %#llx)\n", (unsigned long long)a, (unsigned long long)c->r[4], (unsigned long long)LD64(0, c->r[4]));
     fflush(0); _exit(73);
 }
-void a64_go(cpu_t *c) {
-    for (;;) {
+/* The functions of Windows a program calls most only read its thread block: here as blocks of the program, which its calls
+   go to like any other. TlsGetValue alone was 20,000 of the 33,000 calls a Unity game makes for a picture */
+#define QUICK(nm) static A64_BLOCK void quick_##nm(A64_PARAMS)
+#define QUICK_RET(v) do { rax = (v); uint64_t to = LD64(0, rsp); rsp += 8; A64_LOCALS A64_RET(to); } while (0)
+extern uint32_t w64_tlsgen[];
+static uint64_t g_tlsget;
+QUICK(TlsGetValue) {
+    uint8_t *teb = (uint8_t *)(uintptr_t)c->fsbase; uint32_t i = (uint32_t)rcx;
+    if (__builtin_expect(i < 64 && W64_TEB_TLSGEN(teb)[i] == __atomic_load_n(&w64_tlsgen[i], __ATOMIC_ACQUIRE), 1)) {
+        *(uint32_t *)(teb + 0x68) = 0; QUICK_RET(((uint64_t *)(teb + 0x1480))[i]); }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE); A64_LOCALS c->eip = g_tlsget; MUSTTAIL return a64_leave(A64_ARGS);
+}
+QUICK(GetCurrentThreadId) { QUICK_RET(*(uint32_t *)(uintptr_t)(c->fsbase + 0x48)); }
+QUICK(GetLastError) { QUICK_RET(*(uint32_t *)(uintptr_t)(c->fsbase + 0x68)); }
+static void quick(uint64_t a, const char *name) {
+    static const struct { const char *name; a64_blk fn; } q[] = {{"w_KERNEL32_TlsGetValue", quick_TlsGetValue}, {"w_KERNEL32_GetCurrentThreadId", quick_GetCurrentThreadId}, {"w_KERNEL32_GetLastError", quick_GetLastError}};
+    for (int k = 0; k < 3; k++) if (!strcmp(name, q[k].name)) { if (!k) { g_tlsget = a; __atomic_thread_fence(__ATOMIC_RELEASE); } a64_way_write(a64_way_of(a), a, q[k].fn); }
+}
+/* whether a function of ours may do maths of its own; these only pass numbers on, and are called the most */
+static int maths(const char *name) { return strncmp(name, "w_KERNEL32_", 11) && strncmp(name, "w_ID3D11DeviceContext_", 22); }
+static inline int ended(uint64_t a) { return a == (uintptr_t)a64_end || a == (uintptr_t)w64_tramp_ret; }
+/* the block c->eip leads to, with the registers in cpu_t. 0: a function of ours, which has run; c->eip is its return address (or
+   the end of a call from here, c->eip as it was) */
+static a64_blk a64_next(cpu_t *c) {
+    {
         uint64_t a = c->eip;
-        /* where each address leads, per thread, in front of the searches: a block of the program, or a function of ours (bit 0 set), which
-           would otherwise search the modules and then the thunks on every Windows call */
-        static __thread struct { uint64_t a; uintptr_t to; } seen[8192]; typeof(&seen[0]) e = &seen[((a >> 1) ^ (a >> 14)) & 8191];
-        if (e->a == a && e->to && !(e->to & 1)) MUSTTAIL return ((blk_t)e->to)(c);
-        int ours = e->a == a && e->to; blk_t f = ours ? 0 : block_at(a);
-        if (f && a - (uint64_t)(uintptr_t)a64_cbslots >= 8 * A64_CBN) { e->a = a; e->to = (uintptr_t)f; }
-        if (f) MUSTTAIL return f(c);
-        if (a == (uintptr_t)a64_end || a == (uintptr_t)w64_tramp_ret) return;
-        const a64_thunk *t = ours ? (const a64_thunk *)(e->to & ~(uintptr_t)1) : thunk_at(a);
-        if (t && !ours) { e->a = a; e->to = (uintptr_t)t | 1; }
+        /* functions of ours by address, per thread, in front of the searches */
+        static __thread struct { uint64_t a; const a64_thunk *t; int maths; } seen[1024]; typeof(&seen[0]) e = &seen[((a >> 2) ^ (a >> 12)) & 1023];
+        const a64_thunk *t = e->a == a ? e->t : 0;
+        if (!t) {                                   /* (the quick TlsGetValue comes here for the real one) */
+            a64_blk f = a == g_tlsget ? 0 : a64_known(a); if (f) return a64_fpmode(a64_fpcr() | A64_AH), f;
+            f = block_at(a);
+            if (f && a - (uint64_t)(uintptr_t)a64_cbslots >= 8 * A64_CBN) a64_way_write(a64_way_of(a), a, f);
+            if (f) return a64_fpmode(a64_fpcr() | A64_AH), f;
+            if (ended(a)) return 0;
+            if ((t = thunk_at(a))) { const char *nm = t->name ? t->name : ""; e->a = a; e->t = t; e->maths = maths(nm); quick(a, nm); }
+        }
         if (t) {
             static int tr = -1; if (tr < 0) tr = getenv("W64_ITRACE") != 0;   /* debugging aid: every Windows call, its first arguments and result */
+            if (e->maths) a64_fpmode(a64_fpcr() & ~A64_AH);
             if (tr) { uint64_t a1 = c->r[1], a2 = c->r[2]; t->thunk(c); fprintf(stderr, "w64: call %s(%#llx, %#llx) = %#llx from %#llx\n", t->name ? t->name : "?",
                 (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)c->r[0], (unsigned long long)LD64(0, c->r[4])); }
             else t->thunk(c);
-            c->eip = LD64(0, c->r[4]); c->r[4] += 8; continue; }
-        if (a - (uintptr_t)w64_missing_tab < sizeof w64_missing_tab) {
-            c->r[0] = w64_missing((uint32_t)((a - (uintptr_t)w64_missing_tab) / 16));
-            c->eip = LD64(0, c->r[4]); c->r[4] += 8; continue;
-        }
-        if (a == (uintptr_t)a64_fiber_end) { w64_tend(0); pthread_exit(0); }
-        no_code(c, a);
+        } else if (a - (uintptr_t)w64_missing_tab < sizeof w64_missing_tab) c->r[0] = w64_missing((uint32_t)((a - (uintptr_t)w64_missing_tab) / 16));
+        else if (a == (uintptr_t)a64_fiber_end) { w64_tend(0); pthread_exit(0); }
+        else no_code(c, a);
+        c->eip = LD64(0, c->r[4]); c->r[4] += 8; a64_fpmode(a64_fpcr() | A64_AH);
+        return 0;
     }
 }
+A64_DISPATCHER(a64_next, ended, t_lv)
 
 /* ---------------------------------------------------------------- the Windows CONTEXT */
 #define CTX_REG(x, k) (*(uint64_t *)((x) + 0x78 + 8 * (k)))
@@ -276,8 +299,23 @@ static void to_ctx(const cpu_t *c, uint8_t *x, uint64_t rip, uint64_t rsp) {
     *(uint16_t *)(x + 0x100) = c->fcw; *(uint32_t *)(x + 0x100 + 24) = c->mxcsr;
     memcpy(x + 0x1a0, c->x, 256);
 }
-void a64_thread_context(const cpu_t *c, uint8_t *x) {
-    to_ctx(c, x, c->eip, c->r[4]);
+/* The state of a stopped thread, for a garbage collector that scans its registers and its stack for pointers. In code of ours
+   cpu_t has them; in the program's code they are wherever the compiler has them that moment. So everything the thread holds is
+   put on its stack, below anything a block may have stored there already, and the stack pointer given is below that. */
+void a64_thread_context(const cpu_t *c, uint8_t *x, uint32_t port) {
+    enum { REGS = 31, NATIVE = 225, SPARE = 4096 };
+    uint64_t v[REGS + NATIVE] = {0}, lo = LD64(0, c->fsbase + 0x10), hi = LD64(0, c->fsbase + 8), sp = c->r[4];
+    arm_thread_state64_t t; mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+    if (thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&t, &n) == KERN_SUCCESS) {
+        memcpy(v, t.__x, sizeof t.__x);
+        vm_size_t got = 0; vm_read_overwrite(mach_task_self(), arm_thread_state64_get_sp(t), NATIVE * 8, (vm_address_t)(v + REGS), &got);
+    }
+    if (sp > lo && sp <= hi) {                                   /* (a fiber has a stack of its own) */
+        for (int k = 0; k < REGS + NATIVE; k++) if (v[k] > lo && v[k] < sp) sp = v[k];
+        sp = (sp & ~15ull) - lo > SPARE + sizeof v ? (sp & ~15ull) - SPARE - sizeof v : lo;
+        if (sp != lo) memcpy((void *)(uintptr_t)sp, v, sizeof v);
+    }
+    to_ctx(c, x, c->eip, sp);
 }
 static void from_ctx(cpu_t *c, const uint8_t *x) {
     for (int k = 0; k < 16; k++) c->r[k] = CTX_REG(x, k);
@@ -403,15 +441,20 @@ void *a64_fiber_new(uint64_t top, uint64_t fn, uint64_t arg) {
 void a64_fiber_switch(void **save, void *to) {
     cpu_t *c = a64_cpu();
     if (!*save && posix_memalign(save, 64, sizeof *c)) abort();
-    memcpy(*save, c, sizeof *c); memcpy(c, to, sizeof *c);
+    uint64_t teb = c->fsbase; memcpy(*save, c, sizeof *c); memcpy(c, to, sizeof *c); c->fsbase = teb;      /* a fiber runs on any thread */
 }
 
 /* ---------------------------------------------------------------- calls into the program from native code */
 static int a64_prog(uint64_t a) { return reg_at(a) != 0; }
 static const a64_mod64 *a64_code_at(uint64_t a) { const a64_reg *r = reg_at(a); return r ? r->code : 0; }
 #include "a64entry.h"
-/* a memory fault in lifted code: the lifter stored the registers and the instruction's address in cpu_t before the
-   access (lift_a64.py, precise state), so this is the context Windows gives the handler for an access violation */
+/* a memory fault in lifted code: the row of the instruction (runtime/arm64/pinned.h) gives its guest address, and the guest
+   registers are in the registers they are passed in. An instruction with no row stored them all in cpu_t first. */
+static void fault_state(cpu_t *c, const ucontext_t *uc) {
+    const _STRUCT_MCONTEXT64 *m = uc->uc_mcontext;
+    for (const a64_reg *r = app_a64; r && r->m; r++)
+        if (a64_faulted(c, r->code->rows, r->code->rows_end, r->m->base, m->__ss.__pc, m->__ss.__x, m->__ns.__v)) return;
+}
 static __thread uint64_t t_av[2];
 static __attribute__((noreturn)) void a64_fault_av(cpu_t *c) {
     uint64_t info[2] = {t_av[0], t_av[1]};
@@ -458,6 +501,7 @@ static void on_fault(int s, siginfo_t *si, void *uc_) {
     if (t_cpu && t_lv && in_lifted(pc)) {
         /* ESR's WnR bit (ISS bit 6) says a write; Windows' first parameter is 0 for a read, 1 for a write */
         t_av[0] = (uc->uc_mcontext->__es.__esr >> 6) & 1; t_av[1] = (uint64_t)(uintptr_t)si->si_addr;
+        fault_state(t_cpu, uc);
         uc->uc_mcontext->__ss.__x[0] = (uint64_t)(uintptr_t)t_cpu; uc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)a64_fault_av;
         return;
     }

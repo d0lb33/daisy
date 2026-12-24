@@ -1,5 +1,6 @@
 /* What command-line and desktop tools ask for beyond games: OpenMP teams, locale names, pipes, registry answers, C library pieces. */
 #include <malloc/malloc.h>
+#include "../runtime/threads.h"
 #include "w64.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,7 +35,7 @@ static void call(fjob *j) { team *o = t_team; int on = t_num; uint32_t od = t_dy
     t_team = o; t_num = on; t_dyn = od; t_single = os; }
 static void *fth(void *p) { w64_thread_attach(); call(p); return 0; }
 W64(vcomp140, _vcomp_fork, void, int go, int argc, void *fn, ...) { __builtin_ms_va_list ap; __builtin_ms_va_start(ap, fn); int n = !go || t_team ? 1 : t_want ? t_want : g_maxth ? g_maxth : ncpu(); if (n > 64) n = 64; t_want = 0; if (argc > 32) { fprintf(stderr, "w64: parallel region with %d arguments\n", argc); abort(); }
-    team t = {.n = n}; pthread_mutex_init(&t.m, 0); pthread_cond_init(&t.c, 0); fjob *j = calloc(n, sizeof *j); for (int i = 0; i < argc; i++) j[0].a[i] = __builtin_va_arg(ap, uint64_t); __builtin_ms_va_end(ap); pthread_t th[64]; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 4 << 20);
+    team t = {.n = n}; pthread_mutex_init(&t.m, 0); pthread_cond_init(&t.c, 0); fjob *j = calloc(n, sizeof *j); for (int i = 0; i < argc; i++) j[0].a[i] = __builtin_va_arg(ap, uint64_t); __builtin_ms_va_end(ap); pthread_t th[64]; pthread_attr_t at; pthread_attr_init(&at); thread_stack(&at, 0);
     for (int i = 0; i < n; i++) { if (i) memcpy(j[i].a, j[0].a, sizeof j[0].a); j[i].t = &t; j[i].num = i; j[i].argc = argc; j[i].fn = fn; }
     for (int i = 1; i < n; i++) if (pthread_create(&th[i], &at, fth, &j[i])) { fprintf(stderr, "w64: parallel thread not created\n"); abort(); }
     call(&j[0]); for (int i = 1; i < n; i++) pthread_join(th[i], 0); free(j); pthread_mutex_destroy(&t.m); pthread_cond_destroy(&t.c); }
@@ -125,7 +126,7 @@ K(QueueUserWorkItem, int, void *f, void *a, uint32_t fl) { qwi *q = calloc(1, si
     static int cap; if (!cap) { long n = sysconf(_SC_NPROCESSORS_ONLN); cap = n > 0 ? (int)n * 2 : 8; }
     pthread_mutex_lock(&g_qm); if (g_qt) g_qt->next = q; else g_qh = q; g_qt = q;
     int need = !g_qidle && (g_qthreads < cap || (fl & 0x10)); if (need) g_qthreads++; pthread_cond_signal(&g_qc); pthread_mutex_unlock(&g_qm);
-    if (need) { pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); int e = pthread_create(&t, &at, qrun, 0); pthread_attr_destroy(&at);
+    if (need) { pthread_t t; pthread_attr_t at; pthread_attr_init(&at); thread_stack(&at, 0); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); int e = pthread_create(&t, &at, qrun, 0); pthread_attr_destroy(&at);
         if (e) { pthread_mutex_lock(&g_qm); g_qthreads--; int none = !g_qthreads; pthread_mutex_unlock(&g_qm); if (none) { err(8); return 0; } } }
     return 1; }
 K(HeapQueryInformation, int, void *h, int c, uint32_t *o, uint64_t n, uint64_t *r) { if (o && n >= 4) *o = 2; if (r) *r = 4; return 1; }

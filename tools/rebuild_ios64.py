@@ -33,13 +33,13 @@ build_ios.ensure_capstone()
 from pe2mac import pe64  # noqa: E402
 
 STATE = "guest64.json"
-ABI = HERE / "runtime/arm64/x86cpu.h"   # the one header of the fork that translated code includes
+ABI = [HERE / "runtime/arm64" / h for h in ("x86cpu.h", "pinned.h")]   # the headers of the fork that translated code includes
 
 FULL = "build again with tools/build_ios.py"
 
 
-def digest(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+def digest(*paths):
+    return hashlib.sha256(b"".join(Path(p).read_bytes() for p in paths)).hexdigest()
 
 
 def modules(src, state=None):
@@ -75,14 +75,15 @@ def record(out):
     if late:
         raise SystemExit(f"Objects older than their source: {late[:3]}")
     built = min((obj / o).stat().st_mtime for _, o in rows)
-    if ABI.stat().st_mtime > built:
-        raise SystemExit(f"{ABI.name} changed after the objects were compiled")
+    for h in ABI:
+        if h.stat().st_mtime > built:
+            raise SystemExit(f"{h.name} changed after the objects were compiled")
     archive = list(out.glob("lib*Guest64.a"))
     if len(archive) != 1:
         raise SystemExit("Expected one guest archive")
     info = plistlib.loads((out / "Info.plist").read_bytes())
     state = {"sdk": obj.name[6:], "min_ios": info["MinimumOSVersion"] if "$" not in info.get("MinimumOSVersion", "$") else None,
-             "abi": digest(ABI), "archive": archive[0].name, "modules": [m[0] for m in modules(src)], "objects": rows}
+             "abi": digest(*ABI), "archive": archive[0].name, "modules": [m[0] for m in modules(src)], "objects": rows}
     if not state["min_ios"]:
         text = (project(out) / "project.pbxproj").read_text()
         state["min_ios"] = re.search(r'IPHONEOS_DEPLOYMENT_TARGET = "?([0-9.]+)', text)[1]
@@ -94,8 +95,8 @@ def load(out):
     if not (out / STATE).exists():
         raise SystemExit(f"Run: {Path(__file__).name} {out} record")
     state = json.loads((out / STATE).read_text())
-    if state["abi"] != digest(ABI):
-        raise SystemExit(f"{ABI.name} changed since the game was compiled, so its objects do not fit the runtime any more. "
+    if state["abi"] != digest(*ABI):
+        raise SystemExit("a header of translated code changed since the game was compiled, so its objects do not fit the runtime any more. "
                          "Restore the header, or build again with tools/build_ios.py")
     return state
 

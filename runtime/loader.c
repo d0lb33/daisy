@@ -287,6 +287,16 @@ static int dll_cmp(const char *a, const char *b) {
     size_t la = strcspn(a, "."), lb = strcspn(b, ".");
     return la != lb || strncasecmp(a, b, la);
 }
+/* the natives that only pass numbers on, and are called the most: the arm64 dispatcher runs them in the program's own
+   floating point mode, which takes a while to change (runtime/arm64/pinned.h) */
+uint8_t pe2_nomaths[16384];
+static int nomaths(const pe2_native *n) {
+    static const char *const crt[] = {"mem", "malloc", "calloc", "realloc", "free", "_aligned_", "??2@", "??3@", "??_U@", "??_V@", "qsort", "bsearch",
+                                      "strlen", "strcmp", "strcpy", "strchr", "strn", "_strn", "_stri", "wcslen", "wcscmp", "wcscpy"};
+    if (!dll_cmp(n->dll, "kernel32") || !dll_cmp(n->dll, "ntdll")) return 1;
+    for (int k = 0; k < (int)(sizeof crt / sizeof *crt) && !strncmp(n->dll, "msvc", 4); k++) if (!strncmp(n->name, crt[k], strlen(crt[k]))) return 1;
+    return 0;
+}
 static int native_dll_known(const char *dll) {
     if (!strncasecmp(dll, "api-ms-win-core-", 16) || !strncasecmp(dll, "kernelbase", 10)) return 1;   /* served by kernel32, see native_index */
     for (uint32_t i = 0; i < g_nnat; i++) if (!dll_cmp(g_nat[i].dll, dll)) return 1;
@@ -890,7 +900,7 @@ void pe2_init(int argc, char **argv) {
     }
 #endif
     for (uint32_t i = 0; i < g_nnat; i++) { pe2_argbytes[i] = g_nat[i].argbytes | (g_nat[i].flags & PE2_ST0 ? 1u << 31 : 0)
-                                                        | (g_nat[i].flags & PE2_ST1 ? 1u << 30 : 0) | (g_nat[i].flags & PE2_SSE ? 1u << 29 : 0); }
+                                                        | (g_nat[i].flags & PE2_ST1 ? 1u << 30 : 0) | (g_nat[i].flags & PE2_SSE ? 1u << 29 : 0); pe2_nomaths[i] = nomaths(&g_nat[i]); }
 #ifndef __aarch64__
     if ((uint64_t)(uintptr_t)pe2_call_game >= 0x100000000ull) fatal("%s", "host code is above 4 GB (link with -image_base)");
 #else

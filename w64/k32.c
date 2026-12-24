@@ -26,9 +26,14 @@ typedef struct { int kind; pthread_t t; int done; uint32_t code; int susp, nsusp
 #if W64_LIFTED
     cpu_t *guest_cpu;
 #endif
+    int prio;
 } obj;
 void w64_wake(void);
 static __thread obj *g_self;
+#include "../runtime/threads.h"
+/* another thread's priority takes effect when it starts or next waits; the first thread keeps its class at normal */
+static __thread int t_prio; static void prio_self(void) { if (g_self && g_self->prio != t_prio) thread_qos(t_prio = g_self->prio); }
+static obj *tobj(obj *o);
 void w64_tend(uint32_t r) { obj *o = g_self; if (!o) return; pthread_mutex_lock(&o->m); o->done = 1; o->code = r; pthread_cond_broadcast(&o->c); pthread_mutex_unlock(&o->m); w64_wake(); }
 K(ExitThread, void, uint32_t r) { w64_tend(r); pthread_exit(0); }
 K(FreeLibraryAndExitThread, void, void *h, uint32_t r) { w64_tend(r); pthread_exit(0); }
@@ -38,10 +43,10 @@ static void reg(obj *o) {
     o->guest_cpu = a64_cpu();
 #endif
     uint64_t t; pthread_threadid_np(0, &t); o->tid = (uint32_t)t; pthread_mutex_lock(&g_thm); for (int i = 0; i < 1024; i++) if (!g_th[i] || g_th[i]->done) { g_th[i] = o; break; } pthread_mutex_unlock(&g_thm); }
-static void *trun(void *p) { obj *o = p; g_self = o; { char nm[40]; snprintf(nm, sizeof nm, "game %p", o->f); pthread_setname_np(nm); } w64_thread_attach(); reg(o); pthread_mutex_lock(&o->m); while (o->susp) pthread_cond_wait(&o->c, &o->m); pthread_mutex_unlock(&o->m); uint32_t r = ((WINAPI64 uint32_t (*)(void *))A64_FN(o->f))(o->arg); pthread_mutex_lock(&o->m); o->done = 1; o->code = r; pthread_cond_broadcast(&o->c); pthread_mutex_unlock(&o->m); w64_wake(); return 0; }
+static void *trun(void *p) { obj *o = p; g_self = o; { char nm[40]; snprintf(nm, sizeof nm, "game %p", o->f); pthread_setname_np(nm); } w64_thread_attach(); reg(o); pthread_mutex_lock(&o->m); while (o->susp) pthread_cond_wait(&o->c, &o->m); pthread_mutex_unlock(&o->m); t_prio = o->prio; thread_qos(t_prio); uint32_t r = ((WINAPI64 uint32_t (*)(void *))A64_FN(o->f))(o->arg); pthread_mutex_lock(&o->m); o->done = 1; o->code = r; pthread_cond_broadcast(&o->c); pthread_mutex_unlock(&o->m); w64_wake(); return 0; }
 static uint64_t thr(void *f, void *arg, uint32_t *id, uint64_t stk, int susp) {
     obj *o = calloc(1, sizeof *o); o->susp = susp; o->kind = 1; o->f = f; o->arg = arg; pthread_mutex_init(&o->m, 0); pthread_cond_init(&o->c, 0);
-    pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, stk < (1 << 20) ? 1 << 20 : (stk + 0xffff) & ~0xffffull); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_t a; pthread_attr_init(&a); thread_stack(&a, stk); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&o->t, &a, trun, o)) { if (getenv("W64_NTRACE")) fprintf(stderr, "w64: CreateThread: pthread_create failed (%s)\n", strerror(errno)); free(o); return 0; }
     uint64_t t; pthread_threadid_np(o->t, &t); if (id) *id = (uint32_t)t;
     { const char *e = getenv("W64_NTRACE"); if (e && atoi(e) >= 2) fprintf(stderr, "w64: CreateThread(start %p%s) = %p\n", f, susp ? ", suspended" : "", (void *)o); }
@@ -90,12 +95,13 @@ static uint64_t *tlsp(uint32_t i, int make) { uint8_t *t = w64_teb(); if (i < 64
    bumped by TlsAlloc and TlsFree, and a thread's value counts only if it was stored under the current generation.
    Without it, a slot freed and handed out again kept the old owner's value on other threads (a stale pointer read
    back as a live object). */
-static uint32_t g_tlsgen[1088]; static __thread uint32_t t_tlsgen[1088];
-K(TlsAlloc, uint32_t, void) { for (uint32_t i = 0; i < 1088; i++) if (!__sync_lock_test_and_set(&g_tlsu[i], 1)) { __atomic_add_fetch(&g_tlsgen[i], 1, __ATOMIC_SEQ_CST); *tlsp(i, 1) = 0; t_tlsgen[i] = g_tlsgen[i]; return i; } err(259); return 0xffffffff; }
-K(TlsFree, int, uint32_t i) { if (i >= 1088 || !g_tlsu[i]) { err(87); return 0; } __atomic_add_fetch(&g_tlsgen[i], 1, __ATOMIC_SEQ_CST); g_tlsu[i] = 0; return 1; }
+uint32_t w64_tlsgen[1088];   /* (w64/a64glue.c reads the first 64 as well) */
+static uint32_t *tlsgen(uint32_t i) { static __thread uint32_t more[1088 - 64]; return i < 64 ? W64_TEB_TLSGEN(w64_teb()) + i : more + (i - 64); }
+K(TlsAlloc, uint32_t, void) { for (uint32_t i = 0; i < 1088; i++) if (!__sync_lock_test_and_set(&g_tlsu[i], 1)) { __atomic_add_fetch(&w64_tlsgen[i], 1, __ATOMIC_SEQ_CST); *tlsp(i, 1) = 0; *tlsgen(i) = w64_tlsgen[i]; return i; } err(259); return 0xffffffff; }
+K(TlsFree, int, uint32_t i) { if (i >= 1088 || !g_tlsu[i]) { err(87); return 0; } __atomic_add_fetch(&w64_tlsgen[i], 1, __ATOMIC_SEQ_CST); g_tlsu[i] = 0; return 1; }
 K(TlsGetValue, uint64_t, uint32_t i) { if (i >= 1088) { err(87); return 0; } err(0); uint64_t *p = tlsp(i, 0); if (!p) return 0;
-    if (t_tlsgen[i] != __atomic_load_n(&g_tlsgen[i], __ATOMIC_ACQUIRE)) { *p = 0; t_tlsgen[i] = g_tlsgen[i]; } return *p; }
-K(TlsSetValue, int, uint32_t i, uint64_t v) { if (i >= 1088) { err(87); return 0; } t_tlsgen[i] = __atomic_load_n(&g_tlsgen[i], __ATOMIC_ACQUIRE); *tlsp(i, 1) = v; 
+    if (*tlsgen(i) != __atomic_load_n(&w64_tlsgen[i], __ATOMIC_ACQUIRE)) { *p = 0; *tlsgen(i) = w64_tlsgen[i]; } return *p; }
+K(TlsSetValue, int, uint32_t i, uint64_t v) { if (i >= 1088) { err(87); return 0; } *tlsgen(i) = __atomic_load_n(&w64_tlsgen[i], __ATOMIC_ACQUIRE); *tlsp(i, 1) = v;
     return 1; }
 K(SetLastError, void, uint32_t e) { err(e); }
 K(EncodePointer, void *, void *p) { return p; }
@@ -229,7 +235,7 @@ K(LocalFree, void *, void *p) { free(p); return 0; }
 /* every reservation, so VirtualFree and a later commit find it; grows with the program (a fixed 16384 entries left the
    rest unrecorded: never freed, and a commit inside them made a new mapping) */
 static struct vae { uint64_t a, n, only; } *g_va;   /* only: the bytes asked for, while nothing in it was committed */
-static int g_vacap; static pthread_mutex_t g_vam = PTHREAD_MUTEX_INITIALIZER;
+static int g_vacap, g_vatop /* one past the last in use: every search ends there */; static pthread_mutex_t g_vam = PTHREAD_MUTEX_INITIALIZER;
 /* On arm64 the program's code runs as lifted blocks, never from its own pages: they are never executable, so a jump into
    them faults and is handled (a64glue.c). Executable requests become readable ones there. */
 #if defined(__aarch64__)
@@ -258,13 +264,13 @@ K(VirtualAlloc, void *, uint64_t a, uint64_t n, uint32_t t, uint32_t p) {
     if (!n || n > 1ull << 46 || a > 1ull << 47) { err(87); return 0; }
     if (a && (t & 0x2000)) { n += a & 0xffff; a &= ~0xffffull; }   /* a reservation starts on the 64 KB allocation granularity, as on Windows */
     n = ((a & 4095) + n + 4095) & ~4095ull; a &= ~4095ull; pthread_mutex_lock(&g_vam); void *r = 0;
-    for (int i = 0; a && i < g_vacap; i++) if (g_va[i].n && a >= g_va[i].a && a + n <= g_va[i].a + g_va[i].n) { if (t & 0x2000) { pthread_mutex_unlock(&g_vam); err(487); return 0; } if (t & 0x1000) { g_va[i].only = 0; uint64_t lo = hp_lo(a), hi = hp_hi(a + n);   /* a host page shared with other Windows pages keeps read+write */
+    for (int i = 0; a && i < g_vatop; i++) if (g_va[i].n && a >= g_va[i].a && a + n <= g_va[i].a + g_va[i].n) { if (t & 0x2000) { pthread_mutex_unlock(&g_vam); err(487); return 0; } if (t & 0x1000) { g_va[i].only = 0; uint64_t lo = hp_lo(a), hi = hp_hi(a + n);   /* a host page shared with other Windows pages keeps read+write */
         if (mprotect((void *)lo, hi - lo, (lo != a || hi != a + n) ? pr | PROT_READ | PROT_WRITE : pr) == 0) r = (void *)a; } pthread_mutex_unlock(&g_vam); return r; }
     if (a) { uint64_t w = hp_lo(a), wn = hp_hi(a + n) - w; void *q = mmap((void *)w, wn, t & 0x1000 ? pr : PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (q != (void *)w) { if (q != MAP_FAILED) munmap(q, wn); r = 0; } else { r = (void *)a; n = a + n - w; a = w; } }
     else { /* well above 4 GB, where Windows puts them: engines compress pointers on that assumption */ static uint64_t hint = 0x20000000000ull; uint8_t *m = mmap((void *)hint, n + 0x10000, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0); if (m != MAP_FAILED) { if ((uint64_t)m >= hint && (uint64_t)m < hint + (1ull << 40)) hint = (uint64_t)m + n + 0x10000; uint64_t b = ((uint64_t)m + 0xffff) & ~0xffffull; if (b > (uint64_t)m) munmap(m, b - (uint64_t)m); uint64_t e = (uint64_t)m + n + 0x10000; if (e > b + n) munmap((void *)(b + n), e - b - n); if (t & 0x1000) mprotect((void *)b, n, pr); r = (void *)b; } }
-    if (r) { int i = 0; while (i < g_vacap && g_va[i].n) i++; if (i == g_vacap) { int nc = g_vacap ? g_vacap * 2 : 16384; struct vae *nv = realloc(g_va, sizeof *nv * (size_t)nc); if (nv) { memset(nv + g_vacap, 0, sizeof *nv * (size_t)(nc - g_vacap)); g_va = nv; g_vacap = nc; } } if (i < g_vacap) { g_va[i].a = a ? a : (uint64_t)r; g_va[i].n = hp_hi(n); g_va[i].only = !a && !(t & 0x1000) ? n : 0; } } else { err(8);
-        static int said; if (!a && said < 8) { said++; uint64_t sum = 0; for (int i = 0; i < g_vacap; i++) sum += g_va[i].n; fprintf(stderr, "w64: no addresses left for %llu MB (the program holds %llu MB)\n", (unsigned long long)n >> 20, (unsigned long long)sum >> 20); } }
+    if (r) { int i = 0; while (i < g_vatop && g_va[i].n) i++; if (i == g_vacap) { int nc = g_vacap ? g_vacap * 2 : 16384; struct vae *nv = realloc(g_va, sizeof *nv * (size_t)nc); if (nv) { memset(nv + g_vacap, 0, sizeof *nv * (size_t)(nc - g_vacap)); g_va = nv; g_vacap = nc; } } if (i < g_vacap) { if (i >= g_vatop) g_vatop = i + 1; g_va[i].a = a ? a : (uint64_t)r; g_va[i].n = hp_hi(n); g_va[i].only = !a && !(t & 0x1000) ? n : 0; } } else { err(8);
+        static int said; if (!a && said < 8) { said++; uint64_t sum = 0; for (int i = 0; i < g_vatop; i++) sum += g_va[i].n; fprintf(stderr, "w64: no addresses left for %llu MB (the program holds %llu MB)\n", (unsigned long long)n >> 20, (unsigned long long)sum >> 20); } }
     if (getenv("W64_VA")) fprintf(stderr, "VA %llx+%llx t%x p%x -> %p\n", a, n, t, p, r);
     pthread_mutex_unlock(&g_vam); return r; }
 /* Windows has no plain way to ask for an address on a boundary, so a program that wants n bytes on an A boundary reserves
@@ -283,11 +289,11 @@ static int va_trim(struct vae *v, uint64_t a, uint64_t n) {
 /* the reservation that holds a, for VirtualQuery: neighbours look like one region to the system */
 int w64_va_at(uint64_t a, uint64_t *base, uint64_t *end) {
     int ok = 0; pthread_mutex_lock(&g_vam);
-    for (int i = 0; i < g_vacap && !ok; i++) if (g_va[i].n && a >= g_va[i].a && a - g_va[i].a < g_va[i].n) { *base = g_va[i].a; *end = g_va[i].a + g_va[i].n; ok = 1; }
+    for (int i = 0; i < g_vatop && !ok; i++) if (g_va[i].n && a >= g_va[i].a && a - g_va[i].a < g_va[i].n) { *base = g_va[i].a; *end = g_va[i].a + g_va[i].n; ok = 1; }
     pthread_mutex_unlock(&g_vam); return ok;
 }
-K(VirtualFree, int, uint64_t a, uint64_t n, uint32_t t) { if (getenv("W64_VA")) fprintf(stderr, "VF %llx+%llx t%x\n", a, n, t); int ok = 0; pthread_mutex_lock(&g_vam); for (int i = 0; i < g_vacap; i++) if (g_va[i].n && a >= g_va[i].a && a < g_va[i].a + g_va[i].n) { if (t & 0x8000) { munmap((void *)g_va[i].a, g_va[i].n); g_va[i].n = 0; } else if (!va_trim(&g_va[i], a, n)) { uint64_t end = g_va[i].a + g_va[i].n, s = a & ~4095ull, e; if (!n) { s = g_va[i].a; e = end; } else { if (n > end - a) break; e = (a + n + 4095) & ~4095ull; } s = hp_hi(s); e = hp_lo(e);   /* only whole host pages are dropped: a shared one still holds committed Windows pages */
-            if (e > s && mmap((void *)s, e - s, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) break; } ok = 1; break; } pthread_mutex_unlock(&g_vam); return ok; }
+K(VirtualFree, int, uint64_t a, uint64_t n, uint32_t t) { if (getenv("W64_VA")) fprintf(stderr, "VF %llx+%llx t%x\n", a, n, t); int ok = 0; pthread_mutex_lock(&g_vam); for (int i = 0; i < g_vatop; i++) if (g_va[i].n && a >= g_va[i].a && a < g_va[i].a + g_va[i].n) { if (t & 0x8000) { munmap((void *)g_va[i].a, g_va[i].n); g_va[i].n = 0; } else if (!va_trim(&g_va[i], a, n)) { uint64_t end = g_va[i].a + g_va[i].n, s = a & ~4095ull, e; if (!n) { s = g_va[i].a; e = end; } else { if (n > end - a) break; e = (a + n + 4095) & ~4095ull; } s = hp_hi(s); e = hp_lo(e);   /* only whole host pages are dropped: a shared one still holds committed Windows pages */
+            if (e > s && mmap((void *)s, e - s, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) break; } ok = 1; break; } while (g_vatop && !g_va[g_vatop - 1].n) g_vatop--; pthread_mutex_unlock(&g_vam); return ok; }
 K(DisableThreadLibraryCalls, int, void *h) { return 1; }
 const char *w64_pgetenv(const char *); char **w64_penv(void); void w64_penv_changed(void);
 K(GetEnvironmentVariableA, uint32_t, const char *n, char *b, uint32_t c) { const char *v = w64_pgetenv(n); if (!v) { err(203); return 0; } return snprintf(b, c, "%s", v); }
@@ -431,7 +437,7 @@ static uint32_t waitn(uint32_t n, void **h, int all, uint32_t ms) {
         --*sleepers;
         if (main_) { int w64_main_service(void); pthread_mutex_unlock(&g_sm); w64_main_service(); pthread_mutex_lock(&g_sm); } } }
 void w64_wake(void) { pthread_mutex_lock(&g_sm); pthread_cond_broadcast(&g_sc); pthread_mutex_unlock(&g_sm); }
-uint32_t w64_wait1(void *h, uint32_t ms) { return waitn(1, &h, 0, ms); }
+uint32_t w64_wait1(void *h, uint32_t ms) { prio_self(); return waitn(1, &h, 0, ms); }
 K(WaitForMultipleObjects, uint32_t, uint32_t n, void **h, int all, uint32_t ms) { return waitn(n, h, all, ms); }
 K(WaitForSingleObjectEx, uint32_t, void *h, uint32_t ms, int al) { return waitn(1, &h, 0, ms); }
 K(CreateEventA, uint64_t, void *s, int m, int i, const void *n) { return named(1, n, 0, ^{ return mkev(m, i); }); }
@@ -604,7 +610,7 @@ K(ReleaseSRWLockExclusive, void, void **v) { pthread_rwlock_unlock(srw(v)); }
 K(AcquireSRWLockShared, void, void **v) { pthread_rwlock_rdlock(srw(v)); }
 K(ReleaseSRWLockShared, void, void **v) { pthread_rwlock_unlock(srw(v)); }
 K(SwitchToThread, int, void) { sched_yield(); return 1; }
-K(SetThreadPriority, int, void *t, int p) { return 1; }
+K(SetThreadPriority, int, void *t, int p) { obj *o = tobj(t); if (p == 0x10000 || p == 0x20000) return 1; if (!o) { err(6); return 0; } o->prio = p; if (o == g_self) prio_self(); return 1; }   /* (background mode is no priority) */
 K(GetCurrentThread, void *, void) { return (void *)-2; }
 K(GetModuleHandleExW, int, uint32_t f, const void *n, void **o) { const w64_mod *w64_mod_at(uint64_t); if (!(f & 4) && n) { char b[1024]; nar(n, b, 1024); *o = w64_module(b); if (!*o) err(126); return *o != 0; } const w64_mod *m = f & 4 ? w64_mod_at((uint64_t)n) : w64_main; *o = m ? (void *)m->base : 0; return m != 0; }
 
@@ -869,7 +875,7 @@ K(GetProcessTimes, int, void *p, uint64_t *c, uint64_t *e, uint64_t *k, uint64_t
 K(GetProcessAffinityMask, int, void *p, uint64_t *a, uint64_t *b) { int n = 1; size_t z = 4; sysctlbyname("hw.logicalcpu", &n, &z, 0, 0); *a = *b = n >= 64 ? ~0ull : (1ull << n) - 1; return 1; }
 K(SetProcessAffinityMask, int, void *p, uint64_t m) { return 1; }
 K(SetThreadAffinityMask, uint64_t, void *t, uint64_t m) { return 1; }
-K(GetThreadPriority, int, void *t) { return 0; }
+K(GetThreadPriority, int, void *t) { obj *o = tobj(t); return o ? o->prio : 0; }
 #include <mach/mach.h>
 static obj *cur(void) { if (!g_self) { obj *o = calloc(1, sizeof *o); o->kind = 1; o->t = pthread_self(); pthread_mutex_init(&o->m, 0); pthread_cond_init(&o->c, 0); g_self = o; reg(o); } return g_self; }
 static obj *tobj(obj *o) { return (uint64_t)o == (uint64_t)-2 ? cur() : (uint64_t)o > 0x10000 && (int64_t)o > 0 && o->kind == 1 ? o : 0; }
@@ -879,11 +885,11 @@ K(SuspendThread, uint32_t, obj *h) { obj *o = tobj(h); if (!o || o->done) { err(
 /* Read a suspended Windows thread's translated register file, not the host registers. */
 K(GetThreadContext, int, obj *h, uint8_t *c) {
 #if W64_LIFTED
-    extern void a64_thread_context(const cpu_t *, uint8_t *);
+    extern void a64_thread_context(const cpu_t *, uint8_t *, uint32_t);
     obj *o = tobj(h);
     if (!o || o->done || o == g_self) { err(6); return 0; }
     if (!c || !o->guest_cpu || !o->nsusp) { err(87); return 0; }
-    a64_thread_context(o->guest_cpu, c);
+    a64_thread_context(o->guest_cpu, c, pthread_mach_thread_np(o->t));
     return 1;
 #else
     err(50); return 0;

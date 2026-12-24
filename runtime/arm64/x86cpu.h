@@ -15,7 +15,11 @@
 #define MUSTTAIL __attribute__((musttail))
 
 typedef union { uint8_t b[16]; uint16_t w[8]; uint32_t d[4]; uint64_t q[2]; float f[4]; double g[2];
-                int8_t sb[16]; int16_t sw[8]; int32_t sd[4]; int64_t sq[2]; } xmm_t;
+                int8_t sb[16]; int16_t sw[8]; int32_t sd[4]; int64_t sq[2]; 
+#define A64_VEC __attribute__((vector_size(16)))
+                /* the same lanes as vectors: packed operations are written on these (lift_a64.py xbin) */
+                uint8_t v A64_VEC, vb A64_VEC; uint16_t vw A64_VEC; uint32_t vd A64_VEC; uint64_t vq A64_VEC; float vf A64_VEC; double vg A64_VEC;
+                int8_t vsb A64_VEC; int16_t vsw A64_VEC; int32_t vsd A64_VEC; int64_t vsq A64_VEC; } xmm_t;
 
 #ifdef GUEST64
 /* a 64-bit program: its addresses are host addresses (no window), 16 registers of 64 bits */
@@ -58,15 +62,23 @@ void a64_safepoint(cpu_t *c);                            /* registers stored: pa
 void a64_spin(cpu_t *c);                                 /* a waiting loop past its first rounds (spin.h) */
 void a64_unimpl(cpu_t *c, greg_t addr, const char *what) __attribute__((noreturn));
 void a64_trap(cpu_t *c, greg_t addr, int kind) __attribute__((noreturn));
+/* a block of lifted code, in the form its module was made in */
+#ifdef A64_PINNED_REGS
+#define A64_AFP 1
+#include "pinned.h"
+#else
+typedef void (*a64_blk)(cpu_t *);
+#endif
 #ifdef GUEST64
 /* the block map of a lifted 64-bit module: guest addresses are full 64-bit (the image's own base) */
-typedef struct { uint64_t orig; void (*fn)(cpu_t *); } a64_entry64;
+typedef struct { uint64_t orig; a64_blk fn; } a64_entry64;
 /* a function's argument kinds as the lifter read them (lift_a64.py arg_kinds), for entries from native code (w64/a64entry.h):
    bits 0-7 = argument k is floating point, bits 8-15 = argument k's kind was seen. Only functions with a floating point
    argument are listed, sorted by address */
 typedef struct { uint64_t orig; uint32_t kinds; } a64_sig64;
 typedef struct { uint64_t base; uint32_t count, novex; const a64_entry64 *map;   /* novex: a VEX instruction was not lifted */
-                 uint32_t nsig; const a64_sig64 *sig; } a64_mod64;
+                 uint32_t nsig; const a64_sig64 *sig;
+                 const void *rows, *rows_end; } a64_mod64;                      /* pinned.h a64_row: where its accesses are */
 #endif
 void a64_cpuid(cpu_t *c);
 uint64_t a64_rdtsc(void);
@@ -86,6 +98,8 @@ static inline void ST8(uint8_t *M, greg_t a, uint8_t v)   { *MEM(a) = v; }
 static inline void ST16(uint8_t *M, greg_t a, uint16_t v) { memcpy(MEM(a), &v, 2); }
 static inline void ST32(uint8_t *M, greg_t a, uint32_t v) { memcpy(MEM(a), &v, 4); }
 static inline void ST64(uint8_t *M, greg_t a, uint64_t v) { memcpy(MEM(a), &v, 8); }
+#define PUSH32 ST32   /* a push's own store: always the stack, whatever the instruction's other operand is */
+#define PUSH64 ST64
 static inline float  LDF(uint8_t *M, greg_t a) { float v; memcpy(&v, MEM(a), 4); return v; }
 static inline double LDD(uint8_t *M, greg_t a) { double v; memcpy(&v, MEM(a), 8); return v; }
 static inline void STF(uint8_t *M, greg_t a, float v)  { memcpy(MEM(a), &v, 4); }
@@ -186,6 +200,19 @@ static inline uint32_t f_all(uint32_t op, fv_t res, fv_t a, fv_t b, uint32_t cf)
     return f_cf(op, res, a, b, cf) | f_pf(op, res) << 2 | f_af(op, res, a, b) << 4 | f_zf(op, res) << 6 |
            f_sf(op, res) << 7 | f_of(op, res, a, b, cf) << 11;
 }
+#ifdef A64_PINNED_REGS
+/* from our code into the program's, until it returns to an address that is not its own */
+static inline void a64_enter(cpu_t *c, a64_blk f) {
+    uint64_t fp = a64_fpcr(); a64_fpmode(fp | A64_AH);
+#ifndef GUEST64
+    uint8_t *M = pe2_mem;
+#endif
+    A64_GPRS(A64_GLOAD) A64_XMMS(A64_XLOAD) greg_t fres, fa, fb; uint32_t fop, fcf;
+    A64_BL("blr %[f]", p_fl = f_all(c->fop, c->fres, c->fa, c->fb, c->fcf); p_op = FOP(F_RAW, 2);, [f] "r"(f))
+    A64_SYNC c->eip = back_;
+    a64_fpmode(fp);
+}
+#endif
 /* conditions in x86 encoding order: o no b ae e ne be a s ns p np l ge le g */
 static inline int f_cond(int cc, uint32_t op, fv_t res, fv_t a, fv_t b, uint32_t cf) {
     uint32_t sz = op & 3; fv_t m = f_mask(sz);
@@ -247,19 +274,22 @@ static inline double frnd(cpu_t *c, double v) {           /* round by the contro
 static inline int32_t fist32(cpu_t *c, double v) { v = frnd(c, v); return v >= -2147483648.0 && v < 2147483648.0 ? (int32_t)v : INT32_MIN; }
 static inline int16_t fist16(cpu_t *c, double v) { v = frnd(c, v); return v >= -32768.0 && v < 32768.0 ? (int16_t)v : INT16_MIN; }
 static inline int64_t fist64(cpu_t *c, double v) { v = frnd(c, v); return v >= -9223372036854775808.0 && v < 9223372036854775808.0 ? (int64_t)v : INT64_MIN; }
+/* signs as bits: the program's code may run in a mode where a NaN does not change its sign (A64_AFP), which copysign and
+   negation, as compiled, take no account of */
+static inline double x87_signed(double x, double sign) { uint64_t a, b; memcpy(&a, &x, 8); memcpy(&b, &sign, 8); a = (a & ~(1ull << 63)) | (b & 1ull << 63); __asm__("" : "+r"(a)); memcpy(&x, &a, 8); return x; }
 /* 80-bit memory operands (fld/fstp tbyte) */
 static inline double f80_load(const uint8_t *p) {
     uint64_t man; uint16_t se; memcpy(&man, p, 8); memcpy(&se, p + 8, 2);
-    int e = se & 0x7fff; double s = se & 0x8000 ? -1.0 : 1.0;
-    if (e == 0 && man == 0) return s * 0.0;
+    int e = se & 0x7fff; double s = x87_signed(1.0, se & 0x8000 ? -0.0 : 0.0);
+    if (e == 0 && man == 0) return x87_signed(0.0, s);
     if (e == 0x7fff) {
-        if (!(man << 1)) return s * INFINITY;
+        if (!(man << 1)) return x87_signed(INFINITY, s);
         /* a NaN keeps its sign and the top 52 bits of its fraction (quiet bit included: fld m80 does not quiet a
            signalling NaN); a signalling payload held only in the low 11 bits keeps a nonzero fraction */
         uint64_t f = (man << 1) >> 12; if (!f) f = 1;
         uint64_t u = (se & 0x8000 ? 0x8000000000000000ull : 0) | 0x7ff0000000000000ull | f; double r; memcpy(&r, &u, 8); return r;
     }
-    return s * ldexp((double)man, e - 16383 - 63);
+    return x87_signed(ldexp((double)man, e - 16383 - 63), s);
 }
 static inline void f80_store(uint8_t *p, double v) {
     uint64_t man = 0; uint16_t se = signbit(v) ? 0x8000 : 0;
@@ -293,6 +323,8 @@ static inline void a64_ulock_drop_mine(void) {
 }
 
 /* ---------------------------------------------------------------- SSE */
+static inline double x87_neg(double x) { uint64_t a; memcpy(&a, &x, 8); __asm__("" : "+r"(a)); a ^= 1ull << 63; __asm__("" : "+r"(a)); memcpy(&x, &a, 8); return x; }
+static inline float sse_signed(float x, float sign) { uint32_t a, b; memcpy(&a, &x, 4); memcpy(&b, &sign, 4); a = (a & ~(1u << 31)) | (b & 1u << 31); __asm__("" : "+r"(a)); memcpy(&x, &a, 4); return x; }
 static inline float  sse_minf(float a, float b)   { return a < b ? a : b; }     /* x86: the second operand unless a < b */
 static inline float  sse_maxf(float a, float b)   { return a > b ? a : b; }
 static inline double sse_min(double a, double b)  { return a < b ? a : b; }
@@ -309,11 +341,16 @@ static inline double sse_nan(double a, double b) {
     uint64_t u; if (a != a) { memcpy(&u, &a, 8); } else if (b != b) { memcpy(&u, &b, 8); } else u = 0xfff0000000000000ull;
     u |= 0x0008000000000000ull; double r; memcpy(&r, &u, 8); return r;
 }
-static inline float  sse_fixf(float r, float a, float b)    { return __builtin_expect(r != r, 0) ? sse_nanf(a, b) : r; }
+#ifdef A64_AFP
+#define A64_NANS 1       /* every operation already gives the NaN x86 gives */
+#else
+#define A64_NANS 0
+#endif
+static inline float  sse_fixf(float r, float a, float b)    { return !A64_NANS && __builtin_expect(r != r, 0) ? sse_nanf(a, b) : r; }
 /* FMA: a NaN result takes the first NaN operand in instruction order, else the negative default NaN */
 static inline float  fma_fixf(float r, float a, float b, float c) { return __builtin_expect(r != r, 0) ? (a != a ? sse_nanf(a, b) : sse_nanf(b, c)) : r; }
 static inline double fma_fixg(double r, double a, double b, double c) { return __builtin_expect(r != r, 0) ? (a != a ? sse_nan(a, b) : sse_nan(b, c)) : r; }
-static inline double sse_fix(double r, double a, double b)  { return __builtin_expect(r != r, 0) ? sse_nan(a, b) : r; }
+static inline double sse_fix(double r, double a, double b)  { return !A64_NANS && __builtin_expect(r != r, 0) ? sse_nan(a, b) : r; }
 /* x87 NaN results (Intel SDM vol. 1 table 4-7; the same in Bochs' softfloat). The x87 does not take the first
    operand's NaN as SSE does: a quiet NaN wins over a signalling one, and of two of the same kind the one with the larger
    significand wins (the positive one when only the signs differ), quieted. An invalid operation with no NaN operand
@@ -346,7 +383,7 @@ static inline double x87_scale(double x, double y) {
     if (x != x || y != y) return x87_nan(x, y);
     if (isinf(y)) {
         if (y > 0 ? x == 0 : isinf(x)) return x87_nan(0.0, 0.0);
-        return y > 0 ? copysign(INFINITY, x) : copysign(0.0, x);
+        return y > 0 ? x87_signed(INFINITY, x) : x87_signed(0.0, x);
     }
     double t = trunc(y); return ldexp(x, t > 100000 ? 100000 : t < -100000 ? -100000 : (int)t);
 }
@@ -364,16 +401,40 @@ static inline double x87_div(uint16_t fcw, double a, double b) {
     if (__builtin_expect(r != 0 && fabs(r) < 0x1p-1022, 0) && (fcw >> 8 & 3) == 2) r = ((a * 0x1p600) / b) * 0x1p-600;
     return r;
 }
+/* packed: one check for all lanes, and only a result with a NaN in it goes lane by lane */
+#define SSE_ALL(m) (__builtin_reduce_and((m).vd) != 0)
+static __attribute__((noinline, cold)) xmm_t sse_nansf(xmm_t r, xmm_t a, xmm_t b) { for (int k = 0; k < 4; k++) r.f[k] = sse_fixf(r.f[k], a.f[k], b.f[k]); return r; }
+static __attribute__((noinline, cold)) xmm_t sse_nansg(xmm_t r, xmm_t a, xmm_t b) { for (int k = 0; k < 2; k++) r.g[k] = sse_fix(r.g[k], a.g[k], b.g[k]); return r; }
+static inline xmm_t sse_fixvf(xmm_t r, xmm_t a, xmm_t b) { xmm_t m; if (A64_NANS) return r; m.vsd = r.vf == r.vf; return __builtin_expect(SSE_ALL(m), 1) ? r : sse_nansf(r, a, b); }
+static inline xmm_t sse_fixvg(xmm_t r, xmm_t a, xmm_t b) { xmm_t m; if (A64_NANS) return r; m.vsq = r.vg == r.vg; return __builtin_expect(SSE_ALL(m), 1) ? r : sse_nansg(r, a, b); }
+/* add, sub, mul, div, for one lane and for all of them. In the FPCR.AH mode (A64_AFP: the A15 and the M2 on; the thread is
+   put in it on its way into the program) arm64 makes the same NaNs as x86, so there is nothing to put right. The operation is
+   in assembly to keep its operands in order, which decides which of two NaNs comes back */
+#ifdef A64_AFP
+#define SSE_OP(n, insn, op) \
+static inline float  sse_##n##f(float a, float b) { float r; __asm__(insn " %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b)); return r; } \
+static inline double sse_##n(double a, double b) { double r; __asm__(insn " %d0, %d1, %d2" : "=w"(r) : "w"(a), "w"(b)); return r; } \
+static inline xmm_t  sse_v##n##f(xmm_t a, xmm_t b) { xmm_t r; __asm__(insn " %0.4s, %1.4s, %2.4s" : "=w"(r.vf) : "w"(a.vf), "w"(b.vf)); return r; } \
+static inline xmm_t  sse_v##n##g(xmm_t a, xmm_t b) { xmm_t r; __asm__(insn " %0.2d, %1.2d, %2.2d" : "=w"(r.vg) : "w"(a.vg), "w"(b.vg)); return r; }
+#else
+#define SSE_OP(n, insn, op) \
+static inline float  sse_##n##f(float a, float b) { return sse_fixf(a op b, a, b); } \
+static inline double sse_##n(double a, double b) { return sse_fix(a op b, a, b); } \
+static inline xmm_t  sse_v##n##f(xmm_t a, xmm_t b) { xmm_t r; r.vf = a.vf op b.vf; return sse_fixvf(r, a, b); } \
+static inline xmm_t  sse_v##n##g(xmm_t a, xmm_t b) { xmm_t r; r.vg = a.vg op b.vg; return sse_fixvg(r, a, b); }
+#endif
+SSE_OP(add, "fadd", +) SSE_OP(sub, "fsub", -) SSE_OP(mul, "fmul", *) SSE_OP(div, "fdiv", /)
+static inline xmm_t sse_pick(xmm_t m, xmm_t a, xmm_t b) { xmm_t r; r.vq = (a.vq & m.vq) | (b.vq & ~m.vq); return r; }
 static inline float  sse_sqrtf(float a)  { return sse_fixf(sqrtf(a), a, 0.0f); }
 static inline double sse_sqrt(double a)  { return sse_fix(sqrt(a), a, 0.0); }
 /* rcp/rsqrt: an input at or below the smallest normal counts as 0 (an infinity of its sign comes back), and a result
    that would be denormal is 0, as on x86 */
 static inline float sse_rcp(float a) {
-    if (fabsf(a) < 0x1p-126f) return copysignf(INFINITY, a);
-    float r = 1.0f / a; return fabsf(r) < 0x1p-126f ? copysignf(0.0f, r) : r;
+    if (fabsf(a) < 0x1p-126f) return sse_signed(INFINITY, a);
+    float r = 1.0f / a; return fabsf(r) < 0x1p-126f ? sse_signed(0.0f, r) : r;
 }
 static inline float sse_rsqrt(float a) {
-    if (fabsf(a) < 0x1p-126f) return copysignf(INFINITY, a);
+    if (fabsf(a) < 0x1p-126f) return sse_signed(INFINITY, a);
     return sse_fixf(1.0f / sqrtf(a), a, 0.0f);
 }
 /* fprem/fprem1 when the exponents are 64 or more apart: one partial step, as the x87 does it (it reduces the
@@ -394,14 +455,34 @@ static inline uint16_t fprem_cc(double x, double y, int nearest) {
     else q = (int)trunc(fmod(fabs(x), 8.0 * fabs(y)) / fabs(y));
     return (uint16_t)((q & 4 ? 0x100 : 0) | (q & 2 ? 0x4000 : 0) | (q & 1 ? 0x200 : 0));
 }
-static inline int32_t cvt_i32(double v, int trunc_, uint32_t mxcsr) {          /* out of range = 0x80000000, as x86 */
+static inline int32_t cvt_i32_(double v, int trunc_, uint32_t mxcsr) {          /* out of range = 0x80000000, as x86 */
     if (!trunc_) { switch ((mxcsr >> 13) & 3) { case 0: v = nearbyint(v); break; case 1: v = floor(v); break; case 2: v = ceil(v); break; default: v = trunc(v); } }
     return v > -2147483649.0 && v < 2147483648.0 ? (int32_t)v : INT32_MIN;
 }
-static inline int64_t cvt_i64(double v, int trunc_, uint32_t mxcsr) {
+static inline int64_t cvt_i64_(double v, int trunc_, uint32_t mxcsr) {
     if (!trunc_) { switch ((mxcsr >> 13) & 3) { case 0: v = nearbyint(v); break; case 1: v = floor(v); break; case 2: v = ceil(v); break; default: v = trunc(v); } }
     return v >= -9223372036854775808.0 && v < 9223372036854775808.0 ? (int64_t)v : INT64_MIN;
 }
+#ifdef __ARM_FEATURE_FRINT
+/* the A14 and the M1 on have x86's rule: a whole number in range, or the most negative one */
+#define CVT(name, T, t, V, v, r, slow) static inline T name(V a, int trunc_, uint32_t mxcsr) { T i; V w; \
+    if (!trunc_ && mxcsr & 0x6000) return slow(a, 0, mxcsr); \
+    if (trunc_) __asm__("frint" r "z %" v "1, %" v "2\n\tfcvtzs %" t "0, %" v "1" : "=r"(i), "=w"(w) : "w"(a)); \
+    else __asm__("frint" r "x %" v "1, %" v "2\n\tfcvtzs %" t "0, %" v "1" : "=r"(i), "=w"(w) : "w"(a)); \
+    return i; }
+#else
+#define CVT(name, T, t, V, v, r, slow) static inline T name(V a, int trunc_, uint32_t mxcsr) { return slow(a, trunc_, mxcsr); }
+#endif
+CVT(cvt_i32f, int32_t, "w", float, "s", "32", cvt_i32_) CVT(cvt_i32g, int32_t, "w", double, "d", "32", cvt_i32_)
+CVT(cvt_i64f, int64_t, "x", float, "s", "64", cvt_i64_) CVT(cvt_i64g, int64_t, "x", double, "d", "64", cvt_i64_)
+#define cvt_i32(v, trunc_, mxcsr) _Generic((v), float: cvt_i32f, default: cvt_i32g)((v), (trunc_), (mxcsr))
+#define cvt_i64(v, trunc_, mxcsr) _Generic((v), float: cvt_i64f, default: cvt_i64g)((v), (trunc_), (mxcsr))
+static inline xmm_t sse_cvtps(xmm_t a, int trunc_, uint32_t mxcsr) { xmm_t r;
+#ifdef __ARM_FEATURE_FRINT
+    if (trunc_) { __asm__("frint32z %0.4s, %1.4s\n\tfcvtzs %0.4s, %0.4s" : "=w"(r.v) : "w"(a.v)); return r; }
+    if (!(mxcsr & 0x6000)) { __asm__("frint32x %0.4s, %1.4s\n\tfcvtzs %0.4s, %0.4s" : "=w"(r.v) : "w"(a.v)); return r; }
+#endif
+    for (int k = 0; k < 4; k++) r.sd[k] = cvt_i32_(a.f[k], trunc_, mxcsr); return r; }
 static inline int sse_cmp(int pred, double a, double b) {
     switch (pred & 15) {   /* bit 4 (VEX) only makes the compare signalling */
     case 0: return a == b; case 1: return a < b; case 2: return a <= b; case 3: return isnan(a) || isnan(b);

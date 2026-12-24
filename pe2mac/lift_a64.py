@@ -21,8 +21,8 @@ What cannot be lifted is not guessed at: an instruction this file does not know 
 stops the program and names it, and the lift reports every such mnemonic with its count.
 """
 import os
-import bisect, re, struct
-import sys
+import bisect, functools, gc, pickle, re, struct
+import sys, traceback
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -30,6 +30,7 @@ from pe2mac.rewrite import PE, Rewriter, JCC, LOOPS, UNSUPPORTED  # noqa: E402
 from pe2mac.rewrite import flow_mn as _flow_mn  # noqa: E402
 
 
+@functools.lru_cache(None)
 def flow_mn(m):
     # 'notrack jmp/call' (CET: MSVC's switch jumps carry it, 354 in curl.exe) is the plain branch; the arm64 lifter
     # left every one of them unlifted, so the first switch statement ended the program
@@ -151,14 +152,23 @@ class Lifter:
         # safepoints (a 32-bit Windows program, lift()): at every loop back-edge the block stores its registers into
         # cpu_t and parks while a collector asks the thread to stop (c->poll; runtime/k32_core.c SuspendThread), so a
         # stopped thread's registers are exact, never a block's entry state with newer values only in host registers.
-        # Every cycle of blocks has an edge to the same or a lower address (or goes through a64_go, which polls too)
+        # Every cycle of blocks has an edge to the same or a lower address, or a jump by address, which polls too
         self.safepoints = False
         # rests for loops that wait for another thread (a Windows program, lift()); see waits()
         self.rests = False
         self.waiting = {}
         self.bstart = None
+        self.pinned, self.xpassed = False, set()  # registers stay in host registers between blocks (runtime/arm64/pinned.h, lift())
+        self.dead_flags = set()          # the blocks that never read the flags they are entered with
+        self.dead = {'c': set(), 'o': set()}   # the same for the carry and for the other flags
+        self.given_flags = set()         # the blocks whose return hands flags to the caller
+        self.alive_in = {}               # the registers something still reads at a block's start, as bits (regs_alive)
+        self.alive = self.now = self.kills = 0  # those at the instruction being written; the pieces cpu_t does not have
+        self.stack_in = {}               # the registers that hold stack addresses at a block's start (stack_regs)
+        self.stk = set()                 # and at the instruction being written
         self.loops = {}                  # loops written as one function, by header; see regions()
         self.inside = ()                 # the blocks of the one being written
+        self.apart = False               # whether each of them has the SSE registers past the passed ones to itself
         self.W = bits // 8                               # stack slot and pointer size
         self.T = 'uint32_t' if bits == 32 else 'uint64_t'   # a register value
         self.A = self.T                                  # an address
@@ -198,8 +208,8 @@ class Lifter:
         self.precise = bits == 64 and os.environ.get('DAISY_A64_PRECISE', '1') != '0'
         # DAISY_A64_UNALIGNED=0: no misaligned fallback for locked instructions (only for checking that it is needed)
         # memory order (docs/ARM64.md 2): DAISY_A64_ORDER=tso (the default) makes every guest load acquire and every
-        # store release, which is x86's order; vector (what tools/build_ios.py uses) does so for integer accesses and leaves
-        # SSE and AVX data plain, still behind the integer store that publishes it; nostack leaves accesses addressed only by the stack pointer plain (and
+        # store release, which is x86's order; light (what tools/build_ios.py uses) leaves SSE and AVX data plain, still
+        # behind the integer store that publishes it, and the stack outside loops that wait for a thread; nostack leaves accesses addressed only by the stack pointer plain (and
         # push/pop/call/ret); none is the weak arm64 order of before (single-threaded programs, measuring the cost)
         self.order = os.environ.get('DAISY_A64_ORDER') or ORDER_DEFAULT
         if self.order not in ORDER_POLICIES:
@@ -282,6 +292,18 @@ class Lifter:
                 return ({nxt}, wrote, before) if nxt in self.blocks else None
             r = nxt
 
+    PROTO = 'void {}(cpu_t *c)'
+    HEAD = 'void {}(cpu_t *restrict c)'
+
+    def pin(self):
+        """write blocks that hand the registers on instead of storing them (runtime/arm64/pinned.h)"""
+        self.pinned = True
+        self.precise = self.bits == 64
+        self.xpassed = {f'xmm{k}' for k in range(6 if self.bits == 64 else 8)}
+        self.PROTO = self.HEAD = 'A64_BLOCK void {}(A64_PARAMS)'
+        self.LOAD, self.SYNC, self.RELOAD = 'A64_LOCALS', 'A64_SYNC', 'A64_RELOAD'
+        self.SYNC0, self.RELOAD0 = self.SYNC, self.RELOAD
+
     def waits(self):
         """{block: loop} of the loops that only wait for another thread: every block of them only reads memory, and no
         round leaves the next one anything but what it read. Nothing such a loop does can end it"""
@@ -294,13 +316,15 @@ class Lifter:
 
     REGION_BLOCKS, REGION_INSNS = 48, 500
 
-    def next_blocks(self, start):
-        """(the blocks a block goes on to by a direct branch or by falling through, its length in instructions)"""
+    def next_blocks(self, start, calls=False):
+        """(the blocks a block goes on to by a direct branch or by falling through, its length in instructions);
+        calls: past a call as well"""
         ins, base, r, n = self.rw.insns, self.pe.base, start, 0
         while True:
             i = ins[r]; nxt = r + i.size; m = flow_mn(i.mnemonic); n += 1
             if self.flow(i):
                 o, out = i.operands, []
+                if m == 'call' and calls: return ((nxt,) if nxt in self.blocks else ()), n
                 if m in ('call', 'ret') or m in UNSUPPORTED: return (), n
                 if len(o) == 1 and o[0].type == X.X86_OP_IMM: out.append(o[0].imm - base)
                 if m != 'jmp': out.append(nxt)
@@ -331,6 +355,58 @@ class Lifter:
                 rest = loop - {head}
                 todo += [c for c in cycles({b: [t for t in flow[b][0] if t in rest] for b in rest}) if len(c) > 1]
         return out
+
+    def addressed(self):
+        """the blocks something may jump to by address: the known entries, and to be safe every block whose address stands
+        anywhere in the image, from its base or whole, or is taken by a lea. (32-bit code holds addresses whole, at any
+        alignment)"""
+        out = {b for b in self.rw.entries if b in self.blocks}; img = bytes(self.pe.img if self.bits == 64 else self.pe.b); img += bytes(-len(img) % 8)
+        lo, hi = min(self.blocks, default=0), max(self.blocks, default=0)
+        if self.bits == 32:
+            for k in range(4):
+                part = memoryview(img)[k:]
+                out.update(v - self.pe.base for v in set(part[:len(part) & ~3].cast('I')) if lo <= v - self.pe.base <= hi and v - self.pe.base in self.blocks)
+            return out
+        out.update(v for v in set(memoryview(img).cast('I')) if lo <= v <= hi and v in self.blocks)
+        for q in set(memoryview(img).cast('Q')):
+            if lo <= q - self.pe.base <= hi and q - self.pe.base in self.blocks: out.add(q - self.pe.base)
+        for a, i in self.rw.insns.items():
+            if i.mnemonic == 'lea' and i.operands[1].mem.base == X.X86_REG_RIP and a + i.size + i.operands[1].mem.disp in self.blocks:
+                out.add(a + i.size + i.operands[1].mem.disp)
+        return out
+
+    def partition(self):
+        """{head: the blocks of its function, the head first} for every block, each in one function. A block that can only be
+        reached by a branch from the blocks of one function belongs to it: the code runs on from block to block with fewer
+        jumps, what it rarely does is out of the way, and the processor fetches less. The heads are what may be reached
+        by address (calls and returns among it), what several functions branch to, and loops that wait"""
+        flow = {b: self.next_blocks(b) for b in self.blocks}; into = defaultdict(set)
+        for b, (to, _) in flow.items():
+            for t in to: into[t].add(b)
+        todo = self.addressed() | {b for b in self.blocks if b not in into or b in self.waiting}
+        todo |= {a + i.size for a, i in self.rw.insns.items() if flow_mn(i.mnemonic) == 'call'} & set(self.blocks)
+        own, parts = {}, {}                 # the head each block goes with; the blocks of each head
+        while todo:
+            redo = {own[t] for t in todo if t in own}               # these functions lose something: found anew
+            for h in redo:
+                for b in parts.pop(h): del own[b]
+            redo |= todo
+            for h in redo: own[h] = h; parts[h] = [h]
+            seen = set()
+            for h in redo:
+                for b in parts[h]:                                  # which grows on the way
+                    for t in flow[b][0]:
+                        seen.add(t)
+                        if t not in own: own[t] = h; parts[h].append(t)
+            todo = {t for t in seen if t not in parts and len({own.get(b) for b in into[t]}) > 1}
+            if todo: continue
+            if len(own) < len(self.blocks): todo = {min(b for b in self.blocks if b not in own)}; continue  # nothing leads to it
+            for h, l in parts.items():
+                l[1:] = sorted(l[1:]); n = 0
+                for k, b in enumerate(l):                           # too large for one: another starts where the limit is
+                    n += flow[b][1]
+                    if k and (k >= self.REGION_BLOCKS or n > self.REGION_INSNS): todo.add(b); break
+        return parts
 
     def B(self, rva):
         return f'{self.prefix}_B{rva + self.pe.base:08x}'
@@ -473,6 +549,11 @@ class Lifter:
         return self.go_on(rva)
 
     def go_on(self, rva):
+        if not self.pinned: return self.go_to(rva)
+        if not self.precise and (rva == self.top or rva in self.inside): return self.go_to(rva)   # (the compiler sees these itself)
+        return self.dead_regs(self.alive & ~self.alive_in.get(rva, ALIVE)) + self.go_to(rva)
+
+    def go_to(self, rva):
         if rva == self.top:
             # a branch back to the start of this block (a loop that is one block): the registers and flags stay in
             # locals; going round through cpu_t stored and reloaded all of them on every iteration
@@ -481,18 +562,38 @@ class Lifter:
             return ['goto a64top;']
         if rva in self.inside:
             back = self.safepoints and rva <= self.bstart
-            return ([f'{self.POLL} {{ {self.SYNC} c->eip = {self.gaddr(rva)}; a64_safepoint(c); {self.RELOAD} }}'] if back else []) + [f'goto a64b{rva:x};']
+            return [self.xsync()] * self.apart + ([f'{self.POLL} {{ {self.SYNC} c->eip = {self.gaddr(rva)}; a64_safepoint(c); {self.RELOAD} }}'] if back else []) + [f'goto a64b{rva:x};']
         if rva in self.blocks:
-            sp = [f'{self.POLL} {{ c->eip = {self.gaddr(rva)}; a64_safepoint(c); }}'] if self.safepoints and self.bstart is not None and rva <= self.bstart else []
+            around = (self.SYNC + ' ', ' ' + self.RELOAD) if self.pinned else ('', '')
+            sp = [f'{self.POLL} {{ {around[0]}c->eip = {self.gaddr(rva)}; a64_safepoint(c);{around[1]} }}'] if self.safepoints and self.bstart is not None and rva <= self.bstart else []
+            if self.pinned: return [self.xsync()] + sp + [f'MUSTTAIL return {self.B(rva)}({"A64_ARGS_NF" if rva in self.dead_flags else "A64_ARGS"});']
             return [self.SYNC] + sp + [f'MUSTTAIL return {self.B(rva)}(c);']
+        if self.pinned: return [self.xsync(), f'c->eip = {self.gaddr(rva)};', 'MUSTTAIL return a64_leave(A64_ARGS);']
         return [f'c->eip = {self.gaddr(rva)};', self.SYNC, 'MUSTTAIL return a64_go(c);']
 
-    def go_ind(self, target):
+    def go_ind(self, target, flags=True):
+        if self.pinned: return [self.xsync(), f'A64_JUMP({"A64_ARGS" if flags else "A64_ARGS_NF"}, {target});']
         return [f'c->eip = {target};', self.SYNC, 'MUSTTAIL return a64_go(c);']
+
+    def call(self, rva, nxt):
+        """a call to the block rva, or to the address in t, and on at nxt when it returns there (runtime/arm64/pinned.h)"""
+        out = [self.xsync()]
+        if rva is None: out.append('A64_CALL_AT(t)')
+        else:
+            if self.bstart in self.waiting: out.append('c->spin = 0;')
+            if self.safepoints and rva <= self.bstart: out.append(f'{self.POLL} {{ {self.SYNC} c->eip = {self.gaddr(rva)}; a64_safepoint(c); {self.RELOAD} }}')
+            out += self.dead_regs(self.alive & ~self.alive_in.get(rva, ALIVE)) + [f'A64_CALL({self.B(rva)})']
+        self.alive, self.now = 0, set()
+        return out + [f'A64_CALLED({"A64_ARGS_NF" if nxt in self.dead_flags else "A64_ARGS"}, {self.gaddr(nxt)})'] + self.go_to(nxt)
+
+    def xsync(self):
+        """the SSE registers that are not passed on, into cpu_t where it does not have them yet"""
+        return ' '.join(f'c->x[{x[3:]}] = a64x{x[3:]};' for x in sorted(self.now) if x in self.xloc and x not in self.xpassed)
 
     def push(self, v):
         W = self.W
-        return [f'{{ {self.T} pv = {v}; {self.SP} -= {W}; ST{8 * W}(M, {self.SP}, pv); }}']
+        st = 'PUSH' if self.order in ('light', 'nostack') else 'ST'      # (the stack's side of an instruction that is ordered for its other operand)
+        return [f'{{ {self.T} pv = {v}; {self.SP} -= {W}; {st}{8 * W}(M, {self.SP}, pv); }}']
 
     def trap(self, rva, kind):
         return [self.SYNC, f'a64_trap(c, {self.gaddr(rva)}, {kind});']
@@ -538,20 +639,23 @@ class Lifter:
                 return self.goto(t), True
             if ops[0].type == X.X86_OP_MEM and ops[0].size in (6, 10):
                 return self.trap(rva, 2), True
-            return self.go_ind(self.rd(ops[0], W)), True
+            stop = [f'{self.POLL} {{ {self.SYNC} c->eip = {self.gaddr(rva)}; a64_safepoint(c); {self.RELOAD} }}'] if self.safepoints and self.pinned else []
+            return stop + self.go_ind(self.rd(ops[0], W), False), True
         if m == 'call':
             if ops[0].type == X.X86_OP_IMM:
                 t = ops[0].imm - base
                 if t not in self.rw.insns and t not in self.rw.import_targets:
                     return self.trap(rva, 1), True
+                if self.pinned and t in self.dead_flags: return self.push(self.gaddr(nxt)) + self.call(t, nxt), True
                 return self.push(self.gaddr(nxt)) + self.goto(t), True
             if ops[0].type == X.X86_OP_MEM and ops[0].size in (6, 10):
                 return self.trap(rva, 2), True
             # the target is read before the stack pointer moves ("call [esp + 4]" reads the old one)
-            return [f'{{ {self.T} t = {self.rd(ops[0], W)};'] + self.push(self.gaddr(nxt)) + self.go_ind('t') + ['}'], True
+            return [f'{{ {self.T} t = {self.rd(ops[0], W)};'] + self.push(self.gaddr(nxt)) + (self.call(None, nxt) if self.pinned else self.go_ind('t', False)) + ['}'], True
         if m == 'ret':
             n = ops[0].imm if ops else 0
-            return [f'{{ {self.T} t = LD{8 * W}(M, {SP}); {SP} += {W + n}u;'] + self.go_ind('t') + ['}'], True
+            back = self.go_ind('t') if not self.pinned else [self.xsync(), f'A64_RET_FLAGS(t, {EFL});' if self.bstart in self.given_flags else 'A64_RET(t);']
+            return [f'{{ {self.T} t = LD{8 * W}(M, {SP}); {SP} += {W + n}u;'] + back + ['}'], True
         # capstone names a locked instruction "lock add" (and "xacquire lock add" with an HLE hint, which only
         # hints): the handler is the plain one, which reads the prefix itself to make the access atomic
         for pre in ('xacquire ', 'xrelease ', 'lock '):
@@ -642,13 +746,44 @@ class Lifter:
         return pre + body + ([f'{mm(o[0])} = mx0_.q[{q}];'] if self.is_mm(o[0]) else []) + ['}']
 
     # ---------- memory order ----------
-    def stack_only(self, i):
+    def stack_step(self, i, stk):
+        """the registers that hold addresses in the thread's own stack after i, from those before it"""
+        o = i.operands; new = None
+        if i.mnemonic in ('mov', 'lea', 'add', 'sub', 'and') and o[0].type == X.X86_OP_REG and o[0].size == self.W:
+            d = self.rname(o[0])
+            if i.mnemonic == 'mov': kept = o[1].type == X.X86_OP_REG and self.rname(o[1]) in stk
+            elif i.mnemonic == 'lea': kept = bool(o[1].mem.base) and not o[1].mem.segment and self.reg(o[1].mem.base) in stk
+            else: kept = d in stk and o[1].type == X.X86_OP_IMM
+            if kept: new = d
+        out = stk - self.written(i) | {self.SP}
+        if new: out.add(new)
+        return out
+
+    def stack_regs(self):
+        """{block: the registers that hold addresses in the thread's own stack whenever the block is entered}: the stack
+        pointer, and by following direct branches a frame pointer or a copy of it. A block that can be entered from
+        elsewhere has the stack pointer alone; a call gives back the registers the convention keeps"""
+        kept = {'rsp', 'rbp', 'rbx', 'rsi', 'rdi', 'r12', 'r13', 'r14', 'r15'} if self.bits == 64 else {'esp', 'ebp', 'ebx', 'esi', 'edi'}
+        first = set(self.rw.entries); state = {b: {self.SP} for b in self.blocks if b in first}; todo = list(state)
+        while todo:
+            b = todo.pop(); s = state[b]; i = None
+            for i in self.reach(b): s = self.stack_step(i, s)
+            if i is not None and flow_mn(i.mnemonic) == 'call': s = s & kept
+            for t in self.next_blocks(b, calls=True)[0]:
+                old = state.get(t)
+                if t in first: continue
+                new = s if old is None else old & s
+                if new != old: state[t] = set(new); todo.append(t)
+        return state
+
+    def stack_only(self, i, stk=None):
         """every guest memory access of i is to the stack through the stack pointer: push/pop/call/ret/enter/leave, or
         explicit operands based on esp/rsp alone (no index, no segment). rbp is not counted: frame-pointer omission
-        makes it a general register."""
+        makes it a general register. stk: the registers known to hold stack addresses here (stack_regs)."""
         m = i.mnemonic.split()[-1]
         if m in IMPLICIT_MEM or m in STRING_OPS:
             return False
+        if stk: return all(op.mem.base and self.reg(op.mem.base) in stk and not op.mem.segment for op in i.operands if op.type == X.X86_OP_MEM)
         sp = (X.X86_REG_ESP, X.X86_REG_RSP)
         return all(op.mem.base in sp and not op.mem.index and not op.mem.segment
                    for op in i.operands if op.type == X.X86_OP_MEM)
@@ -656,7 +791,7 @@ class Lifter:
     def vector_data(self, i):
         """an instruction that only moves or computes floating point or vector data: a vector register and memory, no
         general register written or stored. movd and movq carry integers and pointers and count as integer accesses"""
-        if flow_mn(i.mnemonic).lstrip('v') in ('movd', 'movq') or i.mnemonic in IMPLICIT_MEM or i.mnemonic.split()[-1] in STRING_OPS:
+        if flow_mn(i.mnemonic).lstrip('v') in ('movd', 'movq') or i.mnemonic in IMPLICIT_MEM:
             return False
         regs = [self.reg(op.reg) for op in i.operands if op.type == X.X86_OP_REG]
         return bool(regs) and all(n[:3] in ('xmm', 'ymm') for n in regs)
@@ -665,7 +800,8 @@ class Lifter:
         """the instruction's guest loads and stores in the order policy's form (the ordered helpers end in o, see
         x86cpu.h). Accesses through a raw pointer (string fast paths, x87 80-bit, 32-byte vectors, gathers) get a
         release fence before and an acquire fence after; locked instructions are already sequentially consistent."""
-        if self.order == 'none' or (self.order == 'nostack' and self.stack_only(i)) or (self.order == 'vector' and self.vector_data(i)):
+        if self.order == 'none' or (self.order == 'nostack' and self.stack_only(i)) or \
+           (self.order == 'light' and (self.vector_data(i) or (self.stack_only(i, self.stk) and self.bstart not in self.waiting))):
             return lines
         out = []
         for ln in lines:
@@ -770,7 +906,7 @@ class Lifter:
     def incdec(self, i, o, kind, d):
         s, T = o[0].size, self.T
         pre, a, w = self.rmw(o[0])
-        out = ['{'] + pre + [f'fcf = {CF};']
+        out = ['{'] + pre + [f'fcf = {CF};'] * ('c' in self.live(i))
         if self.locked(i) and o[0].type == X.X86_OP_MEM:
             out.append(f'{T} r = ({T})__atomic_{"add" if d > 0 else "sub"}_fetch(({CT[s]} *)MEM(ea), 1, __ATOMIC_SEQ_CST);')
         else:
@@ -896,7 +1032,7 @@ class Lifter:
             cf = '(uint32_t)(r & 1u)' if left else msb
             of = f'({msb}) ^ (uint32_t)(r & 1u)' if left else f'(({msb}) ^ (uint32_t)((r >> {bits - 2}) & 1u))'
             body = [f'{T} a = {a} & {MASK[s]}; uint32_t k = {nn}; {T} r = k ? {e} : a;', w('r'),
-                    f'uint32_t fl = {EFL}; fl = (fl & ~(FL_CF | FL_OF)) | ({cf}) | ({of}) << 11;', self.raw('fl')]
+                    f'uint32_t fl = {self.rest(i)}; fl = (fl & ~FL_OF) | ({cf}) | ({of}) << 11;', self.raw('fl')]
         else:
             step = (f'uint32_t o = (uint32_t)((r >> {bits - 1}) & 1u); r = ((r << 1) | cf) & {MASK[s]}; cf = o;' if left else
                     f'uint32_t o = (uint32_t)(r & 1u); r = (r >> 1) | (({T})cf << {bits - 1}); cf = o;')
@@ -904,7 +1040,7 @@ class Lifter:
             body = [f'{T} r = {a} & {MASK[s]}; uint32_t cf = {CF}; for (uint32_t k = {nn}; k; k--) {{ {step} }}', w('r')]
             # OF (defined for a count of 1): rcl, the new top bit xor CF; rcr, the top two bits of the result
             of = f'(({msb}) ^ cf)' if left else f'(({msb}) ^ (uint32_t)((r >> {bits - 2}) & 1u))'
-            body += [f'uint32_t fl = {EFL}; fl = (fl & ~(FL_CF | FL_OF)) | cf | ({of} << 11);', self.raw('fl')]
+            body += [f'uint32_t fl = {self.rest(i)}; fl = (fl & ~FL_OF) | cf | ({of} << 11);', self.raw('fl')]
         return ['{'] + pre + [f'uint32_t n = {self.count(o, s)}; if (n) {{'] + body + [self.zx_else(o[0], s), '}']
 
     def i_rol(self, i, o): return self.rot(i, o, True, False)
@@ -945,12 +1081,12 @@ class Lifter:
             ct, fn = CT[s], {'s': 'or', 'r': 'and', 'c': 'xor'}[how]
             v = f'~({ct})({one} << k)' if how == 'r' else f'({ct})({one} << k)'
             return ['{'] + pre + [f'{T} a = __atomic_fetch_{fn}(({ct} *)MEM(ea), {v}, __ATOMIC_SEQ_CST); uint32_t bit = (uint32_t)(a >> k) & 1u;',
-                                  f'uint32_t fl = ({EFL} & ~FL_CF) | bit;', self.raw('fl'), '}']
+                                  f'uint32_t fl = {self.rest(i)} | bit;', self.raw('fl'), '}']
         out = ['{'] + pre + [f'{T} a = {a}; uint32_t bit = (uint32_t)(a >> k) & 1u;']
         if how == 's': out.append(w(f'a | ({one} << k)'))
         if how == 'r': out.append(w(f'a & ~({one} << k)'))
         if how == 'c': out.append(w(f'a ^ ({one} << k)'))
-        return out + [f'uint32_t fl = ({EFL} & ~FL_CF) | bit;', self.raw('fl'), '}']
+        return out + [f'uint32_t fl = {self.rest(i)} | bit;', self.raw('fl'), '}']
 
     def i_bt(self, i, o): return self.bitop(i, o, '')
     def i_bts(self, i, o): return self.bitop(i, o, 's')
@@ -1028,8 +1164,8 @@ class Lifter:
 
     def i_lahf(self, i, o): return [self.wr(Reg('ah', 1), f'(({EFL}) & 0xd5u) | 2u')]
     def i_sahf(self, i, o): return [f'{{ uint32_t fl = ({EFL} & ~0xd5u) | ((uint32_t)({self.AX} >> 8) & 0xd5u);', self.raw('fl'), '}']
-    def i_clc(self, i, o): return [f'{{ uint32_t fl = {EFL} & ~FL_CF;', self.raw('fl'), '}']
-    def i_stc(self, i, o): return [f'{{ uint32_t fl = {EFL} | FL_CF;', self.raw('fl'), '}']
+    def i_clc(self, i, o): return [f'{{ uint32_t fl = {self.rest(i)};', self.raw('fl'), '}']
+    def i_stc(self, i, o): return [f'{{ uint32_t fl = {self.rest(i)} | FL_CF;', self.raw('fl'), '}']
     def i_cmc(self, i, o): return [f'{{ uint32_t fl = {EFL} ^ FL_CF;', self.raw('fl'), '}']
     def i_cld(self, i, o): return ['c->df = 0;']
     def i_std(self, i, o): return ['c->df = 1;']
@@ -1214,8 +1350,8 @@ class Lifter:
         # operands the x87's choice, not arm64's (the one difference the certifier found: fdivrp of 0 by 0)
         return [f'{{ double a_ = {x}, b_ = {y}; double v = x87_fix({e}, a_, b_); {dst} = v; }}'] + (['fpop(c);'] if pop else [])
 
-    def i_fchs(self, i, o): return ['ST(0) = -ST(0);']
-    def i_fabs(self, i, o): return ['ST(0) = fabs(ST(0));']
+    def i_fchs(self, i, o): return ['ST(0) = x87_neg(ST(0));']
+    def i_fabs(self, i, o): return ['ST(0) = x87_signed(ST(0), 0.0);']
     def i_fsqrt(self, i, o): return ['{ double v = ST(0); ST(0) = x87_fix(sqrt(v), v, 0.0); }']   # the root of a negative: the indefinite
     # sin/cos/tan of an infinity is invalid: the negative indefinite, not libm's positive NaN; a NaN comes back quieted
     def i_fsin(self, i, o): return ['{ double v = ST(0); ST(0) = x87_fix(sin(v), v, 0.0); c->fsw &= ~0x400; }']
@@ -1382,6 +1518,7 @@ class Lifter:
         a = self.ea(op)
         if size == 16:
             return [f'xmm_t s_; LDX(M, {a}, &s_);'], 's_'
+        if size in (4, 8): return [f'xmm_t s_ = {{0}}; s_.{"dq"[size == 8]}[0] = LD{8 * size}(M, {a});'], 's_'
         return [f'xmm_t s_ = {{0}}; memcpy(&s_, MEM({a}), {size});'], 's_'
 
     def xbin(self, o, lanes, expr, msize=16):
@@ -1389,8 +1526,34 @@ class Lifter:
         pre, s = self.xsrc(o[1], msize)
         d = self.xr(o[0])
         fld, n = lanes
+        vec = self.packed(expr, fld, n, d, s)
+        if vec: return ['{'] + pre + [f'xmm_t d_; {vec} {d} = d_; }}']
         body = expr.format(d=f'd_.{fld}[k]', s=f'{s}.{fld}[k]')
         return ['{'] + pre + [f'xmm_t d_ = {d}; for (int k = 0; k < {n}; k++) d_.{fld}[k] = {body}; {d} = d_; }}']
+
+    @staticmethod
+    def packed(expr, fld, n, d, s):
+        """the same operation on whole vectors, or None. Lane by lane, the compiler moves the halves through general
+        registers, and the NaN check of each float lane keeps it from using a vector instruction at all"""
+        a, b, r = f'{d}.v{fld}', f'{s}.v{fld}', f'd_.v{fld}'
+        if n * {'b': 1, 'w': 2, 'd': 4, 'q': 8, 'f': 4, 'g': 8}[fld[-1]] != 16: return None
+        if re.fullmatch(r'~?\{d\} [-+*&|^] \{s\}', expr): return f'{r} = {expr.format(d=a, s=b)};'
+        m = re.fullmatch(r'\{d\} (==|>) \{s\} \? (?:-1|-1ll|~0ull) : 0', expr)
+        if m: return f'd_.vs{fld[-1]} = {a} {m[1]} {b};'
+        m = re.fullmatch(r'\{d\} ([<>]) \{s\} \? \{d\} : \{s\}', expr)
+        if m: return f'{r} = __builtin_elementwise_{"min" if m[1] == "<" else "max"}({a}, {b});'
+        m = re.fullmatch(r'sat_[us]\d+\(\{d\} ([-+]) \{s\}\)', expr)
+        if m: return f'{r} = __builtin_elementwise_{"add" if m[1] == "+" else "sub"}_sat({a}, {b});'
+        m = re.fullmatch(r'sse_(add|sub|mul|div)f?\(\{d\}, \{s\}\)', expr)
+        if m: return f'd_ = sse_v{m[1]}{fld}({d}, {s});'
+        if expr.startswith('sse_sqrt'): return f'{r} = __builtin_elementwise_sqrt({b}); d_ = sse_fixv{fld}(d_, {s}, (xmm_t){{0}});'
+        m = re.fullmatch(r'sse_(min|max)f?\(\{d\}, \{s\}\)', expr)
+        if m: return f'd_.vs{"d" if fld == "f" else "q"} = {a} {"<" if m[1] == "min" else ">"} {b}; d_ = sse_pick(d_, {d}, {s});'
+
+    def xshuf(self, o, fld, idx, pre, s):
+        """dst = lanes of dst (0 to n - 1) and of the source (from n), by index"""
+        d = self.xr(o[0])
+        return ['{'] + pre + [f'xmm_t d_; d_.v{fld} = __builtin_shufflevector({d}.v{fld}, {s}.v{fld}, {", ".join(map(str, idx))}); {d} = d_; }}']
 
     def xscalar(self, o, fld, expr, size):
         pre, s = self.xsrc(o[1], size)
@@ -1409,7 +1572,7 @@ class Lifter:
             return [f'ST32(M, {self.ea(o[0])}, {self.xr(o[1])}.d[0]);']
         if o[1].type == X.X86_OP_MEM:
             return [f'{{ xmm_t v = {{0}}; v.d[0] = LD32(M, {self.ea(o[1])}); {self.xr(o[0])} = v; }}']
-        return [f'{self.xr(o[0])}.d[0] = {self.xr(o[1])}.d[0];']
+        return [f'{self.xr(o[0])}.f[0] = {self.xr(o[1])}.f[0];']
 
     def i_movsd(self, i, o):
         if o[0].type == X.X86_OP_REG and self.rname(o[0]).startswith('xmm') or o[1].type == X.X86_OP_REG and self.rname(o[1]).startswith('xmm'):
@@ -1417,7 +1580,7 @@ class Lifter:
                 return [f'ST64(M, {self.ea(o[0])}, {self.xr(o[1])}.q[0]);']
             if o[1].type == X.X86_OP_MEM:
                 return [f'{{ xmm_t v = {{0}}; v.q[0] = LD64(M, {self.ea(o[1])}); {self.xr(o[0])} = v; }}']
-            return [f'{self.xr(o[0])}.q[0] = {self.xr(o[1])}.q[0];']
+            return [f'{self.xr(o[0])}.g[0] = {self.xr(o[1])}.g[0];']
         return self.string(i, o)
 
     def i_movd(self, i, o):
@@ -1453,8 +1616,8 @@ class Lifter:
         return [f'{self.xr(o[0])}.q[1] = LD64(M, {self.ea(o[1])});']
     i_movhpd = i_movhps
 
-    def i_movhlps(self, i, o): return [f'{self.xr(o[0])}.q[0] = {self.xr(o[1])}.q[1];']
-    def i_movlhps(self, i, o): return [f'{self.xr(o[0])}.q[1] = {self.xr(o[1])}.q[0];']
+    def i_movhlps(self, i, o): return self.xshuf(o, 'q', (3, 1), [], self.xr(o[1]))
+    def i_movlhps(self, i, o): return self.xshuf(o, 'q', (0, 2), [], self.xr(o[1]))
 
     def i_movmskps(self, i, o):
         x = self.xr(o[1])
@@ -1504,6 +1667,9 @@ class Lifter:
         pre, s = self.xsrc(o[1], sz)
         d = self.xr(o[0])
         ones = '0xffffffffu' if w == 'd' else '~0ull'
+        op = {0: '=={}', 1: '<{}', 2: '<={}', 4: '!={}', 5: '<{}~', 6: '<={}~'}.get(pred)
+        if n > 1 and op:
+            return ['{'] + pre + [f'xmm_t d_; d_.vs{w} = {"~" if op[-1] == "~" else ""}({d}.v{f} {op.split("{")[0]} {s}.v{f}); {d} = d_; }}']
         return ['{'] + pre + [f'xmm_t d_ = {d}; for (int k = 0; k < {n}; k++) d_.{w}[k] = sse_cmp({pred}, {d}.{f}[k], {s}.{f}[k]) ? {ones} : 0; {d} = d_; }}']
 
     # conversions
@@ -1526,13 +1692,14 @@ class Lifter:
     def xconv(self, o, df, n, sf, cast, ssize=16):
         pre, s = self.xsrc(o[1], ssize)
         d = self.xr(o[0])
+        if n == 4: return ['{'] + pre + [f'xmm_t d_; d_.v{df} = __builtin_convertvector({s}.v{sf}, typeof(d_.v{df})); {d} = d_; }}']
         return ['{'] + pre + [f'xmm_t d_ = {{0}}; for (int k = 0; k < {n}; k++) d_.{df}[k] = {cast}{s}.{sf}[k]; {d} = d_; }}']
     def i_cvtps2dq(self, i, o):
         pre, s = self.xsrc(o[1])
-        return ['{'] + pre + [f'xmm_t d_; for (int k = 0; k < 4; k++) d_.sd[k] = cvt_i32({s}.f[k], 0, c->mxcsr); {self.xr(o[0])} = d_; }}']
+        return ['{'] + pre + [f'{self.xr(o[0])} = sse_cvtps({s}, 0, c->mxcsr); }}']
     def i_cvttps2dq(self, i, o):
         pre, s = self.xsrc(o[1])
-        return ['{'] + pre + [f'xmm_t d_; for (int k = 0; k < 4; k++) d_.sd[k] = cvt_i32({s}.f[k], 1, 0); {self.xr(o[0])} = d_; }}']
+        return ['{'] + pre + [f'{self.xr(o[0])} = sse_cvtps({s}, 1, 0); }}']
     def i_cvtps2pd(self, i, o): return self.xconv(o, 'g', 2, 'f', '(double)', 8)
     def i_cvtpd2ps(self, i, o): return self.xconv(o, 'f', 2, 'g', '(float)')
     def i_cvtdq2pd(self, i, o): return self.xconv(o, 'g', 2, 'sd', '(double)', 8)
@@ -1546,13 +1713,13 @@ class Lifter:
     # shuffles
     def i_shufps(self, i, o):
         pre, s = self.xsrc(o[1]); d = self.xr(o[0]); k = o[2].imm
-        return ['{'] + pre + [f'xmm_t d_; d_.d[0] = {d}.d[{k & 3}]; d_.d[1] = {d}.d[{(k >> 2) & 3}]; d_.d[2] = {s}.d[{(k >> 4) & 3}]; d_.d[3] = {s}.d[{(k >> 6) & 3}]; {d} = d_; }}']
+        return self.xshuf(o, 'd', (k & 3, k >> 2 & 3, 4 + (k >> 4 & 3), 4 + (k >> 6 & 3)), pre, s)
     def i_shufpd(self, i, o):
         pre, s = self.xsrc(o[1]); d = self.xr(o[0]); k = o[2].imm
-        return ['{'] + pre + [f'xmm_t d_; d_.q[0] = {d}.q[{k & 1}]; d_.q[1] = {s}.q[{(k >> 1) & 1}]; {d} = d_; }}']
+        return self.xshuf(o, 'q', (k & 1, 2 + (k >> 1 & 1)), pre, s)
     def i_pshufd(self, i, o):
         pre, s = self.xsrc(o[1]); d = self.xr(o[0]); k = o[2].imm
-        return ['{'] + pre + ['xmm_t d_; ' + ' '.join(f'd_.d[{j}] = {s}.d[{(k >> (2 * j)) & 3}];' for j in range(4)) + f' {d} = d_; }}']
+        return self.xshuf(o, 'd', [4 + (k >> 2 * j & 3) for j in range(4)], pre, s)
     def i_pshuflw(self, i, o):
         pre, s = self.xsrc(o[1]); d = self.xr(o[0]); k = o[2].imm
         return ['{'] + pre + [f'xmm_t d_ = {s}; ' + ' '.join(f'd_.w[{j}] = {s}.w[{(k >> (2 * j)) & 3}];' for j in range(4)) + f' {d} = d_; }}']
@@ -1561,8 +1728,8 @@ class Lifter:
         return ['{'] + pre + [f'xmm_t d_ = {s}; ' + ' '.join(f'd_.w[{4 + j}] = {s}.w[{4 + ((k >> (2 * j)) & 3)}];' for j in range(4)) + f' {d} = d_; }}']
 
     def unpck(self, o, fld, n, hi):
-        pre, s = self.xsrc(o[1]); d = self.xr(o[0]); h = n if hi else 0
-        return ['{'] + pre + [f'xmm_t d_; for (int k = 0; k < {n}; k++) {{ d_.{fld}[2 * k] = {d}.{fld}[{h} + k]; d_.{fld}[2 * k + 1] = {s}.{fld}[{h} + k]; }} {d} = d_; }}']
+        pre, s = self.xsrc(o[1]); h = n if hi else 0
+        return self.xshuf(o, fld, [h + k + side for k in range(n) for side in (0, 2 * n)], pre, s)
     def i_unpcklps(self, i, o): return self.unpck(o, 'd', 2, False)
     def i_unpckhps(self, i, o): return self.unpck(o, 'd', 2, True)
     def i_unpcklpd(self, i, o): return self.unpck(o, 'q', 1, False)
@@ -1591,6 +1758,11 @@ class Lifter:
         else:
             pre, s = self.xsrc(o[1])
             cnt = f'({s}.q[0] > 255 ? 255u : (uint32_t){s}.q[0])'
+        if o[1].type == X.X86_OP_IMM:
+            k = o[1].imm & 0xff
+            if kind != 'a' and k >= bits: return [f'{d} = (xmm_t){{0}};']
+            f = 's' * (kind == 'a') + fld
+            return [f'{d}.v{f} = {d}.v{f} {"<<" if kind == "l" else ">>"} {min(k, bits - 1)};']
         if kind == 'l': e = f'k_ >= {bits} ? 0 : {d}.{fld}[k] << k_'
         elif kind == 'r': e = f'k_ >= {bits} ? 0 : {d}.{fld}[k] >> k_'
         else: e = f'{d}.s{fld}[k] >> (k_ >= {bits} ? {bits - 1} : k_)'
@@ -1646,9 +1818,9 @@ class Lifter:
     def i_movddup(self, i, o): return self.xop(o, 8, 'd_.q[1] = d_.q[0];', '{s}')
     def i_movsldup(self, i, o): return self.xop(o, 16, 'd_.d[1] = d_.d[0]; d_.d[3] = d_.d[2];', '{s}')
     def i_movshdup(self, i, o): return self.xop(o, 16, 'd_.d[0] = d_.d[1]; d_.d[2] = d_.d[3];', '{s}')
-    # every float result goes through sse_fix/sse_fixf: x86's NaN rules (first operand's NaN, negative default NaN)
+    # every float result is made by sse_add and the like: x86's NaN rules (first operand's NaN, negative default NaN)
     @staticmethod
-    def fx(f, a, op, b): return f"{'sse_fixf' if f == 'f' else 'sse_fix'}({a} {op} {b}, {a}, {b})"
+    def fx(f, a, op, b): return f"sse_{ {'+': 'add', '-': 'sub', '*': 'mul', '/': 'div'}[op] }{'f' if f == 'f' else ''}({a}, {b})"
     def horiz(self, o, f, op):
         n = 4 if f == 'f' else 2; h = n // 2
         return self.xop(o, 16, ' '.join(f'd_.{f}[{j}] = {self.fx(f, f"{{d}}.{f}[{2 * j}]", op, f"{{d}}.{f}[{2 * j + 1}]")};' for j in range(h)) + ' ' +
@@ -1806,12 +1978,19 @@ class Lifter:
         self.prefix = prefix
         pe, ins = self.pe, self.rw.insns
         self.blocks = self.leaders()
-        order = sorted(self.blocks)
         self.waiting = self.waits() if self.rests else {}
-        self.loops = self.regions()
+        split = os.environ.get('DAISY_A64_LOOPS', '1') == '0'
+        self.loops = self.partition() if self.pinned and not split else self.regions()
+        order = sorted(self.loops if self.pinned and not split else self.blocks)
+        if self.pinned:
+            (c, gc), (o, go) = self.flags_dead('c'), self.flags_dead('o')
+            self.dead, self.dead_flags, self.given_flags = {'c': c, 'o': o}, c & o, gc | go
+            self.alive_in = self.regs_alive()
+        if self.order == 'light': self.stack_in = self.stack_regs()
         os.makedirs(outdir, exist_ok=True)
         gen = '/* generated by pe2mac/lift_a64.py - do not edit */\n'
         g64 = '#define GUEST64 1\n' if self.bits == 64 else ''
+        if self.pinned: g64 += f'#define A64_PINNED_REGS 1\n#define A64_ROWS "__TEXT,__{prefix}"\n'
         # lifted 64-bit code sits in a section of its own, so the fault handler can tell a fault in it from one in ours
         # lifted code goes in the ordinary __text: past 128 MB of it (ImageMagick) a direct branch is out of reach,
         # and the linker places its branch islands only there. tools/daisy64.py links it between two markers
@@ -1821,15 +2000,14 @@ class Lifter:
         # (ScummVM: 3.7 million blocks, a 256 MB header, 3 GB and most of the time per file, about 4 hours in all)
         with open(os.path.join(outdir, f'{prefix}.h'), 'w') as f:
             f.write(gen + '#pragma once\n' + g64 + '#include "x86cpu.h"\n' + (KEEP_HELPERS if self.precise else ''))
-        def decls(names): return ''.join(f'__attribute__((visibility("hidden"))) void {n}(cpu_t *c);\n' for n in sorted(names))
+        def decls(names): return ''.join(f'__attribute__((visibility("hidden"))) {self.PROTO.format(n)};\n' for n in sorted(names))
         named = re.compile(r'\b' + re.escape(prefix) + r'_B[0-9a-f]+\b')
-        files = []
-        for k in range(0, len(order), shard_blocks):
-            path = os.path.join(outdir, f'{prefix}_{k // shard_blocks:03d}.c')
-            files.append(path)
-            body = ''.join(self.block(r) for r in order[k:k + shard_blocks])
-            with open(path, 'w') as f:
+        files = [os.path.join(outdir, f'{prefix}_{k:03d}.c') for k in range((len(order) + shard_blocks - 1) // shard_blocks)]
+        def shard(k):
+            body = ''.join(self.block(r) for r in order[k * shard_blocks:(k + 1) * shard_blocks])
+            with open(files[k], 'w') as f:
                 f.write(gen + f'#include "{prefix}.h"\n' + decls(set(named.findall(body))) + sect + body)
+        self.spread(shard, len(files))
         # the block map: every block start, sorted by guest address
         with open(os.path.join(outdir, f'{prefix}_map.c'), 'w') as f:
             if self.bits == 32:
@@ -1844,12 +2022,45 @@ class Lifter:
                 # the argument kinds of each function that takes floating point arguments (arg_kinds): a native caller
                 # puts those in d registers, and an entry from native code (w64/a64entry.h) needs their positions
                 sigs = self.callback_sigs()
-                f.write('};\nstatic const a64_sig64 sig[] = {\n' + ''.join(f'    {{{r + pe.base:#x}ull, {k:#x}u}},\n' for r, k in sigs) +
+                if self.pinned:
+                    f.write('};\n' + ''.join(f'extern const a64_row rows_{e}[] __asm__("section${e}$__TEXT$__{prefix}");\n' for e in ('start', 'end')))
+                else: f.write('};\n')
+                rows = 'rows_start, rows_end' if self.pinned else '0, 0'
+                f.write('static const a64_sig64 sig[] = {\n' + ''.join(f'    {{{r + pe.base:#x}ull, {k:#x}u}},\n' for r, k in sigs) +
                         '    {0, 0}\n')
-                f.write(f'}};\nconst a64_mod64 {prefix}_mod = {{{pe.base:#x}ull, {len(order)}u, {int(self.vexmiss > 0)}u, map, {len(sigs)}u, sig}};\n')
+                f.write(f'}};\nconst a64_mod64 {prefix}_mod = {{{pe.base:#x}ull, {len(order)}u, {int(self.vexmiss > 0)}u, map, {len(sigs)}u, sig, {rows}}};\n')
         files.append(os.path.join(outdir, f'{prefix}_map.c'))
-        self.stats = dict(blocks=len(order), instructions=len(ins), shards=len(files) - 1, waits=len(set(self.waiting.values())), loops=len(self.loops))
+        self.stats = dict(blocks=len(self.blocks), instructions=len(ins), shards=len(files) - 1, waits=len(set(self.waiting.values())), functions=len(order))
         return files
+
+    def spread(self, work, n):
+        """work(0) to work(n - 1), over several processes when there is enough of it: they share everything found out so
+        far, and hand back only what they could not lift"""
+        jobs = min(n // 4, int(os.environ.get('DAISY_LIFT_JOBS') or min(8, (os.cpu_count() or 2) // 2)))
+        if jobs < 2:
+            for k in range(n): work(k)
+            return
+        kids = []
+        for j in range(jobs):
+            rd, wr = os.pipe(); pid = os.fork()
+            if not pid:
+                ok = 1
+                try:
+                    os.close(rd); self.unimpl.clear(); self.vexmiss = 0
+                    for k in range(j, n, jobs): work(k)
+                    with os.fdopen(wr, 'wb') as f: pickle.dump((dict(self.unimpl), self.vexmiss), f)
+                    ok = 0
+                except BaseException: traceback.print_exc()
+                finally: sys.stderr.flush(); os._exit(ok)
+            os.close(wr); kids.append((pid, rd))
+        failed = False
+        for pid, rd in kids:
+            with os.fdopen(rd, 'rb') as f: got = f.read()
+            failed |= os.waitpid(pid, 0)[1] != 0
+            if failed: continue
+            unimpl, miss = pickle.loads(got); self.vexmiss += miss
+            for k, v in unimpl.items(): self.unimpl[k] += v
+        if failed: raise SystemExit('a part of the program could not be translated; see above')
 
     # ---------- argument kinds (64-bit): what a native caller of a program function needs to know
     def callback_sigs(self):
@@ -2029,51 +2240,321 @@ class Lifter:
     def block(self, start):
         # the SSE registers live in locals for the block, like the general registers: in cpu_t every vector
         # operation went through memory (a store and a reload between each step of a 64-bit integer op in SSE)
-        parts = self.loops.get(start, [start])
-        xr = [self.xmm_regs(b) for b in parts]
-        self.xloc, xw = (set().union(*(x[0] for x in xr)), set().union(*(x[1] for x in xr))) if all(xr) else ((), set())
-        xload = ' '.join(f'xmm_t a64x{x[3:]} = c->x[{x[3:]}];' for x in sorted(self.xloc))
-        xsync = ' '.join(f'c->x[{x[3:]}] = a64x{x[3:]};' for x in sorted(xw))
-        self.SYNC, self.RELOAD = self.SYNC0 + (' ' + xsync if xsync else ''), self.RELOAD0 + (' ' + ' '.join(f'a64x{x[3:]} = c->x[{x[3:]}];' for x in sorted(self.xloc)) if self.xloc else '')
-        out = [f'void {self.B(start)}(cpu_t *restrict c) {{', '    ' + self.LOAD + (' ' + xload if xload else '')]
+        parts = self.loops.get(start, [start]); self.kills = 0
+        # one after the other, each loads what it uses; going round, they stay in locals all the way
+        at = {b: k for k, b in enumerate(parts)}
+        self.apart = self.pinned and len(parts) > 1 and not any(at.get(t, len(parts)) <= at[b] for b in parts for t in self.next_blocks(b)[0])
+        def held(some):
+            xr = [self.xmm_regs(b) for b in some]
+            self.xloc, xw = (set().union(*(x[0] for x in xr)), set().union(*(x[1] for x in xr))) if all(xr) else (set(), set())
+            if self.pinned: xw -= self.xpassed; self.xloc -= self.xpassed
+            load = ' '.join(f'xmm_t a64x{x[3:]} = c->x[{x[3:]}];' for x in sorted(self.xloc))
+            xsync = ' '.join(f'c->x[{x[3:]}] = a64x{x[3:]};' for x in sorted(xw))
+            self.SYNC, self.RELOAD = self.SYNC0 + (' ' + xsync if xsync else ''), self.RELOAD0 + (' ' + ' '.join(f'a64x{x[3:]} = c->x[{x[3:]}];' for x in sorted(self.xloc)) if self.xloc else '')
+            if self.pinned: self.xloc |= self.xpassed
+            return load
+        xload = '' if self.apart else held(parts)
+        out = [self.HEAD.format(self.B(start)) + ' {', '    ' + self.LOAD + (' ' + xload if xload else '')]
         if len(parts) > 1:
-            # at the start of each part everything the loop writes counts as unsynced: cpu_t holds what the last round stored
-            wrote = set().union(*(self.written(i) for b in parts for i in self.reach(b))) if self.precise else set()
+            late = self.unsynced(parts)
             self.inside = set(parts)
             for b in parts:
                 self.bstart = b
-                out += [f'    a64b{b:x}: __attribute__((unused)); {{'] + self.straight(b, set(wrote)) + ['    }']
-            self.inside = ()
+                out += [f'    a64b{b:x}: __attribute__((unused)); {{ ' + (held([b]) if self.apart else '')] + self.straight(b, late[b]) + ['    }']
+            self.inside, self.apart = (), False
         else:
-            dirty = set()
             self.top = start if self.loops_to(start) else None
+            dirty = self.unsynced(parts)[start]
             self.bstart = start
             if self.top is not None:
                 out.append('    a64top: __attribute__((unused));')
-                # coming round again, cpu_t holds the previous iteration's registers only where they were synced:
-                # everything the block writes counts as unsynced at its start
-                if self.precise: dirty = set().union(*(self.written(i) for i in self.reach(start)))
             out += self.straight(start, dirty)
         out.append('}\n')
         self.SYNC, self.RELOAD, self.xloc, self.top = self.SYNC0, self.RELOAD0, (), None
         return '\n'.join(out) + '\n'
 
+    def unsynced(self, parts):
+        """{block: the register-file pieces cpu_t may not have at its start} for the blocks of one function. An access that
+        can fault puts them there first; the flags come in registers, so a function starts without them"""
+        late = {b: set() for b in parts}
+        if not self.precise: return late
+        if self.pinned: late[parts[0]] = {'flags'}
+        todo = list(parts)
+        while todo:
+            b = todo.pop(); d = late[b]
+            for i in self.reach(b): d = (set() if self.faults(i) else d) | self.written(i)
+            if self.apart: d = d & {'flags'}
+            for t in self.next_blocks(b)[0]:
+                if t in late and d - late[t]: late[t] = late[t] | d; todo.append(t)
+        return late
+
+    # ---------- the registers something still reads ----------
+    def reg_use(self, i):
+        """(the registers i may read, those it certainly replaces whole), as bits: the general ones from 0, xmm0 to xmm5 from
+        16. An instruction not known here reads them all"""
+        m = i.mnemonic; key = None
+        if flow_mn(m) not in RELATIVE:
+            key = bytes(i.bytes); got = self.uses.get(key)
+            if got: return got
+        got = self.reg_use_(m, list(i.operands))
+        if key: self.uses[key] = got
+        return got
+
+    def reg_bit(self, r):
+        n = self.reg(r)
+        if n in self.names: return 1 << self.reg_index[self.names[n][0]]
+        return 1 << 16 + int(n[3:]) if n[:3] == 'xmm' and n in self.xpassed else 0
+
+    def reg_use_(self, m, ops):
+        rsp, rax, rdx = 1 << 4, 1, 1 << 2
+        if m in ('cdq', 'cqo'): return rax | rsp, rdx
+        if m in ('cdqe', 'cwde'): return rax | rsp, 0
+        if not (m in PLAIN_INT or m[:4] == 'cmov' or m[:3] == 'set' or m in JCC or (m == 'jmp' and ops[0].type == X.X86_OP_IMM) or PLAIN_SSE.match(m)): return ALIVE, 0
+        read = rsp; put = 0
+        if len(ops) == 1 and m == 'imul': return ALIVE, 0
+        same = len(ops) == 2 and all(op.type == X.X86_OP_REG for op in ops) and ops[0].reg == ops[1].reg and m in ('xor', 'sub', 'xorps', 'xorpd', 'pxor')
+        for k, op in enumerate(ops):
+            if op.type == X.X86_OP_MEM:
+                for r in (op.mem.base, op.mem.index):
+                    if r: read |= self.reg_bit(r)
+            elif op.type == X.X86_OP_REG:
+                n = self.reg(op.reg)
+                if n[:2] in ('mm', 'ym', 'zm', 'st') or n[1:] == 's': return ALIVE, 0
+                bit = self.reg_bit(op.reg)
+                if n[:3] == 'xmm': whole = m in WHOLE_SSE or (m in ('movss', 'movsd') and ops[1].type == X.X86_OP_MEM) or same
+                else: whole = op.size >= 4 and (m in WHOLE_INT or same or (m == 'imul' and len(ops) == 3))
+                if same and whole: put |= bit
+                elif k == 0 and whole: put |= bit
+                else: read |= bit
+        return read, put & ~read
+
+    def regs_alive(self):
+        """{block: the registers it or what follows may read before replacing them}. A call goes on with what the function reads
+        and its return with everything, so this holds for code that keeps to no calling convention"""
+        self.uses = {}
+        use, put, back, alive, base = {}, {}, defaultdict(list), {}, self.pe.base
+        for b in self.blocks:
+            u = p = 0
+            for i in self.reach(b):
+                rd, wr = self.reg_use(i); u |= rd & ~p; p |= wr
+                if self.flow(i): break
+            m = flow_mn(i.mnemonic); nxt = i.address - base + i.size; out = []
+            if not self.flow(i): out = [nxt]
+            elif (m in JCC or m in ('jmp', 'call')) and i.operands[0].type == X.X86_OP_IMM:
+                out = [i.operands[0].imm - base] + [nxt] * (m in JCC)
+                if m == 'call': u = self.before_call(b)
+            else: out = [None]
+            if any(t not in self.blocks for t in out): u |= ALIVE & ~p
+            for t in out: back[t].append(b)
+            use[b], put[b], alive[b] = u, p, u
+        todo = [b for b in self.blocks if alive[b]]
+        while todo:
+            t = todo.pop(); a = alive[t]
+            for b in back[t]:
+                n = alive[b] | a & ~put[b]
+                if n != alive[b]: alive[b] = n; todo.append(b)
+        return alive
+
+    def before_call(self, b):
+        """what a block that ends in a direct call reads itself"""
+        u = p = 0
+        for i in self.reach(b):
+            if self.flow(i): return u | 1 << 4
+            rd, wr = self.reg_use(i); u |= rd & ~p; p |= wr
+
+    def alive_after(self, b):
+        """[the registers still read after each instruction of a block]; after its last one, by whichever way it goes"""
+        ins = list(self.reach(b)); i = ins[-1]; nxt = i.address - self.pe.base + i.size; m = flow_mn(i.mnemonic)
+        a = ALIVE
+        if not self.flow(i): a = self.alive_in.get(nxt, ALIVE)
+        elif m in JCC or (m in ('jmp', 'call') and i.operands[0].type == X.X86_OP_IMM):
+            a = self.alive_in.get(i.operands[0].imm - self.pe.base, ALIVE) | (self.alive_in.get(nxt, ALIVE) if m in JCC else 0)
+        out = [a]
+        for i in reversed(ins[1:]):
+            if self.flow(i): a |= 1 << 4 if m == 'call' and i.operands[0].type == X.X86_OP_IMM else self.reg_use(i)[0]
+            else: rd, wr = self.reg_use(i); a = a & ~wr | rd
+            out.append(a)
+        return out[::-1]
+
+    def dead_regs(self, bits):
+        if bits: self.kills += 1
+        return [f'A64_DEAD({r}, {k - 8 if k > 7 else k + 21}, {self.kills})' for k, r in enumerate(self.gpr) if bits >> k & 1] + \
+               [f'A64_XDEAD({k}, {self.kills})' for k in range(len(self.xpassed)) if bits >> 16 + k & 1]
+
+    def settled(self, b, after):
+        """[the registers each instruction of a block writes that an access or the block's end finds as it left them]"""
+        ins = list(self.reach(b)); out = []; need = ALIVE
+        for i, a in zip(reversed(ins), reversed(after)):
+            wr = sum(1 << (int(r[3:]) + 16 if r[:3] == 'xmm' else self.reg_index[r]) for r in self.written(i) if r in self.reg_index or r in self.xpassed)
+            out.append(0 if self.flow(i) else wr & need & a)
+            need = ALIVE if self.faults(i) or self.flow(i) else need & ~wr
+        return out[::-1]
+
+    def homes(self, bits, i):
+        wide = not (i.operands and i.operands[0].type == X.X86_OP_REG and i.operands[0].size == 4 and (i.mnemonic in WHOLE_INT or i.mnemonic in PLAIN_INT))
+        one = bits and not bits & bits - 1                   # (which of several it is that has 32 bits is not worth finding out)
+        return [f'A64_HOME{"" if wide or not one else "W"}({r}, {k - 8 if k > 7 else k + 21})' for k, r in enumerate(self.gpr) if bits >> k & 1] + \
+               [f'A64_XHOME({k})' for k in range(len(self.xpassed)) if bits >> 16 + k & 1]
+
+    def flag_use(self, i):
+        """(what i reads, what it certainly sets) of the flags: c the carry, o the others. The rest of what it may change
+        counts as passed on"""
+        m = re.sub(r'^(xacquire |xrelease )?(lock )?', '', flow_mn(i.mnemonic))
+        imm = i.operands and i.operands[-1].type == X.X86_OP_IMM and i.operands[-1].imm & 31
+        if m in FLAG_SET or (m in ('shl', 'sal', 'shr', 'sar', 'shld', 'shrd') and imm): return '', 'co'
+        if m in ('adc', 'sbb'): return 'c', 'co'
+        if m in ('inc', 'dec'): return '', 'o'
+        if m in ('bt', 'bts', 'btr', 'btc', 'clc', 'stc'): return '', 'c'
+        if m in ('rcl', 'rcr', 'cmc'): return 'c', ''
+        cc = next((CC[m[len(p):]] for p in ('cmov', 'set', 'j') if m.startswith(p) and m[len(p):] in CC), None)
+        if cc is not None: return ('c' if cc in (2, 3) else 'co' if cc in (6, 7) else 'o'), ''
+        return ('co' if self.reads_flags(i) else ''), ''
+
+    def flags_dead(self, k):
+        """k is c or o. (the blocks whose k on entry nothing reads, so it need not be handed on; the blocks whose return
+        hands k to a caller that reads it). Windows' calling convention keeps no flags over a call or a return; code
+        that does so anyway is a function called by address whose caller reads the flags right after the call"""
+        live, back, calls, rets = set(), defaultdict(set), [], set()
+        for b in self.blocks:
+            for i in self.reach(b): pass
+            if flow_mn(i.mnemonic) == 'call':
+                calls.append((i.operands[0].imm - self.pe.base if i.operands[0].type == X.X86_OP_IMM else None, i.address - self.pe.base + i.size))
+            for i in self.reach(b):
+                m = flow_mn(i.mnemonic); reads, sets = self.flag_use(i)
+                if k in reads: live.add(b); break
+                if k in sets: break
+                if self.flow(i):
+                    if m == 'ret': rets.add(b); break
+                    if m in UNSUPPORTED or (m in ('call', 'jmp') and i.operands[0].type != X.X86_OP_IMM): break
+                    if i.operands and i.operands[0].type == X.X86_OP_IMM:
+                        t = i.operands[0].imm - self.pe.base
+                        if t in self.blocks: back[t].add(b)
+                        elif m != 'call': live.add(b)
+                    if m not in ('jmp', 'call'):
+                        t = i.address - self.pe.base + i.size
+                        if t in self.blocks: back[t].add(b)
+                        else: live.add(b)
+                    break
+            else:
+                nxt = i.address - self.pe.base + i.size
+                if nxt in self.blocks: back[nxt].add(b)
+                else: live.add(b)
+        given, todo = set(), list(live)
+        while True:
+            while todo:
+                for b in back[todo.pop()] - live: live.add(b); todo.append(b)
+            for t, after in calls:
+                if after not in live: continue
+                if t is None:                        # by address: 32-bit code (Delphi's) has functions that answer in the flags
+                    if self.bits == 32: given |= rets
+                    continue
+                seen, walk = set(), [t]
+                while walk:
+                    b = walk.pop()
+                    if b in seen or b not in self.blocks: continue
+                    seen.add(b); walk += self.next_blocks(b, calls=True)[0]
+                given |= {b for b in seen if self.returns(b)}
+            todo = [b for b in given & rets if b not in live]
+            if not todo: return set(self.blocks) - live, given
+            live.update(todo)
+
+    def returns(self, b):
+        i = None
+        for i in self.reach(b): pass
+        return i is not None and flow_mn(i.mnemonic) == 'ret'
+
+    def live(self, i):
+        """which of the flags i leaves or passes on something may read"""
+        need = 'co'
+        if not self.pinned: return set(need)
+        if self.flow(i): return set(need) if i.mnemonic[0] == 'j' and i.operands[0].type == X.X86_OP_IMM else set()   # calls and returns hand no flags on, nor jumps to an address
+        out, into = set(), lambda t: {k for k in need if t not in self.dead[k]}
+        while need:
+            rva = i.address - self.pe.base + i.size
+            if rva in self.blocks: return out | into(rva)
+            i = self.rw.insns.get(rva)
+            if i is None: return out | set(need)
+            reads, sets = self.flag_use(i)
+            out |= set(reads) & set(need); need = ''.join(k for k in need if k not in reads and k not in sets)
+            if not self.flow(i): continue
+            m = flow_mn(i.mnemonic)
+            if m == 'ret': return out | (set(need) if self.given_flags else set())
+            if m == 'call' or (m == 'jmp' and i.operands[0].type != X.X86_OP_IMM): return out | (into(i.operands[0].imm - self.pe.base) if i.operands[0].type == X.X86_OP_IMM else set())
+            if not i.operands or i.operands[0].type != X.X86_OP_IMM: return out | set(need)
+            out |= into(i.operands[0].imm - self.pe.base)
+            return out if m == 'jmp' else out | into(i.address - self.pe.base + i.size)
+        return out
+
+    def flags_kept(self, i):
+        """whether the flags from before i matter to i or after it, so a fault in i has to find them"""
+        reads, sets = self.flag_use(i)
+        return bool(set(reads) | self.live(i) - set(sets))
+
+    def rest(self, i):
+        """the flags other than the carry, for an instruction that changes the carry alone"""
+        return f'({EFL} & ~FL_CF)' if 'o' in self.live(i) else '0u'
+
+    def reads_flags(self, i):
+        try: return any(self.reg(r) in ('rflags', 'eflags', 'flags') for r in i.regs_access()[0])
+        except Exception: return True
+
+    def placed(self, i, lines, dirty):
+        """pinned registers: an instruction's accesses with their place (pinned.h), so a fault finds every register. One that
+        reaches memory another way (locked, string, 80-bit) gets the registers stored in front of it instead"""
+        sync = self.SYNC + f' c->eip = {hx64(i.address)}; __asm__ volatile("" : : "r"(c) : "memory");'
+        out = [' '.join([f'c->x[{x[3:]}] = a64x{x[3:]};' for x in sorted(dirty) if x in self.xloc and x not in self.xpassed] +
+                        ['A64_FSYNC'] * ('flags' in dirty and self.flags_kept(i)))]
+        # a locked instruction is one of arm64's; on a misaligned address it is done under a lock, with the registers stored first
+        cut = next((k + 1 for k, ln in enumerate(lines) if ln == 'a64_uunlock(); } else {'), 0)
+        lines = [ln.replace('a64_ulock();', 'a64_ulock(); ' + sync) for ln in lines[:cut]] + [ATOMIC.sub(lambda m: self.atomic(m, i), ln) for ln in lines[cut:]]
+        if any(re.search(r'MEM\(|__atomic_(?!thread)|a64_fx', ln) for ln in lines[cut:]): return [sync] + lines
+        out, lines = out + lines[:cut], lines[cut:]
+        for ln in lines:
+            for a, b in SCALAR: ln = a.sub(b, ln)
+            s, end = '', 0
+            for m in ACCESS.finditer(ln):
+                k = m.end(); depth = 0                       # the address: up to the comma or bracket that ends it
+                while depth or ln[k] not in ',)': depth += {'(': 1, ')': -1}.get(ln[k], 0); k += 1
+                a = ln[m.end():k]; off = 0; d = OFFSET.match(a)
+                if d:
+                    v = int(d[2], 16); v -= (v >> 63) << 64
+                    n = {'8': 1, '16': 2, '32': 4, 'F': 4, '64': 8, 'D': 8, 'D_': 8, 'X': 16}.get(m[1][2:])     # (None: an ordered access)
+                    if -256 <= v <= 240 or n and 0 <= v < 4096 * n and v % n == 0: a, off = f'(uint64_t)({d[1]})', v
+                s += ln[end:m.start()] + f'{m[1]}p({a}, {off}, {i.address - self.pe.base:#x}'; end = k
+            out.append(s + ln[end:])
+        return out
+
+    def atomic(self, m, i):
+        at = f'{i.address - self.pe.base:#x}'
+        if m['cas']: return f'A64_CAS({m["ct"]}, ea, {at}, exp, {m["new"]});'
+        return f'A64_{m["op"]}({m["t"]}, ea, {at}, {m["v"]})'
+
     def straight(self, rva, dirty):
         """the instructions of one block, up to and with the branch that ends it"""
         ins, out = self.rw.insns, []
+        self.stk = set(self.stack_in.get(rva, {self.SP}))
+        after = self.alive_after(rva) if self.pinned and self.precise else None
+        home = iter(self.settled(rva, after)) if after else None; after = iter(after) if after else None
+        self.alive = self.alive_in.get(rva, ALIVE) if after else ALIVE
         while True:
             i = ins[rva]
             out.append(f'    /* {i.address:08x} {i.mnemonic} {i.op_str} */')
+            hit = set()
             if self.precise:
+                w = self.written(i)
                 if self.faults(i):
-                    out.append('    ' + self.sync_dirty(dirty, i.address)); dirty = set()
-                dirty |= self.written(i)
+                    if self.pinned: hit = dirty
+                    else: out.append('    ' + self.sync_dirty(dirty, i.address))
+                    dirty = set()
+                dirty = dirty | w
+            self.now = dirty
+            if after: was = self.alive | self.reg_use(i)[1]; self.alive = next(after)
             stop = [self.SYNC, f'a64_unimpl(c, {hx64(i.address)}, "{i.mnemonic} {i.op_str}");']
             try:
                 lines, ends = self.insn(rva, i)
                 lines = self.ordered(i, lines, ends)
                 if self.precise and self.faults(i):
-                    lines = self.kept(lines)
+                    lines = self.placed(i, lines, hit) if self.pinned else self.kept(lines)
             except Unlifted as e:
                 self.unimpl[str(e)].append(i.address)
                 self.vexmiss += opcode_byte(i) in (0xc4, 0xc5) and i.mnemonic not in VEX_UNOFFERED
@@ -2085,6 +2566,8 @@ class Lifter:
             out += ['    ' + ln for ln in lines]
             if ends:
                 return out
+            if after: out += ['    ' + ln for ln in self.homes(next(home), i) + self.dead_regs(was & ~self.alive)]
+            if self.stack_in: self.stk = self.stack_step(i, self.stk)
             nxt = rva + i.size
             if nxt in self.blocks or nxt not in ins:
                 return out + ['    ' + ln for ln in self.goto(nxt)]
@@ -2334,6 +2817,9 @@ class Lifter:
         return [self.wr(Reg('eax', 4), '7'), self.wr(Reg('edx', 4), '0')]   # XCR0: x87, SSE and AVX state enabled
 
 
+RELATIVE = JCC | LOOPS | {'jmp', 'call', 'jrcxz', 'jecxz', 'xbegin'}
+
+
 class Slim64:
     """One decoded instruction as the 64-bit lifter keeps it: 1 KB each made ffmpeg.exe (13 million instructions)
     need 13 GB. Only the fields read all the time are kept; the bytes are read back from the image and anything else
@@ -2355,7 +2841,17 @@ class Slim64:
     def __getattr__(self, name):
         key, full = Slim64._last
         if key is not self:
-            full = next(self._d.cs.disasm(self.bytes, self.address, 1)); Slim64._last = (self, full)
+            b, seen = self.bytes, self._d.seen
+            full = seen.get(b)
+            if full is None:
+                full = next(self._d.cs.disasm(b, self.address, 1))
+                # the same bytes mean the same anywhere, except where a branch counts from its own address
+                if flow_mn(self.mnemonic) not in RELATIVE:
+                    try: regs = full.regs_access(); full.regs_access = lambda: regs
+                    except capstone.CsError: pass
+                    if len(seen) >= 100000: seen.clear()
+                    seen[b] = full
+            Slim64._last = (self, full)
         return getattr(full, name)
 
 
@@ -2376,6 +2872,7 @@ class Disc64:
         self.cs = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
         self.cs.detail = True
         self.insns, self.entries, self.problems = {}, set(), defaultdict(list)
+        self.seen = {}                      # decoded instructions by their bytes (Slim64)
         self.import_targets = ()
         self.code = [(va, va + sz) for _, va, sz, _, _, ch in pe.secs if ch & 0x20000000]
 
@@ -2794,7 +3291,7 @@ ATOMIC_RMW = {'add', 'sub', 'and', 'or', 'xor', 'adc', 'sbb', 'inc', 'dec', 'neg
               'xchg', 'cmpxchg', 'cmpxchg8b'}
 # memory order (Lifter.ordered): the policies, the guest access helpers that have an ordered form (name + "o"), and
 # instructions that touch memory capstone may not list as an operand
-ORDER_POLICIES = ('tso', 'vector', 'nostack', 'none')
+ORDER_POLICIES = ('tso', 'light', 'nostack', 'none')
 ORDER_DEFAULT = 'tso'
 # precise mode (Lifter.kept): the guest load helpers, and their kept forms ("k", "ok" for the ordered ones). The empty
 # asm takes the loaded value as an input, so the load must happen even when nothing else reads the value; unlike a
@@ -2818,6 +3315,24 @@ A64_KEEPF(LDFk, LDF, float) A64_KEEPF(LDDk, LDD, double) A64_KEEPF(LDFok, LDFo, 
     memcpy(&v, &t, 16); __asm__ volatile("" : : A64_KEEPV(v)); memcpy(x, &v, 16); }
 A64_KEEPX(LDXk, LDX) A64_KEEPX(LDXok, LDXo)
 '''
+# pinned registers (Lifter.placed): a guest access by its helper, and a constant offset at the end of an address
+ACCESS = re.compile(r'\b((?:LD(?:8|16|32|64|F|D|X)|ST(?:8|16|32|64|F|D_|X))o?)\(M, ')
+OFFSET = re.compile(r'\(uint64_t\)\((.+) \+ (0x[0-9a-f]+)u?l*\)$')
+# a scalar of a vector register goes straight there, not through a general register
+SCALAR = [(re.compile(a), b) for a, b in ((r'\.q\[0\] = LD64\(M', '.g[0] = LDD(M'), (r'\.d\[0\] = LD32\(M', '.f[0] = LDF(M'),
+          (r'\bST64(\(M, .*, )(a64x\d+)\.q\[(\d)\]\)', r'STD_\1\2.g[\3])'), (r'\bST32(\(M, .*, )(a64x\d+)\.d\[(\d)\]\)', r'STF\1\2.f[\3])'))]
+ATOMIC = re.compile(r'(?P<cas>^__atomic_compare_exchange_n\(\((?P<ct>\w+) \*\)MEM\(ea\), &exp, (?P<new>.+), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST\);)|'
+                    r'__atomic_(?P<op>fetch_\w+|add_fetch|sub_fetch|exchange_n)\(\((?P<t>\w+) \*\)MEM\(ea\), (?P<v>.+?), __ATOMIC_SEQ_CST\)')
+ALIVE = (1 << 24) - 1                    # every register that is passed on, for regs_alive
+PLAIN_INT = {'mov', 'movabs', 'movzx', 'movsx', 'movsxd', 'lea', 'add', 'sub', 'and', 'or', 'xor', 'cmp', 'test', 'inc', 'dec', 'neg', 'not', 'shl', 'sal',
+             'shr', 'sar', 'imul', 'push', 'pop', 'nop', 'bt', 'bts', 'btr', 'btc', 'prefetchw', 'prefetcht0', 'prefetcht1', 'prefetcht2', 'prefetchnta'}
+WHOLE_INT = {'mov', 'movabs', 'movzx', 'movsx', 'movsxd', 'lea', 'pop', 'cvttss2si', 'cvtss2si', 'cvttsd2si', 'cvtsd2si', 'movd', 'movq', 'movmskps', 'movmskpd', 'pmovmskb'}
+PLAIN_SSE = re.compile(r'(add|sub|mul|div|min|max|sqrt|rcp|rsqrt|cmp\w*|u?comi|mov[ahlu]?|movnt|unpck[hl]|shuf|and|andn|or|xor|movmsk|h?add|hsub|blend)(ss|sd|ps|pd)$|cvtt?\w+2\w+$|'
+                       r'mov(d|q|dq[au]|lhps|hlps|ddup|s[hl]dup|ntdq)$|lddqu$|p(add|sub|mul|madd|cmpeq|cmpgt|min|max|unpck|shuf|and|andn|or|xor|s[lr][la]|ack|movmsk|insr|extr|abs|sign|avg|align|movzx|movsx)\w*$')
+WHOLE_SSE = {'movaps', 'movups', 'movapd', 'movupd', 'movdqa', 'movdqu', 'lddqu', 'movd', 'movq', 'cvtdq2ps', 'cvtps2dq', 'cvttps2dq', 'cvtdq2pd', 'cvtps2pd', 'cvtpd2ps', 'pshufd'}
+# instructions that set every flag the lifter keeps, whatever they were
+FLAG_SET = {'add', 'sub', 'cmp', 'test', 'and', 'or', 'xor', 'neg', 'imul', 'mul', 'comiss', 'comisd', 'ucomiss', 'ucomisd',
+            'vcomiss', 'vcomisd', 'vucomiss', 'vucomisd', 'ptest', 'vptest', 'cmpxchg', 'xadd'}
 ORDER_HELPERS = ('LD8', 'LD16', 'LD32', 'LD64', 'LDF', 'LDD', 'LDX', 'ST8', 'ST16', 'ST32', 'ST64', 'STF', 'STD_', 'STX')
 IMPLICIT_MEM = {'xlatb', 'maskmovq', 'maskmovdqu', 'vmaskmovdqu', 'cmpxchg8b', 'cmpxchg16b', 'xsave', 'xrstor', 'fxsave',
                 'fxrstor', 'fxsave64', 'fxrstor64'}
@@ -2887,7 +3402,7 @@ def _arith():
     ops = {'add': '+', 'sub': '-', 'mul': '*', 'div': '/'}
     for n, sym in ops.items():
         for k, (fld, lanes, size) in {'ss': ('f', 1, 4), 'sd': ('g', 1, 8), 'ps': ('f', 4, 16), 'pd': ('g', 2, 16)}.items():
-            e = ('sse_fixf' if fld == 'f' else 'sse_fix') + f'({{d}} {sym} {{s}}, {{d}}, {{s}})'   # x86 NaN results
+            e = Lifter.fx(fld, '{d}', sym, '{s}')
             if lanes == 1:
                 setattr(Lifter, f'i_{n}{k}', lambda self, i, o, e=e, fld=fld, size=size: self.xscalar(o, fld, e, size))
             else:
@@ -2922,6 +3437,7 @@ _arith()
 
 
 def lift(path, prefix, outdir, base=None):
+    gc.disable()                         # millions of instructions stay until the end: looking through them again and again took longer than the work
     with open(path, 'rb') as f:
         b = f.read(4096)
     pe_off = struct.unpack_from('<I', b, 0x3c)[0] if b[:2] == b'MZ' else 0
@@ -2930,10 +3446,12 @@ def lift(path, prefix, outdir, base=None):
         rw = Disc64(path, base)
         rw.discover()
         lf = Lifter(rw, 64)
+        lf.pin()                         # w64/a64glue.c
     else:
         rw = Rewriter(PE(path, base), prefix)
         rw.discover()
         lf = Lifter(rw, 32)
+        lf.pin()                         # runtime/arm64/glue.c
         lf.safepoints = True             # runtime/arm64/glue.c and k32_core.c: the collector's stop
     lf.rests = True                      # runtime/arm64/spin.h
     files = lf.emit(prefix, outdir)

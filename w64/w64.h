@@ -122,3 +122,4 @@ void  w64_prepare(const w64_mod *m, int argc, char **argv);   /* the program's m
 void *w64_export(const w64_mod *m, const char *name);
 const char *w64_tmpdir(void);              /* this user's own temporary folder, ends in '/' */
 uint8_t *w64_teb(void);
+#define W64_TEB_TLSGEN(teb) ((uint32_t *)((teb) + 0x1a00))   /* ours, past what Windows has there: the generation each of the first 64 TLS slots was set in (k32.c) */

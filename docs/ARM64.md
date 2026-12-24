@@ -24,9 +24,36 @@ to discovery helps both, and the two outputs can be compared instruction for ins
 **One C function per basic block.** A block is `void B_<addr>(cpu_t *c)`. It loads the eight guest registers into C
 locals, runs its instructions, stores them back and ends in a guaranteed tail call (`__attribute__((musttail))`):
 to the next block for a direct branch, or to the dispatcher `a64_go` for a return or an indirect branch. A guest call is
-a push of the return address and a jump, and a guest return is a pop and a dispatch, so the host stack never grows with
-guest calls, recursion included. Inside a block the registers stay in arm64 registers; across blocks they go through
-`cpu_t` (see 6 for the next step).
+a push of the return address and a jump, and a guest return is a pop and a dispatch, so in this form the host stack never
+grows with guest calls, recursion included. Inside a block the registers stay in arm64 registers; across blocks they go through
+`cpu_t`. This is the *stored* form, which x86-64 Linux programs, `-DA64_STORED` and the x86_64 lift use. Windows
+programs on arm64 use the *pinned* form below, where registers stay in registers between blocks too.
+
+**The pinned form** (`runtime/arm64/pinned.h`). A block has five instructions on average, so loading and storing the
+guest registers cost more than the work. Here blocks are `preserve_none` functions that take the guest registers as
+arguments and hand them on in a tail call, so each guest register has a machine register of its own for as long as
+translated code runs: all sixteen general ones, the lazy flags and xmm0 to xmm5 in a 64-bit program; all eight, the
+flags, xmm0 to xmm7 and the start of guest memory in a 32-bit one. `cpu_t` is filled only when code of ours runs
+(`A64_SYNC`, `A64_RELOAD`). A 64-bit program must see its registers after a fault. Each access that can fault is one asm
+instruction with the guest registers held in their places, and a row in a table gives its guest address, so a fault
+costs nothing until it happens. The compiler is told where a value lives (`A64_HOME`) and which registers nothing reads
+any more (`A64_DEAD`), from a liveness analysis over the function.
+
+**Functions of several blocks.** `partition()` puts a block that only one function branches to into that function. What
+can be reached by address, return sites among it, and what several functions share starts a function of its own.
+
+**Calls and returns.** A guest call is a host `bl` and a guest return a host `ret`, so the processor predicts returns
+as it does for any other program. Host frames are a hint and never carry meaning. The guest's return address is popped
+from the guest stack and handed back in a register; the caller compares it with its own and otherwise jumps to where the
+program wanted to go. Calls that never return leave frames behind: when the host stack is over half used, the dispatcher
+drops them all (`a64_shed`) and goes on. A thread's host stack is three times what Windows would give it and 1 MB
+(`runtime/threads.h`), since a host frame may be larger than the guest's. `tests/arm64/calls.c` makes millions of both,
+and covers deep recursion on a second thread, a caught exception whose thread then returns, and a fiber run by a thread
+that did not make it.
+
+**Floating point.** The processor's alternate handling (FPCR.AH) gives x86's results for NaNs and denormals without
+extra instructions (A15 and M2 or newer; on an A14 or M1 the sign of a NaN can differ). Setting it is slow, so it changes only around native functions that calculate; the ones known not to
+(`nomaths` in `runtime/loader.c`, the quick calls in `w64/a64glue.c`) run in the program's mode.
 
 **Code addresses stay the original guest addresses.** A call pushes the original return address, vtables and callback
 tables keep their values, `push offset func` pushes the original. Every indirect transfer looks its target up in the
@@ -99,7 +126,7 @@ across a loop. `DAISY_A64_ORDER`, read by the lifter, chooses how guest loads an
 | policy | loads | stores | what is left out |
 |---|---|---|---|
 | `tso` (default) | acquire (`ldapr`) | release (`stlr`) | nothing: this is x86's order |
-| `vector` (iOS builds) | acquire, plain for SSE and AVX data | release, plain for SSE and AVX data | an instruction that only moves or computes floating point or vector data (`movd` and `movq` count as integers) |
+| `light` (iOS builds) | acquire, plain for SSE and AVX data and the stack | release, plain for SSE and AVX data and the stack | an instruction that only moves or computes floating point or vector data (`movd` and `movq` count as integers), or whose only memory accesses go through esp/rsp or a register that holds a stack address; in a loop that waits for memory to change the stack stays ordered |
 | `nostack` | acquire, plain for the stack | release, plain for the stack | an instruction whose only memory accesses go through esp/rsp (and push, pop, call, ret) |
 | `none` | plain | plain | everything: the weak order of before, for single-threaded programs and for measuring the cost |
 
@@ -114,19 +141,20 @@ a release fence before the instruction and an acquire fence after it. Locked ins
 already and are left alone. Not ordered by any policy: memory the runtime's native code touches (it uses its own
 synchronisation).
 
-`vector` is for the inner loops of sound, lighting and physics, where fences cost more than the arithmetic. Data written
+`light` is for the inner loops of sound, lighting and physics, where fences cost more than the arithmetic. Data written
 with SSE and then published by an ordinary integer store, and read behind an ordinary integer load of it, keeps its
 order. Two cases do not: a flag that is itself written or read with a vector instruction, and a reader that checks an
-integer counter again *after* it read vector data (a seqlock). A game that shows damaged data now and then on a phone
+integer counter again *after* it read vector data (a seqlock). Nor does data that one thread leaves in its own stack
+frame and another reads through a pointer, outside a waiting loop. A game that shows damaged data now and then on a phone
 should be tried with `DAISY_A64_ORDER=tso`, which `tools/build_ios.py` and `tools/rebuild_ios64.py` honour.
 
 `nostack` is cheaper and almost always right, but not always: a thread that waits on a flag in its own stack frame,
 set through a pointer by another thread, and then reads the data published with it, reads both through rsp, and
 neither is ordered (the litmus test MPSTACK). rbp-based accesses are always ordered (with frame-pointer omission rbp
-is a general register). `tools/build.py` keeps a lifted 32-bit module while it is newer than its sources and does not
+is a general register). `light` orders the stack in such a loop. `tools/build.py` keeps a lifted 32-bit module while it is newer than its sources and does not
 record the policy, so a change of policy needs a fresh output folder (or the module objects removed).
 
-**Loops.** A block is a C function that loads the guest registers on entry and stores them on exit. For a loop of
+**Loops** (the stored form). A block is a C function that loads the guest registers on entry and stores them on exit. For a loop of
 several blocks that calls nothing, the function of its first block holds the whole loop (`Lifter.regions`), so the
 registers stay in locals from one round to the next. The other blocks keep functions of their own for whoever enters
 the loop in the middle. `DAISY_A64_LOOPS=0` turns this off; `tests/ios/test_loops64.py` compares both forms.
@@ -164,7 +192,8 @@ proven on real programs. Each module's arm64 object is cached beside the x86-64 
 
 `tests/arm64/build.sh <out>` builds the test programs with clang and lld-link: `con32.c` as a 32-bit console program
 twice (SSE2 floating point, and x87 only), `con32.c` as `con64.exe`, `seh64.c` (exceptions, setjmp/longjmp, threads,
-fibers, callbacks, floating point through natives), and `win.c` as `win32.exe`/`win64.exe` (a window and its messages,
+fibers, callbacks, floating point through natives), `calls.c` for both widths (calls that never return, returns to where
+nothing called from, deep recursion), and `win.c` as `win32.exe`/`win64.exe` (a window and its messages,
 GDI drawn into a memory bitmap and read back, BitBlt and StretchBlt, a Direct3D 9 clear and triangle read back from the
 render target).
 
@@ -174,12 +203,12 @@ answer, and a deliberately changed line must be caught. Programs named `win*` op
 `WINDOWED=1`; `NORUN=1` converts without running (a headless Mac), and `tests/arm64/runwin.sh <work>` later runs and
 compares what was built, on a Mac with a display. `wingui32` is `win32.exe` built with the full 32-bit window layer.
 
-`tests/arm64/certify.py <work>` is the instruction certifier: 2,063 instruction forms (every width and operand kind
+`tests/arm64/certify.py <work>` is the instruction certifier: 5,314 cases: 600 random sequences of seven instructions for each width, and every instruction form (every width and operand kind
 the lifter handles: integer, flags, string, stack, SSE/SSE2 to SSE4.2, AVX/AVX2/FMA/BMI, x87, and every branch: jcc, jmp, loop, jecxz/jrcxz, call,
 indirect jumps and calls, ret), 16 register, flag, xmm, x87 and memory states each, run as x86 code (Rosetta) and as
 lifted arm64 code. Every general register, the defined flags, DF, every xmm register, MXCSR's control bits, 512 bytes
 of memory, the x87 stack (top, tags, values, the control word, C0-C3 where the manual defines them) and, for a branch,
-which way it went are compared. Transcendental x87 results are compared to 4 ulp. 32-bit forms are checked against the
+which way it went are compared. Transcendental x87 results are compared to 4 ulp. `CERT_STORED=1` checks the stored form, the default the pinned one. 32-bit forms are checked against the
 same text assembled for 64-bit mode with 32-bit operands. A changed register, a branch taken the other way and a changed
 x87 register must each be caught. Not covered: cpuid/rdtsc and MXCSR exception flags. Where Rosetta disagrees with the
 Intel manual (cmpxchg's CF/PF/AF/SF/OF) the certifier says it did not compare them. An Intel Mac would be the better

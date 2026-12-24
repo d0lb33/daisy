@@ -376,15 +376,10 @@ NATIVE(kernel32, WaitForSingleObject, 2) {
 NATIVE(kernel32, WaitForMultipleObjects, 4) { return wait_many(a[0], P(a[1]), a[2], a[3]); }
 
 /* ---------------- threads ---------------- */
-/* The program's priorities become macOS and iOS classes, which also decide how exactly a sleep ends. A thread can only
-   set its own, so another thread's takes effect when it starts or next waits. */
+/* another thread's priority takes effect when it starts or next waits */
 static __thread wobj *t_self; static __thread int t_prio, t_applied;
-static void prio_apply(int p) {
-    t_applied = p;
-    if (p > 0) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-    else if (p >= -1) pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 5 * p);
-    else pthread_set_qos_class_self_np(p <= -15 ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT, 0);
-}
+#include "threads.h"
+static void prio_apply(int p) { t_applied = p; thread_qos(p); }
 static void prio_self(void) { if (t_self && t_self->prio != t_applied) prio_apply(t_self->prio); }
 static pe2_ts *ts_adopt(pe2_ts *ts);
 static void *thread_main(void *arg) {
@@ -407,7 +402,7 @@ NATIVE(kernel32, CreateThread, 6) {
     o->start = a[2]; o->param = a[3]; o->suspended = (a[4] & 4) != 0; o->exitcode = 259;
     o->teb = pe2_new_teb(a[1]); o->ts = calloc(1, sizeof *o->ts);
     uint32_t h = h_new(H_THREAD, o);
-    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 1 << 20);
+    pthread_attr_t at; pthread_attr_init(&at); thread_stack(&at, ((uint32_t *)o->teb)[TEB_STACKTOP / 4] - ((uint32_t *)o->teb)[TEB_STACKLIM / 4]);
     if (pthread_create(&o->th, &at, thread_main, o)) { h_close(h); set_last_error(8); return 0; }
     pthread_detach(o->th);
     uint32_t tid = (uint32_t)pthread_mach_thread_np(o->th);
@@ -438,7 +433,7 @@ static wobj *thread_obj(uint32_t h) {
    - A thread in program code: on x86-64 it is stopped with thread_suspend (the rewritten code keeps eax..edi in
      rax..rdi, so its registers are exact wherever it stops; it holds no runtime lock in program code). If it turns
      out to have just left for a native, it is let go again and parks on its way back. On arm64 the lifted code reaches
-     a safepoint (every loop back-edge and every dispatch: a64_safepoint) within a few blocks, stores its registers
+     a safepoint (every loop back-edge, jump by address and dispatch: a64_safepoint) within a few blocks, stores its registers
      there and parks, so its register file is exact; it is never stopped mid-block.
    The flag and `poll` are a Dekker pair (each side stores its own, then loads the other's, sequentially consistent),
    so a thread crossing between program code and a native at the moment of the stop is caught on one side or the
@@ -1064,7 +1059,7 @@ NATIVE(winmm, timeSetEvent, 5) {
     mmt *t = calloc(1, sizeof *t); if (!t) return 0;
     t->delay = a[0]; t->fn = a[2]; t->user = a[3]; t->flags = a[4]; t->teb = pe2_new_teb(64 << 10);
     pthread_mutex_lock(&g_mmt_l); t->id = ++g_mmt_id; t->next = g_mmt; g_mmt = t; pthread_mutex_unlock(&g_mmt_l);
-    pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 1 << 20); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_t th; pthread_attr_t at; pthread_attr_init(&at); thread_stack(&at, 0); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&th, &at, mmt_main, t)) { t->stop = 1; return 0; }
     return t->id;
 }
@@ -1110,7 +1105,7 @@ NATIVE(kernel32, CreateTimerQueueTimer, 7) {
     mmt *t = calloc(1, sizeof *t); if (!t) { set_last_error(8); return 0; }
     t->fn = a[2]; t->user = a[3]; t->flags = a[4]; t->delay = a[5]; t->teb = pe2_new_teb(64 << 10);
     pthread_mutex_lock(&g_mmt_l); t->id = ++g_mmt_id | 0x7e000000u; t->next = g_mmt; g_mmt = t; pthread_mutex_unlock(&g_mmt_l);
-    pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 1 << 20); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_t th; pthread_attr_t at; pthread_attr_init(&at); thread_stack(&at, 0); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&th, &at, tq_main, t)) { t->stop = 1; set_last_error(8); return 0; }
     *(uint32_t *)P(a[0]) = t->id; return 1;
 }

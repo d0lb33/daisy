@@ -14,7 +14,8 @@ static u32 __stdcall consumer(void *x) {
         sum += ring[tail & 63]; tail = tail + 1;
     }
 }
-static u32 __stdcall setter(void *x) { Sleep(20); flag = 1; return 0; }
+static volatile i64 set;
+static u32 __stdcall setter(void *x) { Sleep(20); set = now(); flag = 1; return 0; }
 static u32 __stdcall answer(void *x) { for (int i = 1; i <= 20000; i++) { while (ping != i) ; pong = i; } return 0; }
 static __declspec(noinline) u32 length(const volatile char *s) { u32 n = 0; while (s[n]) n++; return n; }
 typedef struct node { struct node *volatile next; } node;
@@ -33,6 +34,6 @@ u32 __stdcall entry(void) {
     for (int i = 1; i <= 20000; i++) { ping = i; while (pong != i) ; }
     t = now() - t; WaitForSingleObject(h, 5000); if (t > 20000000) return 3;
     int late = 0;                                                               /* a long wait ends soon after the write */
-    for (int i = 0; i < 10; i++) { flag = 0; h = CreateThread(0, 0, setter, 0, 0, &id); t = now(); while (!flag) ; t = now() - t; late += t > 300000; WaitForSingleObject(h, 1000); }
+    for (int i = 0; i < 10; i++) { flag = 0; h = CreateThread(0, 0, setter, 0, 0, &id); while (!flag) ; late += now() - set > 100000; WaitForSingleObject(h, 1000); }
     return late > 5 ? 4 : 123;
 }

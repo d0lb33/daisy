@@ -186,12 +186,11 @@ def _ios_env(dev_dir):
 
 
 # Translated code is mostly ordered loads and atomics. The default iOS processor is older than the cheap forms of both
-# (ldapr and the one-instruction atomics) and got ldar and retry loops; every iPhone that runs iOS 18 is an A12 or newer.
-# An iPad with an A10 (6th and 7th generation) runs iPadOS 18 too, and cannot run code made for the A12: not supported.
-GUEST_CPU = ["-mcpu=apple-a12"]
+# (ldapr and the one-instruction atomics) and got ldar and retry loops. Older devices than the A14 are not supported.
+GUEST_CPU = ["-mcpu=apple-a14"]
 # Sound, lighting and vector data without the fences that keep every access in x86's order (docs/ARM64.md, Memory
 # order). DAISY_A64_ORDER=tso brings them back, for a game that turns out to need them. Workers inherit it.
-os.environ.setdefault("DAISY_A64_ORDER", "vector")
+os.environ.setdefault("DAISY_A64_ORDER", "light")
 
 
 def _ios_cc(sdk, min_ios):
@@ -208,7 +207,7 @@ def _lift32(job):
     newest = max(
         os.path.getmtime(lf),
         os.path.getmtime(os.path.join(HERE, "pe2mac", "rewrite.py")),
-        os.path.getmtime(os.path.join(HERE, "runtime", "arm64", "x86cpu.h")),
+        *(os.path.getmtime(os.path.join(HERE, "runtime", "arm64", h)) for h in ("x86cpu.h", "pinned.h")),
         os.path.getmtime(path),
     )
     stamp = d + ".ios.base"
@@ -358,6 +357,10 @@ def write_info_plist(outdir, app_name, bundle_id, steam_appid, display_name=None
         "UIFileSharingEnabled": True,
         "LSSupportsOpeningDocumentsInPlace": True,
         "UIRequiresFullScreen": True,
+        "CADisableMinimumFrameDurationOnPhone": True,       # 40 pictures a second, which only a 120 Hz screen shows evenly
+        "LSApplicationCategoryType": "public.app-category.games",
+        "LSSupportsGameMode": True,                         # iOS gives a game more of the device while it is in front
+        "GCSupportsGameMode": True,
         "UIStatusBarHidden": True,
         "UILaunchScreen": {},
         "UISupportedInterfaceOrientations": [

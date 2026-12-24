@@ -22,6 +22,12 @@ static sigjmp_buf g_jb;
 static __thread int g_fault;
 /* the lifted case ends with a transfer to the next guest address, which comes here; it returns to the harness */
 void a64_go(cpu_t *c) { (void)c; }
+#ifdef A64_PINNED_REGS
+A64_BLOCK void a64_leave(A64_PARAMS) { A64_LOCALS A64_SYNC siglongjmp(g_jb, 2); }
+A64_WAYS;
+#else
+static void a64_enter(cpu_t *c, a64_blk f) { f(c); }
+#endif
 void a64_unimpl(cpu_t *c, greg_t a, const char *what) { (void)c; (void)a; (void)what; g_fault = F_UNLIFTED; siglongjmp(g_jb, 1); }
 void a64_trap(cpu_t *c, greg_t a, int kind) { (void)c; (void)a; g_fault = kind == 3 ? F_DIV : F_TRAP + kind; siglongjmp(g_jb, 1); }
 void a64_fx(cpu_t *c, int op) { (void)op; a64_unimpl(c, 0, "x87"); }
@@ -53,7 +59,7 @@ int main(int argc, char **argv) {
         uint32_t m = h[0];
         if (m != mode) { fseek(f, (long)(sizeof(state) * nst), SEEK_CUR); continue; }
         if (j >= CERT_N) { fprintf(stderr, "cert_a64: more cases than were lifted\n"); return 2; }
-        void (*fn)(cpu_t *) = cert_fn[j]; uint64_t next = cert_next[j], taken = cert_taken[j]; j++;
+        a64_blk fn = cert_fn[j]; uint64_t next = cert_next[j], taken = cert_taken[j]; j++;
         for (uint32_t s = 0; s < nst; s++) {
             state in; result r = {0}; static cpu_t c;
             if (fread(&in, sizeof in, 1, f) != 1) { fprintf(stderr, "cert_a64: short cases file\n"); return 2; }
@@ -64,8 +70,9 @@ int main(int argc, char **argv) {
             c.top = in.top & 7; c.fcw = in.fcw; c.fsw = in.fsw & 0x4700; memcpy(c.ftag, in.tag, 8); memcpy(c.st, in.st, 64);
             memcpy(mem, in.mem, MEM);
             g_fault = 0;
-            if (!sigsetjmp(g_jb, 1)) {
-                fn(&c);
+            int how = sigsetjmp(g_jb, 1);
+            if (how != 1) {
+                if (!how) a64_enter(&c, fn);
                 r.s = in;   /* registers this guest width does not have keep their input values */
                 for (int i = 0; i < NGREG; i++) r.s.r[i] = c.r[i];
                 r.s.fl = f_all(c.fop, c.fres, c.fa, c.fb, c.fcf) | 0x202u | c.df << 10;

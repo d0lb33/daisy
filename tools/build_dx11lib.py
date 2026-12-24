@@ -31,6 +31,13 @@ def rewrite(job):
         return (n, None, None, r) if r else (n, None, str(e), None)
 
 
+def maths(name):
+    """how a shader's maths is compiled. Direct3D lets a multiply and an add be one step, and asks little of pow or sin, as
+    Metal does by default; infinities and NaNs still count. A vertex shader stays exact: two of them that place the same
+    triangle in two passes have to agree to the last bit"""
+    return ('-fno-fast-math',) if name[:3] == 'vs_' else ('-fmetal-math-mode=relaxed', '-fmetal-math-fp32-functions=fast')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('src'); p.add_argument('out')
@@ -62,7 +69,7 @@ def main():
         metal = subprocess.run(['xcrun', '-sdk', a.sdk, '--find', 'metal'], capture_output=True, text=True, check=True).stdout.strip()
         sdk = subprocess.run(['xcrun', '-sdk', a.sdk, '--show-sdk-path'], capture_output=True, text=True, check=True).stdout.strip()
         def compile_(names):
-            return subprocess.run([metal, '-target', target, '-isysroot', sdk, '-fno-fast-math', '-w', '-c'] + [n + '.metal' for n in names],
+            return subprocess.run([metal, '-target', target, '-isysroot', sdk, *maths(names[0]), '-w', '-c'] + [n + '.metal' for n in names],
                                   cwd=tmp, capture_output=True, text=True)
         def batch(names):
             if not compile_(names).returncode: return []
@@ -73,7 +80,8 @@ def main():
             return out
         done = 0
         with ThreadPoolExecutor(a.jobs) as ex:
-            groups = [jobs[i:i + 16] for i in range(0, len(jobs), 16)]
+            kinds = [[n for n in jobs if maths(n) == m] for m in sorted(set(map(maths, jobs)))]
+            groups = [k[i:i + 16] for k in kinds for i in range(0, len(k), 16)]
             for g, failed in zip(groups, ex.map(batch, groups)):
                 for n, why in failed: bad.append((n, why)); del B[n]
                 done += len(g)

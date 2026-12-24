@@ -87,6 +87,28 @@ id<CAMetalDrawable> daisy_next_drawable(CAMetalLayer *layer) {
     return drawable;
 }
 
+static _Atomic int rateNow = 60, rateChosen, showing;
+void daisy_show(id<MTLCommandBuffer> work, id<CAMetalDrawable> drawable) {
+    showing = 1;
+#if TARGET_OS_SIMULATOR
+    [work presentDrawable:drawable];
+#else
+    [work presentDrawable:drawable afterMinimumDuration:1. / rateNow - .001];      // the screen rounds it up to its next picture
+#endif
+}
+// Rests until the next frame is due. A late frame may be caught up on by half a frame, no more. The wait is a little short:
+// the screen keeps the exact time, and a program ahead of it waits for a drawable instead.
+static void pace(void) {
+    static double due;
+    double period = .98 / rateNow, now = CACurrentMediaTime();
+    due = MAX(due + period, now - period / 2);
+    if (due > now) {
+        static mach_timebase_info_data_t base;
+        if (!base.denom) mach_timebase_info(&base);
+        mach_wait_until(mach_absolute_time() + (uint64_t)((due - now) * 1e9 * base.denom / base.numer));
+    }
+}
+
 void daisy_gpu_ran(double start, double end) {
     os_unfair_lock_lock(&lock);
     if (start < gpuUntil) start = gpuUntil;
@@ -126,6 +148,7 @@ void daisy_frame_shown(void) {
     static __thread uint64_t me;
     if (!me) pthread_threadid_np(NULL, &me);
     presenting = me;
+    if (atomic_exchange(&showing, 0)) pace();       // DirectDraw shows a picture in several parts
     double now = CACurrentMediaTime();
     os_unfair_lock_lock(&lock);
     double took = lastFrame ? now - lastFrame : 0;
@@ -329,7 +352,9 @@ static span since(mark *m, double now, double *times) {
 // What holds the frame rate. A thread that only waits in a loop looks busy too, so a rate the screen or the program
 // chose is recognized first.
 static const char *limitOf(double fps, double gpuShare, double threadShare, int thermal) {
-    for (int cap = 30; cap <= 120; cap *= 2) if (fabs(fps - cap) < cap * .025) return cap == 30 ? "30 fps cap" : cap == 60 ? "60 fps cap" : "120 fps cap";
+    if (fabs(fps - 30) < .8) return "30 fps cap";
+    if (rateNow == 40 && fabs(fps - 40) < 1) return "40 fps cap";
+    if (fabs(fps - 60) < 1.5) return "60 fps cap";
     if (gpuShare > .85) return thermal > 1 ? "graphics, hot" : "graphics";
     if (threadShare > .85) return thermal > 1 ? "processor, hot" : "processor";
     return "waiting";
@@ -353,6 +378,34 @@ int daisy_next_lines(int lines, int most, double busy, double fps, uint32_t free
     s->calm = 0; s->hold = 1;
     if (!s->wait) s->wait = 6;
     return step[at + 1];
+}
+// The next rate for a program held to `rate`. Ten seconds below it bring it down to one that was reached; a quarter of a
+// minute with room for a higher one takes it up. A rise that had to be taken back soon is tried again later and later.
+int daisy_next_rate(int rate, int forty, double fps, double work, daisy_pace *s) {
+    static const int step[] = {60, 40, 30};
+    s->since++;
+    if (fps < 12) return rate;                      // it loads: that tells nothing about the frames to come
+    if (s->hold > 0) { s->hold--; return rate; }
+    if (fps < .88 * rate && rate > 30) {
+        if (++s->low < 2) return rate;
+        s->low = 0; s->hold = 1;
+        s->wait = s->since > 6 ? 0 : MAX(6, MIN(s->wait * 2, 60));
+        s->calm = -s->wait;
+        for (int i = 0; i < 3; i++) if (step[i] < rate && (step[i] != 40 || forty) && fps > .88 * step[i]) return step[i];
+        return 30;
+    }
+    s->low = 0;
+    for (int i = 0; i < 3 && step[i] > rate; i++) if ((step[i] != 40 || forty) && work < 800. / step[i]) {
+        if (++s->calm < 3) return rate;
+        s->calm = 0; s->hold = 1; s->since = 0;
+        return step[i];
+    }
+    s->calm = MIN(s->calm, 0);
+    return rate;
+}
+void daisy_set_rate(int rate) {
+    rateChosen = rate;
+    if (rate) rateNow = rate;
 }
 static _Atomic int linesNow = DAISY_LINES, linesChosen, linesMost = 900, linesUsed;
 static void useLines(int n) {
@@ -498,6 +551,15 @@ static void report(mark *m, double now, uint32_t hitchesNow) {
             device.batteryState == UIDeviceBatteryStateCharging || device.batteryState == UIDeviceBatteryStateFull ? ", charging" : "");
     memoryKinds();
     static daisy_steps steps;
+    static daisy_pace paces;
+    static int forty = 1;
+    if (!rateChosen && s.n >= 15) {
+        double seen = part(screen, n, .5);
+        if (rateNow == 40 && fps > 30 && seen > 0 && fabs(seen - .025) > .003) forty = 0;    // this screen shows it unevenly
+        int was = rateNow, next = daisy_next_rate(was, forty, fps, 1e3 * MAX(most, s.gpu) / s.n, &paces);
+        if (next == 40 && !forty) next = 30;
+        if (next != was) { fprintf(stderr, "perf: frame rate: held at %d, was %d\n", next, was); rateNow = next; steps.calm = 0; }
+    }
     if (linesUsed && !linesChosen && s.n >= 15) {     // three frames a second: a scene this slow needs it most
         int was = linesNow, next = daisy_next_lines(was, linesMost, s.gpu / s.seconds, fps, available, &steps);
         if (next != was) fprintf(stderr, "perf: resolution: %d lines, was %d (graphics busy %.0f%% of the time)\n", next, was, 100 * s.gpu / s.seconds);

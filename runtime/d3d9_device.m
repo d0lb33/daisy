@@ -687,7 +687,11 @@ static uint32_t present(device *d) {
 #if !TARGET_OS_SIMULATOR
             if (g_total_frames % 600 == 3 && getenv("PE2_LAYER_TRACE")) [dr addPresentedHandler:^(id<MTLDrawable> x) { fprintf(stderr, "d3d: drawable presented at %.3f (0 = never shown)\n", x.presentedTime); }];
 #endif
+#ifdef DAISY_TOUCH_CONTROLLER
+            daisy_show(d->cmd, dr);
+#else
             [d->cmd presentDrawable:dr];
+#endif
         }
         shown:;
         dispatch_semaphore_t sem = d->inflight;

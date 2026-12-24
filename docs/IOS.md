@@ -105,6 +105,8 @@ python3 tools/convert_learned_stages.py /path/to/mac/learn work/shaders/sc --sdk
 python3 tools/build_ios.py ... --sdk iphoneos --d3d11-shaders work/shaders
 ```
 
+Pixel and compute shaders are compiled with relaxed maths, which Direct3D 11 allows and which lets the GPU join and drop operations. Vertex shaders keep exact maths: a game often draws a triangle in two passes, and both must put it in the same place.
+
 The third step is for geometry and tessellation stages, which are merged into one vertex shader. A geometry shader is also made into a mesh shader, which runs once per input primitive instead of once per output vertex; devices with an A14, M1 or later use it. Merging needs the vertex layout of the draw, which only a Mac run records in its `learn` folder. With `--stages`, every combination of a recorded shader's programs is made, not only those the run drew with. Skip the step when `stages.json` is an empty list. For another engine, use the `.dxbc` files of a Mac run's `learn` folder in place of the first step. Metal libraries are for one system only: make them again with `--sdk iphonesimulator` for the simulator.
 
 ### Steam in 64-bit programs
@@ -190,7 +192,7 @@ A draw sets only the state that differs from what its encoder already has, and s
 
 To expand coverage, run the relevant scene on the Mac, rebuild the library and build the app again. Keep game data, recipes, Metal libraries, provisioning files and exported apps outside version control.
 
-The optional `--asset-catalog /path/to/Assets.xcassets` flag adds an asset catalog with an AppIcon set. Use `--device-family universal` to target both iPhone and iPad. Translated code needs an A12 or newer: every iPhone that runs iOS 18 has one, and the A10 iPads (6th and 7th generation) are not supported. Test physical memory limits, performance and input latency on hardware.
+The optional `--asset-catalog /path/to/Assets.xcassets` flag adds an asset catalog with an AppIcon set. Use `--device-family universal` to target both iPhone and iPad. Translated code needs an A14 or M1 or newer (iPhone 12, iPad Air 4), and stops on older devices. Test physical memory limits, performance and input latency on hardware.
 
 ### Performance HUD and logs
 
@@ -198,11 +200,12 @@ Every generated app has these, whatever the game draws with. The settings sheet 
 
 - **FPS Counter** shows the frames presented through Direct3D 9, 11 or 12 or DirectDraw.
 - **Performance Details** adds what limits the frame rate, frame time and its slowest 1%, the busiest thread's time, cores in use and their speed, GPU time, resolution, memory, heat, and a graph of the last 120 frames with marks at 16.7 and 33.3 ms.
+- **Frame Rate** (Auto, 30, 40 or 60) holds the game to an even rate. Auto takes the highest one the device keeps up with: ten seconds below a rate bring it down, a quarter of a minute with room takes it up, and a rise that fails is tried again later and later (`daisy_next_rate`). 40 needs a 120 Hz screen. The log says `perf: frame rate: held at 30, was 60`. A game's own limit still applies below it.
 - **Metal HUD** turns on Apple's own HUD on the game's layer. On a Mac use `MTL_HUD_ENABLED=1` instead.
 
 `ios/PerfMonitor.m` measures all of it on one thread and writes `perf:` lines to the log every five seconds: frame times on the processor's side and on the screen, what limits the rate, core speed, time spent queued for a core, each busy thread's time per frame, memory, heat, low power mode and the rests. Each hitch (a frame 1.5 times longer than usual) gets a line with its measured parts and where the presenting thread and the busiest others were during it. Slow stretches also list where those threads were, 100 times a second, as offsets into the app's executable. `offset<function>` is a system function called from that offset.
 
-`limited by` means the following. `30 fps cap` and `60 fps cap`: the rate holds steady there. `graphics`: the GPU is busy nearly all the time. `processor`: one thread fills a core. A thread that waits in a loop looks the same, and the samples tell them apart. `waiting`: neither, so threads wait for each other, files or the screen.
+`limited by` means the following. `30 fps cap`, `40 fps cap` and `60 fps cap`: the rate holds steady there. `graphics`: the GPU is busy nearly all the time. `processor`: one thread fills a core. A thread that waits in a loop looks the same, and the samples tell them apart. `waiting`: neither, so threads wait for each other, files or the screen.
 
 The report tool turns a shared log into a timeline, the causes of slow stretches and hitches in order of lost time, and the functions the threads were in. Give it the symbols that `--ipa` wrote for the same build:
 
@@ -210,7 +213,7 @@ The report tool turns a shared log into a timeline, the causes of slow stretches
 tools/perf_report.py Current.log --symbols MyGame-Unsigned.ipa.symbols
 ```
 
-A new renderer joins by taking its drawables from `daisy_next_drawable` and calling `daisy_gpu_ran` and `daisy_frame_shown` (`ios/PerfMonitor.h`). `tests/ios/test_perf.py` runs the monitor and the report on a program whose slow frames have known causes.
+A new renderer joins by taking its drawables from `daisy_next_drawable`, showing them with `daisy_show` and calling `daisy_gpu_ran` and `daisy_frame_shown` (`ios/PerfMonitor.h`). `tests/ios/test_perf.py` runs the monitor and the report on a program whose slow frames have known causes.
 
 ### Asset mods
 

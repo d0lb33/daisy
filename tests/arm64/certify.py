@@ -377,6 +377,36 @@ def nan_unsign(regs, w):
     return out
 
 
+def sequences(n, mode):
+    """n runs of 7 instructions over the general registers and xmm0 to xmm7, for what the lifter knows about more than one
+    instruction: which registers and flags something still reads, what cpu_t has yet"""
+    rnd = random.Random(4); out = []; wide = mode == 64
+    names = {64: [f'r{x}' for x in 'ax cx dx si di'.split()] + [f'r{k}' for k in range(8, 16)]}
+    names[32] = ['e' + x[1:] if not x[1:].isdigit() else x + 'd' for x in names[64]]
+    names[8] = ['al', 'cl', 'dl', 'sil', 'dil'] + [f'r{k}b' for k in range(8, 16)]
+    if not wide: names = {64: names[32][:5], 32: names[32][:5], 8: names[8][:3] * 2}
+    few = rnd.sample
+    for _ in range(n):
+        use, xs = few(range(13 if wide else 5), 4), few(range(8), 3)      # few registers, so the instructions meet
+        g = lambda w: names[w][rnd.choice(use)]            # noqa: E731
+        x = lambda: f'xmm{rnd.choice(xs)}'                 # noqa: E731
+        m = lambda w: f'{PTR[w]} ptr [{'rbx' if wide else 'ebx'} + {8 * rnd.randrange(12)}]'   # noqa: E731
+        seq = []
+        while len(seq) < 7:
+            w = rnd.choice((32, 64)) if wide else 32; k = rnd.randrange(24); cc = rnd.choice(('e', 'ne', 'b', 'ae', 'l', 'g', 's'))
+            two = f'{g(w)}, {rnd.choice((g(w), m(w)))}'; op = rnd.choice(('add', 'sub', 'xor', 'and', 'or'))
+            same = g(w)
+            seq += [[f'mov {two}'], [f'mov {m(w)}, {g(w)}'], [f'mov {g(8)}, {rnd.choice((g(8), m(8)))}'], [f'movzx {g(w)}, {rnd.choice((g(8), m(8)))}'],
+                    [f'movsxd {g(64)}, {g(32)}' if wide else f'movsx {g(32)}, {g(8)}'], [f'lea {g(w)}, [{g(64)} + {g(64)}*4 + 9]'], [f'{op} {two}'], [f'{op} {two}'], [f'{op} {m(w)}, {g(w)}'], [f'imul {two}'],
+                    [f'imul {two}, 77'], [f'{rnd.choice(("shl", "shr", "sar"))} {g(w)}, {rnd.randrange(1, 31)}'], [f'{rnd.choice(("inc", "dec", "neg", "not"))} {g(w)}'],
+                    [f'{rnd.choice(("xor", "sub"))} {same}, {same}'], [f'cmp {two}', f'set{cc} {g(8)}'], [f'cmp {two}', f'mov {g(w)}, {m(w)}', f'cmov{cc} {two}'],
+                    [f'add {two}', f'mov {m(w)}, {g(w)}', f'{rnd.choice(("adc", "sbb"))} {two}'], [rnd.choice(('cdqe', 'cqo', 'cdq') if wide else ('cwde', 'cdq'))], [f'xchg {g(w)}, {g(w)}'], [f'movd {x()}, {g(32)}'],
+                    [f'movdqu {x()}, {m(128)}'], [f'movdqu {m(128)}, {x()}'], [f'{rnd.choice(("paddd", "pxor", "pand", "punpckldq", "movdqa", "movss", "movsd", "pcmpeqd"))} {x()}, {x()}'],
+                    [f'movd {g(32)}, {x()}', f'movss {x()}, {m(32)}']][k]
+        out.append((' ; '.join(seq[:7]), ARITH, None, False, None))
+    return out
+
+
 def branches(mode):
     """branch cases, encoded here (the target must sit at a fixed place in the slot): (name, undef, adj, approx,
     (instruction bytes, target offset)). The target offset is where the x86 half puts its "taken" exit and the
@@ -732,7 +762,7 @@ def assemble(texts, bits, work, tag):
 
 class _PE:
     def __init__(self, base, img):
-        self.base, self.img = base, img
+        self.base, self.img, self.b = base, img, img
 
 
 class _RW:
@@ -760,7 +790,7 @@ def main():
     CODE64 = 0x7100100000   # where cert_x86 puts case k: CODE64 + 64 k (the lifted 64-bit cases use the same addresses)
     n32 = 0
     for mode in (32, 64):
-        cs = cases(mode)
+        cs = cases(mode) + sequences(600, mode)
         brs = branches(mode)
         texts = [c[0] for c in cs]
         texts, lift_code = assemble(texts, mode, work, f'lift{mode}')
@@ -770,42 +800,46 @@ def main():
             assert texts2 == texts
         info = {c[0]: c for c in cs}
         d64 = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+        dl = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32) if mode == 32 else d64
         # the 64-bit cases are lifted at the addresses they run at in cert_x86 (a call pushes the same return address)
+        stored = os.environ.get('CERT_STORED')
         base = 0x400000 if mode == 32 else CODE64 + 64 * n32
         lift = bytearray(lift_code[:64 * len(texts)].ljust(64 * len(texts), b'\xcc'))
         offs, takens = [], []
         for k, t in enumerate(texts):
-            i = next(d64.disasm(run_code[64 * k:64 * k + 64], 0, 1))
+            ins = list(d64.disasm(run_code[64 * k:64 * k + 64], 0, t.count(' ; ') + 1)); size = ins[-1].address + ins[-1].size
             _, undef, adj, approx, _ = info[t]
-            rb = run_code[64 * k:64 * k + i.size]
+            rb = run_code[64 * k:64 * k + size]
             if t in PLAIN_X86:   # drop the lock prefix from the bytes the x86 half runs
                 j = rb.index(0xf0); assert j < 4, t; rb = rb[:j] + rb[j + 1:]
             # the invalid-operation cases draw from their own generator, so adding them left every other state as it was
             rng = rnd_inv if adj == 'fpinv' else rnd
             if t in ('pushfw', 'popfw'): rng = rnd_flags16
             all_cases.append((mode, t, undef, approx, rb, states(mode, adj, rng), k, 0))
-            offs.append([0]); takens.append(0)
+            offs.append([i.address for i in dl.disasm(lift_code[64 * k:64 * k + 64], 0, t.count(' ; ') + 1)]); takens.append(0)
         for name, undef, adj, approx, (enc, T) in brs:
             k = len(offs); a = base + 64 * k
             slot = bytearray(b'\xcc' * 64); slot[:len(enc)] = enc; slot[len(enc)] = 0x90; slot[T] = 0x90
             lift += slot
             # the target's address as the x86 half runs it (an indirect branch reads it from a register or memory)
             taddr = CODE64 + 64 * len(all_cases) + T
+            if name.startswith(('call', 'ret', 'jmp qword', 'jmp rax', 'jmp dword', 'jmp eax')) and stored is None: undef = ARITH   # calls and returns hand no flags on
             all_cases.append((mode, name, undef, approx, bytes(enc), states(mode, adj, rnd, taddr), k, T))
             offs.append([0, len(enc), T]); takens.append(a + T)
         texts = texts + [b[0] for b in brs]
         lift_code = bytes(lift)
         rw = _RW(mode, lift_code, offs, base)
         lf = Lifter(rw, mode)
+        if stored is None: lf.pin()   # the form Windows programs run in; CERT_STORED=1: the other
         out = os.path.join(work, f'a64_{mode}')
         files = lf.emit(f'c{mode}', out)
         with open(os.path.join(out, 'cert_cases.h'), 'w') as f:
             f.write(f'#include "c{mode}.h"\n#define CERT_N {len(texts)}\n')
             # the shared header declares no blocks (each shard declares the ones it calls): declare the entries here
-            f.write(''.join(f'void {lf.B(64 * k)}(cpu_t *c);\n' for k in range(len(texts))))
-            f.write('static void (*const cert_fn[])(cpu_t *) = {' + ', '.join(lf.B(64 * k) for k in range(len(texts))) + '};\n')
+            f.write(''.join(f'{lf.PROTO.format(lf.B(64 * k))};\n' for k in range(len(texts))))
+            f.write('static const a64_blk cert_fn[] = {' + ', '.join(lf.B(64 * k) for k in range(len(texts))) + '};\n')
             f.write('static const uint64_t cert_next[] = {' + ', '.join(
-                f'{base + 64 * k + rw.insns[64 * k].size:#x}ull' for k in range(len(texts))) + '};\n')
+                f'{base + 64 * k + (max(o + rw.insns[64 * k + o].size for o in offs[k]) if k < len(offs) - len(brs) else rw.insns[64 * k].size):#x}ull' for k in range(len(texts))) + '};\n')
             f.write('static const uint64_t cert_taken[] = {' + ', '.join(f'{t:#x}ull' for t in takens) + '};\n')
         rt = os.path.join(HERE, 'runtime', 'arm64')
         cmd = ['clang', '-arch', 'arm64', '-O1', '-w', '-fno-strict-aliasing', '-I', out, '-I', rt,

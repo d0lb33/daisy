@@ -284,6 +284,8 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     *const statsKey = @"DaisyPerfDetails", *const metalKey = @"DaisyMetalHUD";
 static NSString *const linesKey = @"DaisyResolution";
 static const int lineChoices[] = {0, 540, 720, 900, 1080};
+static NSString *const rateKey = @"DaisyFrameRate";
+static const int rateChoices[] = {0, 30, 40, 60};
 
 // The runtime's own replace these where a game waiting on the clock (k32_core.c), or a thread waiting for another in a
 // loop (arm64/spin.h), can be given rests.
@@ -598,7 +600,7 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     DaisyStats *_details;
     UISwitch *_show, *_autoHide, *_debug, *_counter, *_haptics, *_rest, *_spin, *_stats, *_metal;
     UISlider *_opacity;
-    UISegmentedControl *_lines;
+    UISegmentedControl *_lines, *_rate;
     BOOL _asleep, _open, _pad, _touchKeys, _menuEscape, _menuDown;
     xpad _sent;                      // previous touch state for keyboard transitions
     CGRect _safe;
@@ -644,6 +646,10 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     _lines.selectedSegmentIndex = 0;
     for (int i = 1; i < 5; i++) if (lineChoices[i] == [prefs integerForKey:linesKey]) _lines.selectedSegmentIndex = i;
     [_lines addTarget:self action:@selector(changed) forControlEvents:UIControlEventValueChanged];
+    _rate = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"30", @"40", @"60"]];
+    _rate.selectedSegmentIndex = 0;
+    for (int i = 1; i < 4; i++) if (rateChoices[i] == [prefs integerForKey:rateKey]) _rate.selectedSegmentIndex = i;
+    [_rate addTarget:self action:@selector(changed) forControlEvents:UIControlEventValueChanged];
     _percent = [UILabel new];
     _percent.font = [UIFont monospacedDigitSystemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleBody].pointSize weight:UIFontWeightRegular];
     _percent.textColor = UIColor.secondaryLabelColor;
@@ -705,8 +711,10 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
         [groups addObject:@[@"Mods", @[list.mods], @""]];
     }
 #endif
-    if (daisy_lines_used()) [groups addObject:@[@"Picture", @[[self row:@"Resolution" with:_lines]],
-        @"Auto lowers the resolution when the graphics chip can't keep up and raises it when there is room. The game may pause briefly when it changes."]];
+    NSString *even = @"Frame rate Auto holds the highest rate that stays even, which looks smoother and keeps the device cooler.";
+    if (daisy_lines_used()) [groups addObject:@[@"Picture", @[[self row:@"Frame Rate" with:_rate], [self row:@"Resolution" with:_lines]],
+        [even stringByAppendingString:@" Resolution Auto lowers the resolution when the graphics chip can't keep up and raises it when there is room. The game may pause briefly when it changes."]]];
+    else [groups addObject:@[@"Picture", @[[self row:@"Frame Rate" with:_rate]], even]];
     [groups addObject:@[@"Performance", @[[self row:@"FPS Counter" with:_counter], [self row:@"Performance Details" with:_stats],
         [self row:@"Metal HUD" with:_metal]],
         @"Details show what limits the frame rate. The Metal HUD is Apple's own and covers what the graphics chip does."]];
@@ -941,6 +949,9 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     CGSize points = self.bounds.size;
     CGFloat most = MIN(points.width, points.height) * UIScreen.mainScreen.scale;
     if (most > 0) daisy_set_lines(lines, (int)most);
+    int rate = rateChoices[MAX(0, _rate.selectedSegmentIndex)];
+    [prefs setInteger:rate forKey:rateKey];
+    daisy_set_rate(rate);
     [prefs setBool:_stats.on forKey:statsKey];
     [prefs setBool:_metal.on forKey:metalKey];
     daisy_metal_hud(_metal.on);

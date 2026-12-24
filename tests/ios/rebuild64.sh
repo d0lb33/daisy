@@ -49,6 +49,6 @@ echo "added DLLs: loaded in the right order, other objects untouched"
 
 echo "/* changed */" >> runtime/arm64/x86cpu.h
 if "$py" -I -B tools/rebuild_ios64.py "$out" build > "$t/log" 2>&1; then echo "FAILED: a changed CPU header was accepted"; exit 1; fi
-grep -q "x86cpu.h changed" "$t/log"
+grep -q "header of translated code changed" "$t/log"
 echo "changed CPU header: refused"
 echo "rebuild64: passed"

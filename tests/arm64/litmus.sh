@@ -4,11 +4,11 @@
 #   litmus.sh <dir with litmus32.exe and litmus64.exe (build.sh <out>/litmus)> [work dir]
 # RUNS=n runs each build n times (default 3); LIMIT=s is each run's time limit (default 120).
 # Expected:
-#   x86_64 (Rosetta), arm64 tso and vector   every forbidden count 0 (litmus: PASS), MPSTACK 0
+#   x86_64 (Rosetta), arm64 tso and light   every forbidden count 0 (litmus: PASS), MPSTACK 0
 #   arm64 nostack                    litmus: PASS; MPSTACK may be nonzero (the policy's documented gap)
 #   arm64 none                       the negative control: MP, MP16 or LOCK should fail; if all pass, the harness did
 #                                    not show that it can see a reordering here, and the passes above prove less
-#   every build                      SB witness nonzero (the threads overlap); 0 makes that build's result UNKNOWN
+#   every build                      the threads overlap (SB witness nonzero, or a reader saw the writer's round); if not, UNKNOWN
 # Each policy is built in a folder of its own: the 32-bit build keeps a lifted object that is newer than its sources
 # and does not record the policy it was lifted with.
 set -u
@@ -22,9 +22,10 @@ verdict() {   # verdict <label> <policy> <output file> <exit code>
     sb=$(awk '/^witness SB/ {print $3}' "$f"); stack=$(awk '/^info +MPSTACK/ {print $3}' "$f")
     pass=$(grep -c '^litmus: PASS' "$f")
     if [ -z "$sb" ]; then echo "FAIL    $label: no result (exit $rc)"; tail -3 "$f"; bad=1; return; fi
-    [ "$sb" = 0 ] && { echo "UNKNOWN $label: the SB witness is 0, the threads never overlapped"; bad=1; return; }
+    [ "$sb" = 0 ] && sb="0, but one thread saw the other's round $(awk '/^MP reader saw/ {print $8}' "$f") times"   # acquire and release may rule SB out
+    [ "$sb" = "0, but one thread saw the other's round 0 times" ] && { echo "UNKNOWN $label: the threads never overlapped"; bad=1; return; }
     case $pol in
-    tso|vector|x86)  if [ "$pass" = 1 ] && [ "$stack" = 0 ]; then echo "ok      $label: nothing forbidden (SB witness $sb)"
+    tso|light|x86)  if [ "$pass" = 1 ] && [ "$stack" = 0 ]; then echo "ok      $label: nothing forbidden (SB witness $sb)"
               else echo "FAIL    $label"; grep -E '^FAIL|MPSTACK' "$f"; bad=1; fi;;
     nostack)  if [ "$pass" = 1 ]; then echo "ok      $label: nothing forbidden outside the stack (MPSTACK $stack, SB witness $sb)"
               else echo "FAIL    $label"; grep '^FAIL' "$f"; bad=1; fi;;
@@ -39,7 +40,7 @@ run() {   # run <label> <policy> <dir> <binary>
         verdict "$1 run $k" "$2" "$3/out$k.txt" $rc
     done
 }
-for pol in ${POLS:-x86 tso vector nostack none}; do
+for pol in ${POLS:-x86 tso light nostack none}; do
     a=arm64; [ $pol = x86 ] && a=x86_64
     # 32-bit: tools/build.py
     o="$W/l32_$pol"; g="$W/g32"; rm -rf "$o"; mkdir -p "$o/data" "$g"; cp "$EXES/litmus32.exe" "$g/"; cp "$EXES/litmus32.exe" "$o/data/"

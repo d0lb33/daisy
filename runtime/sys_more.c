@@ -2,6 +2,7 @@
    functions that programs with a window interface use (the Inno Setup compiler, Delphi VCL programs). A function
    that cannot do what Windows does fails the way Windows reports it (an error code), never pretends. */
 #include "pe2.h"
+#include "threads.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -841,7 +842,7 @@ NATIVE(kernel32, SubmitThreadpoolWork, 1) {
     if (tp_workers < 8 && (!tp_idle || tp_head)) {
         pthread_t th;
         pthread_attr_t attr; pthread_attr_init(&attr);
-        pthread_attr_setstacksize(&attr, 1 << 20);
+        thread_stack(&attr, 0);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         if (!pthread_create(&th, &attr, tp_worker, NULL)) tp_workers++;
         pthread_attr_destroy(&attr);
@@ -965,7 +966,7 @@ static uint32_t tpt_new(uint32_t cb, uint32_t ctx) {
 }
 static void tpt_arm(tpt *t) {
     tpt_go *g = malloc(sizeof *g); g->t = t; g->gen = __atomic_add_fetch(&t->gen, 1, __ATOMIC_ACQ_REL);
-    pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 1 << 20); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_t th; pthread_attr_t at; pthread_attr_init(&at); thread_stack(&at, 0); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&th, &at, tpt_main, g)) free(g);
 }
 static void tpt_quiet(tpt *t) { while (__atomic_load_n(&t->busy, __ATOMIC_ACQUIRE)) sched_yield(); }
