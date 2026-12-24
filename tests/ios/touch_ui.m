@@ -4,6 +4,15 @@
 #import "../../ios/TouchController.m"
 #include <assert.h>
 
+extern char typed_keys[512];
+extern int passed_taps;
+static void settle(double seconds) { [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]]; }
+static void expectKeys(const char *keys, double seconds) {
+    settle(seconds);
+    if (strcmp(typed_keys, keys)) { fprintf(stderr, "sent %s\nwant %s\n", typed_keys, keys); abort(); }
+    typed_keys[0] = 0;
+}
+
 @interface SamplePoint : NSObject
 @property CGPoint point;
 @property NSTimeInterval timestamp;
@@ -42,9 +51,10 @@ int main(void) {
         [hud appear];                        // a game that reads no controller: the settings button alone
         [hud layoutIfNeeded];
         assert(!hud.hidden && [hud settings].groups.count == 3);
-        for (UIView *key in hud.subviews.firstObject.subviews) assert(![hud hitTest:key.center withEvent:nil]);
         UIView *gear = [hud valueForKey:@"_gear"];
-        assert([hud hitTest:gear.center withEvent:nil] == gear);
+        UIView *type = [hud valueForKey:@"_type"];
+        for (UIView *key in hud.subviews.firstObject.subviews) if (!CGRectContainsPoint(type.frame, key.center)) assert(![hud hitTest:key.center withEvent:nil]);
+        assert([hud hitTest:gear.center withEvent:nil] == gear && [hud hitTest:type.center withEvent:nil] == type);
         [hud activate];
         [hud layoutIfNeeded];
         CGPoint gap = CGPointMake(470,330);
@@ -101,8 +111,61 @@ int main(void) {
             for (DaisyKey *key in group.subviews) {
                 assert(CGRectContainsRect(hud.bounds, key.frame));
                 assert([hud hitTest:key.center withEvent:nil] == key);
+                assert(!CGRectIntersectsRect(key.frame, type.frame) && !CGRectIntersectsRect(key.frame, gear.frame));
             }
+            assert(CGRectContainsRect(hud.bounds, type.frame) && [hud hitTest:type.center withEvent:nil] == type);
+            assert(!CGRectIntersectsRect(type.frame, [[hud valueForKey:@"_fps"] frame]));
         }
+        // The on-screen keyboard: keys, their text, and modifiers that hold for one key or until they are released
+        DaisyKeyboard *keyboard = [hud valueForKey:@"_keyboard"];
+        assert(keyboard.canBecomeFirstResponder && keyboard.autocorrectionType == UITextAutocorrectionTypeNo);
+        [keyboard insertText:@"aB"];
+        expectKeys("+41 '61 -41 +10 +42 '42 -42 -10 ", .6);
+        [keyboard insertText:@"\n"]; [keyboard deleteBackward];
+        expectKeys("+d -d +8 -8 ", .6);
+        [keyboard insertText:@"é😀"];                       // text only: no US key has them, and an emoji is two units
+        expectKeys("'e9 'd83d 'de00 ", .8);
+        UIView *bar = keyboard.inputAccessoryView;
+        bar.frame = CGRectMake(0,0,678,50);
+        [bar layoutIfNeeded];
+        UIScrollView *scroll = nil;
+        UIStackView *row = nil;
+        for (UIView *view in bar.subviews) if ([view isKindOfClass:UIScrollView.class]) scroll = (UIScrollView *)view;
+        for (UIView *view in scroll.subviews) if ([view isKindOfClass:UIStackView.class]) row = (UIStackView *)view;
+        [scroll layoutIfNeeded];
+        NSMutableDictionary<NSString *,UIButton *> *keys = [NSMutableDictionary dictionary];
+        for (UIButton *key in row.arrangedSubviews) if (key.accessibilityLabel) keys[key.accessibilityLabel] = key;
+        assert(keys.count == 21 && scroll.contentSize.width > scroll.bounds.size.width && scroll.contentSize.height <= 50);
+        for (NSString *name in keys) assert(keys[name].bounds.size.width >= 44 && keys[name].bounds.size.height >= 36);
+        [keyboard barKey:keys[@"Escape"]]; [keyboard barKey:keys[@"Up Arrow"]]; [keyboard barKey:keys[@"F12"]];
+        expectKeys("+1b -1b +26 -26 +7b -7b ", .8);
+        [keyboard modifier:keys[@"Control"]];
+        [keyboard insertText:@"cc"];
+        expectKeys("+11 +43 -43 -11 +43 '63 -43 ", .6);
+        [keyboard modifier:keys[@"Shift"]]; [keyboard modifier:keys[@"Shift"]];
+        assert([keys[@"Shift"].accessibilityValue isEqual:@"Locked"]);
+        [keyboard insertText:@"a1"];
+        expectKeys("+10 +41 '41 -41 +31 '21 -31 ", .6);
+        [keyboard insertText:@"x"];
+        [keyboard letGo];                                   // closed in the middle of a key
+        expectKeys("+58 '58 -58 -10 ", .4);
+        assert(!keys[@"Shift"].selected);
+        assert(daisy_slide(100,300,669) == 0 && daisy_slide(400,300,669) == 250 && daisy_slide(660,300,669) == 369 && daisy_slide(660,669,669) == 0);
+        // A short, still tap on a stick reaches the game; a second one is L3, and a push is a push
+        DaisyKey *stick = [DaisyKey new];
+        stick.part = Left; stick.frame = CGRectMake(0,0,120,120);
+        touch.timestamp = 100; touch.point = CGPointMake(60,60);
+        [stick beginTrackingWithTouch:(id)touch withEvent:nil]; touch.timestamp = 100.1; [stick endTrackingWithTouch:(id)touch withEvent:nil];
+        settle(.4); assert(passed_taps == 1);
+        for (int i=0; i<2; i++) {
+            touch.timestamp = 110+i*.2; [stick beginTrackingWithTouch:(id)touch withEvent:nil];
+            touch.timestamp += .05; [stick endTrackingWithTouch:(id)touch withEvent:nil];
+        }
+        settle(.4); assert(passed_taps == 1);
+        touch.timestamp = 120; [stick beginTrackingWithTouch:(id)touch withEvent:nil];
+        touch.point = CGPointMake(90,60); [stick continueTrackingWithTouch:(id)touch withEvent:nil];
+        touch.timestamp = 120.1; [stick endTrackingWithTouch:(id)touch withEvent:nil];
+        settle(.4); assert(passed_taps == 1);
         UILabel *fps = [hud valueForKey:@"_fps"];
         assert(fps.hidden);
         [[hud valueForKey:@"_counter"] setOn:YES]; [hud changed];

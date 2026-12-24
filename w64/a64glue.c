@@ -409,6 +409,31 @@ static int in_lifted(uint64_t pc) {
     return pc >= lo && pc < hi;
 }
 static struct sigaction g_prev[32];
+/* The native frames of a crash as offsets in the app, for atos and the build's symbols. Only write() and a Mach read,
+   which cannot fault. */
+static void report_frames(const ucontext_t *uc) {
+    uint64_t base = (uint64_t)(uintptr_t)&_mh_execute_header, fp = uc->uc_mcontext->__ss.__fp; char b[80]; int n;
+    n = snprintf(b, sizeof b, "w64: crash in app+%#llx, called from:", uc->uc_mcontext->__ss.__pc - base); write(2, b, (size_t)n);
+    uint64_t lr = uc->uc_mcontext->__ss.__lr & 0x7fffffffffull; n = snprintf(b, sizeof b, " (%#llx)", lr - base); write(2, b, (size_t)n);
+    for (int i = 0; i < 40; i++) {
+        uint64_t f[2]; vm_size_t got = 0;
+        if (!fp || (fp & 7) || vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof f, (vm_address_t)f, &got) != KERN_SUCCESS || got != sizeof f) break;
+        n = snprintf(b, sizeof b, " %#llx", (f[1] & 0x7fffffffffull) - base); write(2, b, (size_t)n);
+        if (f[0] <= fp) break;
+        fp = f[0];
+    }
+    write(2, "\n", 1);
+}
+#if TARGET_OS_IOS
+/* The other ways a program ends at once: abort, a trap, an illegal instruction. iOS keeps its own report where a player
+   does not find it. */
+static void on_stop(int s, siginfo_t *si, void *uc) {
+    char b[160]; const w64_mod *m = t_cpu ? w64_mod_at_safe(t_cpu->eip) : 0;
+    int n = snprintf(b, sizeof b, "w64: stopped by signal %d; the program was last dispatched at %s+%#llx\n", s, m ? m->name : "?", m ? (unsigned long long)(t_cpu->eip - m->base) : 0ull);
+    write(2, b, (size_t)n); report_frames(uc);
+    sigaction(s, &g_prev[s], 0); raise(s);
+}
+#endif
 static void on_fault(int s, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_; uint64_t pc = uc->uc_mcontext->__ss.__pc;
     if (a64_entry_fault(si, uc)) return;   /* a jump to the program's code from ours (w64/a64entry.h) */
@@ -427,6 +452,7 @@ static void on_fault(int s, siginfo_t *si, void *uc_) {
     char b[400]; int n = snprintf(b, sizeof b, "w64: fault (signal %d) at %#llx, address %p; the program was last dispatched at %#llx (%s+%#llx)\n", s,
             (unsigned long long)pc, si->si_addr, t_cpu ? (unsigned long long)t_cpu->eip : 0ull, m ? m->name : "?", m && t_cpu ? (unsigned long long)(t_cpu->eip - m->base) : 0ull);
     if (n > 0) write(2, b, n < (int)sizeof b ? (size_t)n : sizeof b - 1);
+    report_frames(uc);
     n = snprintf(b, sizeof b, "it crashed (signal %d) in %s+%#llx", s, m ? m->name : "DAISY's runtime", m && t_cpu ? (unsigned long long)(t_cpu->eip - m->base) : (unsigned long long)pc);
     if (n > 0) a64_alert(b);
     depth = 0; sigaction(s, &g_prev[s], 0);
@@ -435,4 +461,8 @@ void w64_seh_thread(void) { stack_t ss = {malloc(65536), 65536, 0}; sigaltstack(
 void w64_seh_init(void) {
     struct sigaction a = {0}; a.sa_sigaction = on_fault; a.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER; sigemptyset(&a.sa_mask);
     int s[] = {SIGSEGV, SIGBUS}; for (int i = 0; i < 2; i++) sigaction(s[i], &a, &g_prev[s[i]]);
+#if TARGET_OS_IOS
+    a.sa_sigaction = on_stop; a.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    int e[] = {SIGABRT, SIGILL, SIGTRAP, SIGSYS, SIGFPE}; for (int i = 0; i < 5; i++) sigaction(e[i], &a, &g_prev[e[i]]);
+#endif
 }

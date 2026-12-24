@@ -286,7 +286,7 @@ ipa="$work/$name-$number.ipa"
   2>&1 | tee "$work/Logs/build-$number.log"
 ```
 
-For a manual DLL set, replace `"$exe" --auto` in the `printf` command with e.g. `"$exe" Audio.dll Video.dll`. Supply a complete list for PE32. Preserve the file alongside the exact fork revision and input hashes. Use a separate file for another edition. Check the module list, lift warnings and any omitted optional libraries in the build log. Reduce `DAISY_JOBS` if the machine is memory constrained.
+[games](../games/README.md) holds ready-made options files for games that have run on a device: pass one as `@games/<game>.args`. For a manual DLL set, replace `"$exe" --auto` in the `printf` command with e.g. `"$exe" Audio.dll Video.dll`. Supply a complete list for PE32. Preserve the file alongside the exact fork revision and input hashes. Use a separate file for another edition. Check the module list, lift warnings and any omitted optional libraries in the build log. Reduce `DAISY_JOBS` if the machine is memory constrained.
 
 | Goal | Options after `@port.args` | Result |
 |---|---|---|

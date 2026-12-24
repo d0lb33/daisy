@@ -141,7 +141,9 @@ W64(ole32, CoUninitialize, void, void) {}
 W64(ole32, CoTaskMemFree, void, void *p) { free(p); }
 W64(ole32, PropVariantClear, uint32_t, void *p) { return 0; }
 W64(ole32, CLSIDFromString, uint32_t, void *s, uint8_t *g) { memset(g, 0, 16); return 0x800401f3u; }
-W64(setupapi, SetupDiGetClassDevsA, void *, void *g, void *e, void *w, uint32_t f) { return (void *)-1; }
+/* A set with no devices in it, as Windows gives when none match. An error here is another matter: Unity then never gets to
+   asking XInput for controllers. gap.c has the wide versions. */
+W64(setupapi, SetupDiGetClassDevsA, void *, void *g, void *e, void *w, uint32_t f) { return (void *)0x5e70; }
 W64(setupapi, SetupDiDestroyDeviceInfoList, int, void *h) { return 1; }
 W64(setupapi, SetupDiEnumDeviceInterfaces, int, void *a, void *b, void *c, uint32_t i, void *d) { *(uint32_t *)(w64_teb() + 0x68) = 259; return 0; }
 W64(setupapi, SetupDiEnumDeviceInfo, int, void *a, uint32_t i, void *d) { *(uint32_t *)(w64_teb() + 0x68) = 259; return 0; }

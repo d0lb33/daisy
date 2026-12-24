@@ -765,15 +765,33 @@ def mods_source(regs, standins=()):
         "const a64_reg app_a64[] = {" + ", ".join(f"{{&{r}_mod, {r}a_mod, {r}_img}}" for r in regs) + ", {0}};\n"])
 
 
+def smaller_regions(path, src_dir):
+    """A Unity player that fits a phone's addresses (tools/unity_regions.py): (the file to translate, what to say)."""
+    if os.path.basename(path).lower() != "unityplayer.dll":
+        return path, ""
+    import unity_regions
+    try:
+        with open(path, "rb") as f:
+            new = unity_regions.patch(f.read())
+    except unity_regions.Unknown as e:
+        return path, f"warning: UnityPlayer.dll reserves addresses in 256 MB regions, which may not fit a phone: {e}\n"
+    path = os.path.join(src_dir, "smaller", os.path.basename(path))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(new)
+    return path, f"UnityPlayer.dll: regions of {1 << unity_regions.NEW >> 20} MB, to fit a phone's addresses\n"
+
+
 def _lift64(job):
     """Lift one 64-bit module; write its image and the assembly that embeds it. Runs in a worker process."""
     from pe2mac import lift_a64
     path, pfx, b, src_dir = job
     a64_dir = os.path.join(src_dir, f"{pfx}_a64")
     os.makedirs(a64_dir, exist_ok=True)
+    path, note = smaller_regions(path, src_dir)
     pe_obj, _, lf, _ = lift_a64.lift(path, pfx + "a", a64_dir, b)
     bad = sum(len(v) for v in lf.unimpl.values())
-    msg = (f"{os.path.basename(path)}: base {pe_obj.base:#x}, lifted {lf.stats['instructions']} insns "
+    msg = note + (f"{os.path.basename(path)}: base {pe_obj.base:#x}, lifted {lf.stats['instructions']} insns "
            f"in {lf.stats['blocks']} blocks" + (f", {bad} unlifted" if bad else ""))
     with open(os.path.join(src_dir, f"{pfx}.img"), "wb") as imf:
         imf.write(bytes(pe_obj.img[:pe_obj.size]))

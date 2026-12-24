@@ -25,6 +25,14 @@ typedef struct {
     const char *limit;                                           // what holds the frame rate now
     float times[DAISY_GRAPH];                                    // the latest frames, oldest first, ms
 } daisy_perf_stats;
+// The lines a program draws, on the short side of the screen, for renderers whose window can change size while it runs.
+// 0 chooses by how busy the graphics chip is. DaisyResolutionChanged is posted on the main queue when the answer changes.
+enum { DAISY_LINES = 720 };
+int daisy_lines(void);
+void daisy_set_lines(int lines, int most);                       // most: the screen's own, never exceeded
+int daisy_lines_used(void);                                      // whether the renderer asks for them
+typedef struct { int calm, hold, wait; } daisy_steps;
+int daisy_next_lines(int lines, int most, double busy, double fps, uint32_t free_mb, daisy_steps *s);
 uint64_t daisy_frames(void);
 void daisy_perf_read(daisy_perf_stats *stats);
 void daisy_metal_hud(int on);                                    // Apple's own HUD on every layer the program draws to

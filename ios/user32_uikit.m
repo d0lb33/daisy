@@ -4,6 +4,8 @@
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include "input.h"
+#include "../w64/pointer_state.h"
+#import "PerfMonitor.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -79,6 +81,7 @@ static uint32_t g_active_hwnd;
 static int32_t g_cursor_x, g_cursor_y;
 static bool g_lbtn_down, g_lbtn_pressed, g_rbtn_down, g_rbtn_pressed;
 static int32_t g_cursor_show_count;
+static PointerSeen g_seen;            /* what the game's cursor calls ask for; under g_qlock */
 
 static GuestMessage g_queue[512];
 static size_t g_qcount;
@@ -92,13 +95,26 @@ static CADisplayLink *g_display_link;
 
 static void postMessage(GuestMessage msg);
 static void updatePointer(uint32_t handle, CGPoint point, uint32_t msg);
+static void turnPointer(uint32_t handle, double dx, double dy);
+static bool pointerLocked(void) {
+    pthread_mutex_lock(&g_qlock);
+    g_seen.hidden = g_cursor_show_count < 0;
+    bool locked = pointer_mode(&g_seen) == PointerLocked;
+    pthread_mutex_unlock(&g_qlock);
+    return locked;
+}
 
 /* ---- UIKit views: CAMetalLayer-backed canvas supports GDI, DirectDraw, and D3D9 ---- */
 @interface DaisyGuestCanvas : UIView
 @property(nonatomic) uint32_t guestHandle;
+- (int)tapAt:(CGPoint)point;
 @end
 
-@implementation DaisyGuestCanvas
+@implementation DaisyGuestCanvas {
+    FingerMouse _finger; BOOL _rightDown;
+    UITouch *_first;          // the finger that is the mouse
+    BOOL _ticking;
+}
 + (Class)layerClass { return CAMetalLayer.class; }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -107,9 +123,6 @@ static void updatePointer(uint32_t handle, CGPoint point, uint32_t msg);
         self.backgroundColor = UIColor.blackColor;
         UIHoverGestureRecognizer *hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(handleHover:)];
         [self addGestureRecognizer:hover];
-        UITapGestureRecognizer *twoFingerTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleRightClick:)];
-        twoFingerTap.numberOfTouchesRequired = 2;
-        [self addGestureRecognizer:twoFingerTap];
     }
     return self;
 }
@@ -120,27 +133,59 @@ static void updatePointer(uint32_t handle, CGPoint point, uint32_t msg);
     }
 }
 
-- (void)handleRightClick:(UITapGestureRecognizer *)rec {
-    CGPoint pt = [rec locationInView:self];
-    updatePointer(self.guestHandle, pt, WM_RBUTTONDOWN);
-    updatePointer(self.guestHandle, pt, WM_RBUTTONUP);
+/* w64/pointer_state.h decides what fingers do, this carries it out. */
+- (void)act {
+    for (int i = 0; i < _finger.n; i++) {
+        FingerStep a = _finger.out[i];
+        CGPoint p = CGPointMake(a.x, a.y);
+        if (a.what == FingerTurn) { turnPointer(self.guestHandle, a.x, a.y); continue; }
+        if ((a.what == FingerDown || a.what == FingerUp) && _finger.relative) p = CGPointMake(g_cursor_x, g_cursor_y);
+        updatePointer(self.guestHandle, p, a.what == FingerDown ? a.button == 2 ? WM_RBUTTONDOWN : WM_LBUTTONDOWN :
+                      a.what == FingerUp ? a.button == 2 ? WM_RBUTTONUP : WM_LBUTTONUP : WM_MOUSEMOVE);
+    }
+    _finger.n = 0;
+    if (_ticking || !finger_waits(&_finger)) return;
+    _ticking = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        self->_ticking = NO;
+        finger_tick(&self->_finger, CACurrentMediaTime(), daisy_frames());
+        [self act];
+    });
 }
-
+- (int)tapAt:(CGPoint)p {
+    if (pointerLocked() || !finger_begin(&_finger, p.x, p.y, 0, 0, CACurrentMediaTime(), daisy_frames())) return 0;
+    finger_end(&_finger, CACurrentMediaTime());
+    [self act];
+    return 1;
+}
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if ([event touchesForView:self].count >= 2) return;
-    UITouch *t = touches.anyObject;
-    updatePointer(self.guestHandle, [t locationInView:self], WM_LBUTTONDOWN);
+    for (UITouch *t in touches) {
+        CGPoint p = [t locationInView:self];
+        if (t.type == UITouchTypeIndirectPointer) {     // a real mouse is already there
+            _rightDown = (event.buttonMask & UIEventButtonMaskSecondary) != 0;
+            updatePointer(self.guestHandle, p, _rightDown ? WM_RBUTTONDOWN : WM_LBUTTONDOWN);
+        }
+        else if (finger_begin(&_finger, p.x, p.y, pointerLocked(), 0, CACurrentMediaTime(), daisy_frames())) _first = t;
+    }
+    [self act];
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if ([event touchesForView:self].count >= 2) return;
-    UITouch *t = touches.anyObject;
-    updatePointer(self.guestHandle, [t locationInView:self], WM_MOUSEMOVE);
+    for (UITouch *t in touches) {
+        CGPoint p = [t locationInView:self];
+        if (t.type == UITouchTypeIndirectPointer) updatePointer(self.guestHandle, p, WM_MOUSEMOVE);
+        else if (t == _first) finger_move(&_finger, p.x, p.y);
+    }
+    [self act];
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    UITouch *t = touches.anyObject;
-    updatePointer(self.guestHandle, [t locationInView:self], WM_LBUTTONUP);
+    for (UITouch *t in touches) {
+        if (t.type == UITouchTypeIndirectPointer) updatePointer(self.guestHandle, [t locationInView:self], _rightDown ? WM_RBUTTONUP : WM_LBUTTONUP);
+        else if (t == _first) { _first = nil; finger_end(&_finger, CACurrentMediaTime()); }
+    }
+    [self act];
 }
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_first && [touches containsObject:_first]) { _first = nil; finger_cancel(&_finger); }
     [self touchesEnded:touches withEvent:event];
 }
 @end
@@ -336,6 +381,38 @@ static bool hidToWin(UIKeyboardHIDUsage code, uint8_t *vk, uint8_t *scan) {
     }
 }
 
+static uint32_t sendKey(uint8_t vk, uint8_t scan, BOOL down) {      // returns the message's lParam
+    pe2_dik[scan] = down ? 0x80 : 0;
+    pe2_vk[vk] = down ? 0x80 : 0;
+    pe2_dik_event(scan, down ? 1 : 0);
+    uint32_t lp = 1u | ((uint32_t)(scan & 0x7f) << 16) | ((scan & 0x80) ? (1u << 24) : 0) | (down ? 0 : (3u << 30));
+    if (g_active_hwnd) postMessage((GuestMessage){.window = g_active_hwnd, .message = down ? WM_KEYDOWN : WM_KEYUP, .wparam = vk, .lparam = lp});
+    return lp;
+}
+
+/* A key of the on-screen keyboard or its toolbar (ios/TouchController.m). ch is the character typed with it, or 0; vk is 0
+   for a character no key has. TranslateMessage makes no characters here, so Ctrl's and Return's are made as well. */
+void daisy_key(int vk, int down, int ch) {
+    uint32_t lp = 1;
+    for (int code = UIKeyboardHIDUsageKeyboardA; vk && code <= UIKeyboardHIDUsageKeyboardRightAlt; code++) {
+        static const struct { uint8_t vk, scan; } marks[] = {{0xbd,12},{0xbb,13},{0xdb,26},{0xdd,27},{0xba,39},{0xde,40},{0xc0,41},{0xdc,43},{0xbc,51},{0xbe,52},{0xbf,53}};
+        uint8_t key = 0, scan = 0;
+        if (code == UIKeyboardHIDUsageKeyboardA)
+            for (size_t i = 0; i < sizeof marks / sizeof *marks; i++) if (marks[i].vk == vk) { key = marks[i].vk; scan = marks[i].scan; }
+        if (!key && (!hidToWin(code, &key, &scan) || key != vk)) continue;
+        lp = sendKey(key, scan, down);
+        break;
+    }
+    if (!ch && (vk == 8 || vk == 9 || vk == 13 || vk == 27)) ch = vk;
+    if (!ch && vk >= 'A' && vk <= 'Z' && pe2_vk[0x11]) ch = vk - 64;
+    if (down && ch && g_active_hwnd) postMessage((GuestMessage){.window = g_active_hwnd, .message = WM_CHAR, .wparam = (uint16_t)ch, .lparam = lp});
+}
+
+int daisy_tap(UIWindow *from, CGPoint point) {
+    UIView *v = [g_root_view hitTest:[g_root_view convertPoint:point fromView:from] withEvent:nil];
+    return [v isKindOfClass:DaisyGuestCanvas.class] ? [(DaisyGuestCanvas *)v tapAt:[v convertPoint:point fromView:from]] : 0;
+}
+
 void pe2_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down) {
     uint32_t target = g_active_hwnd;
     for (UIPress *p in presses) {
@@ -343,12 +420,8 @@ void pe2_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down) {
         if (!k) continue;
         uint8_t vk = 0, scan = 0;
         if (!hidToWin(k.keyCode, &vk, &scan)) continue;
-        pe2_dik[scan] = down ? 0x80 : 0;
-        pe2_vk[vk] = down ? 0x80 : 0;
-        pe2_dik_event(scan, down ? 1 : 0);
-        uint32_t lp = 1u | ((uint32_t)(scan & 0x7f) << 16) | ((scan & 0x80) ? (1u << 24) : 0) | (down ? 0 : (3u << 30));
+        uint32_t lp = sendKey(vk, scan, down);
         if (target) {
-            postMessage((GuestMessage){.window = target, .message = down ? WM_KEYDOWN : WM_KEYUP, .wparam = vk, .lparam = lp});
             if (down && k.characters.length == 1) {
                 unichar ch = [k.characters characterAtIndex:0];
                 if (ch >= 0x20 && ch < 0x7f) {
@@ -416,6 +489,22 @@ static void updatePointer(uint32_t handle, CGPoint point, uint32_t msg) {
         .window = handle, .message = msg, .wparam = buttons,
         .lparam = (uint16_t)x | ((uint32_t)(uint16_t)y << 16), .x = x, .y = y
     });
+}
+
+static void turnPointer(uint32_t handle, double dx, double dy) {      // movement without a place, for a game that holds the pointer
+    static double fx, fy;
+    fx += dx; fy += dy;
+    int x = (int)fx, y = (int)fy;
+    if (!x && !y) return;
+    fx -= x; fy -= y;
+    pthread_mutex_lock(&g_qlock);
+    int held = pointer_point(&g_seen);
+    pointer_moved(&g_seen, CACurrentMediaTime());
+    int32_t cx = g_cursor_x, cy = g_cursor_y;
+    if (held) { pe2_mouse_dx += x; pe2_mouse_dy += y; }                // the pointer stays, DirectInput still sees movement
+    else { cx += x; cy += y; }
+    pthread_mutex_unlock(&g_qlock);
+    updatePointer(handle, CGPointMake(cx, cy), WM_MOUSEMOVE);
 }
 
 static bool readMessage(GuestMessage *out, const uint32_t *args, bool remove, bool wait) {
@@ -677,7 +766,13 @@ NATIVE(user32, AdjustWindowRect, 3) { return 1; }
 NATIVE(user32, AdjustWindowRectEx, 4) { return 1; }
 NATIVE(user32, SetCapture, 1) { return a[0]; }
 NATIVE(user32, ReleaseCapture, 0) { return 1; }
-NATIVE(user32, ClipCursor, 1) { return 1; }
+NATIVE(user32, ClipCursor, 1) {
+    pthread_mutex_lock(&g_qlock);
+    g_seen.clipped = a[0] != 0;
+    if (a[0]) memcpy(g_seen.clip, P(a[0]), sizeof g_seen.clip);
+    pthread_mutex_unlock(&g_qlock);
+    return 1;
+}
 NATIVE(user32, SetCursor, 1) { return a[0]; }
 NATIVE(user32, SystemParametersInfoA, 4) { return 1; }
 
@@ -808,6 +903,7 @@ NATIVE(user32, GetCursorPos, 1) {
 NATIVE(user32, SetCursorPos, 2) {
     pthread_mutex_lock(&g_qlock);
     g_cursor_x = (int32_t)a[0]; g_cursor_y = (int32_t)a[1];
+    pointer_set(&g_seen, g_cursor_x, g_cursor_y, CACurrentMediaTime());
     pthread_mutex_unlock(&g_qlock);
     return 1;
 }
