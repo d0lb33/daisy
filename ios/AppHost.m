@@ -268,6 +268,7 @@ static void *guestThreadMain(void *arg) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8u << 20);
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);   // its frames are what the player sees
     if (pthread_create(&th, &attr, guestThreadMain, ctx) == 0) {
         pthread_detach(th);
     } else {

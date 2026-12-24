@@ -458,22 +458,47 @@ static uint64_t g_total_frames;
 uint64_t pe2_frame_no(void) { return g_total_frames; }
 /* A steady frame rate hides single late frames, so each 5 second report also says how many took over 50 ms, and what
    the worst one spent its time on: making shaders and pipelines, uploading textures and buffers, waiting for the
-   GPU and screen, or encoding draws. "other" is the game's own code and its file reads. */
-static double g_last, g_worst; static int g_late; static uint32_t g_pipes; static double g_part[5];
+   GPU and screen, or encoding draws. "other" is the game's own code, and the part of it this thread spent in file
+   reads and in waits, sleeps and locks. "running" is the frame's time on a CPU: much less than the frame, with little
+   waiting, means the thread was kept off one. */
+static double g_last, g_worst; static int g_late; static uint32_t g_pipes, g_skips; static double g_part[5], g_file, g_idle, g_cpu;
 static void frame_time(device *d, double now) {
     double t = g_last ? now - g_last : 0; g_last = now;
     if (t > 0.05) g_late++;
-    if (t > g_worst) { g_worst = t; g_part[0] = d->t_shader; g_part[1] = d->t_pipe; g_part[2] = d->t_upload; g_part[3] = d->t_wait; g_part[4] = d->t_draw; }
-    g_pipes += d->n_pipe; d->n_pipe = 0; d->t_shader = d->t_pipe = d->t_upload = d->t_wait = d->t_draw = 0;
+    static double file0, idle0, cpu0; double file, idle, cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) / 1e9; pe2_thread_times(&file, &idle);
+    if (t > g_worst) { g_worst = t; g_part[0] = d->t_shader; g_part[1] = d->t_pipe; g_part[2] = d->t_upload; g_part[3] = d->t_wait; g_part[4] = d->t_draw; g_file = file - file0; g_idle = idle - idle0; g_cpu = cpu - cpu0; }
+    file0 = file; idle0 = idle; cpu0 = cpu;
+    g_pipes += d->n_pipe; g_skips += d->n_skip; d->n_pipe = d->n_skip = 0; d->t_shader = d->t_pipe = d->t_upload = d->t_wait = d->t_draw = 0;
 }
 static void frame_report(void) {
     double o = g_worst; for (int i = 0; i < 5; i++) o -= g_part[i];
-    fprintf(stderr, "d3d: %d late frames, %u new pipelines, worst %.0f ms: shaders %.0f, pipelines %.0f, uploads %.0f, waits %.0f, draws %.0f, other %.0f\n",
-            g_late, g_pipes, 1e3 * g_worst, 1e3 * g_part[0], 1e3 * g_part[1], 1e3 * g_part[2], 1e3 * g_part[3], 1e3 * g_part[4], 1e3 * o);
-    g_worst = 0; g_late = 0; g_pipes = 0;
+    fprintf(stderr, "d3d: %d late frames, %u new pipelines (%u draws left out meanwhile), worst %.0f ms: shaders %.0f, pipelines %.0f, uploads %.0f, waits %.0f, draws %.0f, other %.0f (files %.0f, idle %.0f); running %.0f\n",
+            g_late, g_pipes, g_skips, 1e3 * g_worst, 1e3 * g_part[0], 1e3 * g_part[1], 1e3 * g_part[2], 1e3 * g_part[3], 1e3 * g_part[4], 1e3 * o, 1e3 * g_file, 1e3 * g_idle, 1e3 * g_cpu);
+    g_worst = 0; g_late = 0; g_pipes = g_skips = 0;
 }
+#if TARGET_OS_IPHONE
+/* iOS refuses GPU work from an app in the background: the program waits at its next frame until it is back. */
+static dispatch_semaphore_t g_front; static _Atomic int g_away;
+static void watch_background(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_front = dispatch_semaphore_create(0); NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserverForName:@"UIApplicationDidEnterBackgroundNotification" object:nil queue:nil usingBlock:^(NSNotification *n) { g_away = 1; }];
+        [nc addObserverForName:@"UIApplicationWillEnterForegroundNotification" object:nil queue:nil usingBlock:^(NSNotification *n) { if (atomic_exchange(&g_away, 0)) dispatch_semaphore_signal(g_front); }];
+    });
+}
+static void wait_front(void) {
+    watch_background();
+    if (!g_away) return;
+    while (g_away) dispatch_semaphore_wait(g_front, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+    g_last = 0; g_t0 = 0; g_frames = 0; g_dev->draws = 0;            /* the time away is no frame */
+}
+#endif
 static uint32_t present(device *d) {
     @autoreleasepool {
+#if TARGET_OS_IPHONE
+        wait_front();
+#endif
         enc_end(d); cmd_begin(d);
         g_total_frames++;
         if (g_total_frames % 600 == 2 && getenv("PE2_LAYER_TRACE") && pe2_layer_trace) pe2_layer_trace(d->layer);   /* where the game's layer is */

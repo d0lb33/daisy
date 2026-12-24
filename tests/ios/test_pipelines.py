@@ -33,6 +33,11 @@ class PipelineCacheTest(unittest.TestCase):
             self.assertIn("compiled", self.play(root, "first"))
             self.assertIn("4 of 4 pipelines ready", self.play(root, "again"))
 
+    def test_new_pipelines_do_not_hold_up_the_game(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.play(root, "later")
+            self.assertIn("6 of 6 pipelines ready", self.play(root, "later-again"))
+
     def test_damaged_records_are_dropped(self):
         with tempfile.TemporaryDirectory() as root:
             self.play(root, "first")

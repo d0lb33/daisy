@@ -37,6 +37,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         assert(argc == 3);
         pe2_root = argv[1];
+        if (!strcmp(argv[2], "later-again")) { device *d = device_new(); d3d_warm_start(d); sleep(2); return 0; }
         int again = !strcmp(argv[2], "again");
         res *vs = shader(VS, sizeof VS / 4, 1), *tex = shader(PS_TEX, sizeof PS_TEX / 4, 2), *col = shader(PS_COL, sizeof PS_COL / 4, 3);
         elem el = {0, 0, 2, 0, 0, 0};                     /* float3 position */
@@ -46,7 +47,7 @@ int main(int argc, char **argv) {
 
         device *d = device_new();
         d3d_warm_start(d);
-        if (strcmp(argv[2], "first")) for (int i = 0; i < 500; i++) {        /* the background work ends with every record ready */
+        if (strcmp(argv[2], "first") && strcmp(argv[2], "later")) for (int i = 0; i < 500; i++) {        /* the background work ends with every record ready */
             int left = 0; pthread_mutex_lock(&g_warm_lock);
             for (NSData *q in g_warm_pipes) left += g_warm_pipes[q] == (id)[NSNull null];
             pthread_mutex_unlock(&g_warm_lock);
@@ -58,15 +59,34 @@ int main(int argc, char **argv) {
         /* it does not write PS_COL's colour: a variant supplies it */
         [shader_function(d, vs, &k.vk, col, name) release]; assert(strstr(name, "_v"));
 
-        k.ps = 2; assert(pipeline(d, &k, &el, 1, vs, tex));
-        k.ps = 3; assert(pipeline(d, &k, &el, 1, vs, col));
-        k.blend[1] = 5; assert(pipeline(d, &k, &el, 1, vs, col));    /* blending is off: the same pipeline */
-        k.blend[0] = 1; k.blend[2] = 6; k.blend[3] = 1; assert(pipeline(d, &k, &el, 1, vs, col));
+        k.ps = 2; assert(pipeline(d, &k, &el, 1, vs, tex, 0));
+        k.ps = 3; assert(pipeline(d, &k, &el, 1, vs, col, 0));
+        k.blend[1] = 5; assert(pipeline(d, &k, &el, 1, vs, col, 0));    /* blending is off: the same pipeline */
+        k.blend[0] = 1; k.blend[2] = 6; k.blend[3] = 1; assert(pipeline(d, &k, &el, 1, vs, col, 0));
         pkey f; memset(&f, 0, sizeof f);                  /* fixed function both ends */
         f.strides[0] = 12; f.rtfmt[0] = MTLPixelFormatBGRA8Unorm; f.blend[8] = 15;
         f.ff.attr_diffuse = f.ff.attr_specular = f.ff.attr_normal = -1; memset(f.ff.attr_tex, -1, 8);
-        assert(pipeline(d, &f, &el, 1, NULL, NULL));
+        assert(pipeline(d, &f, &el, 1, NULL, NULL, 0));
 
+        if (!strcmp(argv[2], "later")) {                 /* a new state: the draw is left out until it is ready, and made once */
+            k.blend[1] = 2; double t0 = CACurrentMediaTime(); int tries = 0;
+            assert(!pipeline(d, &k, &el, 1, vs, col, 1)); assert(d->n_pipe == 5 && d->n_skip == 1);
+            while (!pipeline(d, &k, &el, 1, vs, col, 1)) { assert(CACurrentMediaTime() - t0 < 20); tries++; usleep(200); }
+            assert(d->n_pipe == 5 && d->n_skip == 1 + (uint32_t)tries);
+            k.blend[1] = 3; assert(pipeline(d, &k, &el, 1, vs, col, 0) && d->n_pipe == 6);   /* one that cannot be left out is there at once */
+            struct stat st; assert(!stat(pipe_file(), &st) && st.st_size == 6 * (off_t)sizeof(pipe_rec));
+
+            res tex2 = {.kind = K_TEX}, surf = {.parent = &tex2}, once = {.kind = K_TEX}, onces = {.parent = &once}, zt = {.kind = K_TEX}, z = {.parent = &zt};
+            uint64_t f0 = 10; d->rt[0] = &surf; d->s.rs[7] = 1;
+            for (int i = 0; i < 3; i++) assert(!may_skip(d, &z, f0 + i));      /* not until it has been drawn for some frames */
+            assert(may_skip(d, &z, f0 + 3) && may_skip(d, &z, f0 + 3) && may_skip(d, &z, f0 + 5));
+            assert(!may_skip(d, 0, f0 + 5));                                    /* no depth: a full-screen step */
+            d->s.rs[7] = 0; assert(!may_skip(d, &z, f0 + 5)); d->s.rs[7] = 1;
+            d->rt[0] = &onces; assert(!may_skip(d, &z, f0 + 6)); d->rt[0] = &surf;      /* a picture made once */
+            assert(!may_skip(d, &onces, f0 + 6));                               /* a depth map made once, beside a target in use */
+            assert(!may_skip(d, &z, f0 + 60));                                  /* not used for a while */
+            puts("later ok"); return 0;
+        }
         if (strcmp(argv[2], "damaged")) assert(d->n_pipe == (again ? 0 : 4));
         struct stat st; assert(!stat(pipe_file(), &st) && st.st_size == 4 * (off_t)sizeof(pipe_rec));
         printf("%s: %u pipelines made while drawing\n", argv[2], d->n_pipe);

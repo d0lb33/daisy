@@ -1247,11 +1247,9 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
     for f in sorted(os.listdir(rt_dir)):
         if not f.endswith((".c", ".m")) or f in RUNTIME_SKIP:
             continue
-        flags = "-fno-objc-arc -w" if f in MRC_FILES else "-w"
+        flags = "-O2 -fno-objc-arc -w" if f in MRC_FILES else "-O2 -w"
         if f in ("d3d9_device.m", "d3d9_draw.m", "d3d9_shader.c", "d3d9_ff.c"):
-            flags += " -O2 -DDAISY_IOS_D3D9"
-        if f in ("dsound.c",):
-            flags += " -O2"
+            flags += " -DDAISY_IOS_D3D9"
         sources.append((os.path.join(rt_dir, f), flags))
     sources.append((os.path.join(rt_dir, "arm64", "glue.c"), "-O2 -w"))
     # A native DLL takes precedence over a lifted one in the loader. Avoid

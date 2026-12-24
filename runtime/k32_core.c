@@ -229,6 +229,12 @@ NATIVE(kernel32, InterlockedCompareExchange, 3) {
     int32_t exp = a[2]; atomic_compare_exchange_strong((_Atomic int32_t *)P(a[0]), &exp, (int32_t)a[1]); return (uint32_t)exp;
 }
 
+/* what a thread's time went on, for the frame report (d3d9_device.m) */
+static __thread double t_file, t_idle;
+static double secs(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
+void pe2_file_time(double t) { t_file += t; }
+void pe2_thread_times(double *file, double *idle) { *file = t_file; *idle = t_idle; }
+
 /* ---------------- critical sections: struct {DebugInfo, LockCount, RecursionCount, OwningThread, LockSemaphore, SpinCount} ---------------- */
 /* cs[4] (LockSemaphore) holds 0x80000000 | index of a native recursive mutex; deleted indices are reused */
 #define MAXCS (1u << 20)
@@ -265,7 +271,8 @@ NATIVE(kernel32, DeleteCriticalSection, 1) {
     return 0;
 }
 NATIVE(kernel32, EnterCriticalSection, 1) {
-    uint32_t *cs = P(a[0]); pthread_mutex_lock(cs_mutex(cs));
+    uint32_t *cs = P(a[0]); pthread_mutex_t *m = cs_mutex(cs);
+    if (pthread_mutex_trylock(m)) { double t0 = secs(); pthread_mutex_lock(m); t_idle += secs() - t0; }
     cs[3] = *teb32(TEB_TID); cs[2]++; cs[1]++; return 0;
 }
 NATIVE(kernel32, TryEnterCriticalSection, 1) {
@@ -278,24 +285,32 @@ NATIVE(kernel32, LeaveCriticalSection, 1) {
 
 /* ---------------- waitable objects ---------------- */
 typedef struct { int manual, signaled; int32_t count, max; uint32_t owner; int rec; uint32_t exitcode; pthread_t th;
-                 uint32_t start, param, suspended; uint8_t *teb; struct pe2_ts *ts; } wobj;
+                 uint32_t start, param, suspended; uint8_t *teb; struct pe2_ts *ts; _Atomic int prio; } wobj;
 static pthread_mutex_t g_wl = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_wc = PTHREAD_COND_INITIALIZER;
-static void wake(void) { pthread_cond_broadcast(&g_wc); }
+static void wake(void) { pthread_cond_broadcast(&g_wc); }        /* suspended threads and the collector */
+/* Each waiting thread has a condition of its own, so signalling an object wakes only the threads waiting for it. One
+   shared condition woke every waiter of the program for each event, and they all queued for g_wl. (g_wl held) */
+typedef struct waiter { struct waiter *next, **at; pthread_cond_t *c; uint32_t n; wobj *o[64]; } waiter;
+static waiter *g_waiters;
+static void wake_obj(wobj *o) {
+    for (waiter *w = g_waiters; w; w = w->next) for (uint32_t i = 0; i < w->n; i++) if (w->o[i] == o) { pthread_cond_signal(w->c); break; }
+}
+static void wake_all(void) { for (waiter *w = g_waiters; w; w = w->next) pthread_cond_signal(w->c); wake(); }
 #include "tstate.h"      /* pe2_ts: the collector's stop, by handshake (its own C selftest) */
 
 NATIVE(kernel32, CreateEventA, 4) { wobj *o = calloc(1, sizeof *o); o->manual = a[1]; o->signaled = a[2]; set_last_error(0); return h_new(H_EVENT, o); }
 NATIVE(kernel32, CreateEventW, 4) { wobj *o = calloc(1, sizeof *o); o->manual = a[1]; o->signaled = a[2]; set_last_error(0); return h_new(H_EVENT, o); }
-NATIVE(kernel32, SetEvent, 1) { wobj *o = h_get(a[0], H_EVENT); if (!o) return 0; pthread_mutex_lock(&g_wl); o->signaled = 1; wake(); pthread_mutex_unlock(&g_wl); return 1; }
+NATIVE(kernel32, SetEvent, 1) { wobj *o = h_get(a[0], H_EVENT); if (!o) return 0; pthread_mutex_lock(&g_wl); o->signaled = 1; wake_obj(o); pthread_mutex_unlock(&g_wl); return 1; }
 uint64_t pe2_set_event_native(uint32_t h) { uint32_t a[1] = {h}; return n_kernel32_SetEvent(a); }
 NATIVE(kernel32, ResetEvent, 1) { wobj *o = h_get(a[0], H_EVENT); if (!o) return 0; pthread_mutex_lock(&g_wl); o->signaled = 0; pthread_mutex_unlock(&g_wl); return 1; }
-NATIVE(kernel32, PulseEvent, 1) { wobj *o = h_get(a[0], H_EVENT); if (!o) return 0; pthread_mutex_lock(&g_wl); o->signaled = 1; wake(); pthread_mutex_unlock(&g_wl); return 1; }
+NATIVE(kernel32, PulseEvent, 1) { wobj *o = h_get(a[0], H_EVENT); if (!o) return 0; pthread_mutex_lock(&g_wl); o->signaled = 1; wake_obj(o); pthread_mutex_unlock(&g_wl); return 1; }
 NATIVE(kernel32, CreateSemaphoreA, 4) { wobj *o = calloc(1, sizeof *o); o->count = a[1]; o->max = a[2]; set_last_error(0); return h_new(H_SEM, o); }
 NATIVE(kernel32, ReleaseSemaphore, 3) {
     wobj *o = h_get(a[0], H_SEM); if (!o) return 0;
     pthread_mutex_lock(&g_wl);
     if (a[2]) *(uint32_t *)P(a[2]) = o->count;
     if (o->count + (int32_t)a[1] > o->max) { pthread_mutex_unlock(&g_wl); set_last_error(298); return 0; }
-    o->count += a[1]; wake(); pthread_mutex_unlock(&g_wl); return 1;
+    o->count += a[1]; wake_obj(o); pthread_mutex_unlock(&g_wl); return 1;
 }
 static uint32_t mutex_create(uint32_t initial) {
     wobj *o = calloc(1, sizeof *o);
@@ -308,7 +323,7 @@ NATIVE(kernel32, ReleaseMutex, 1) {
     wobj *o = h_get(a[0], H_MUTEX); if (!o) return 0;
     pthread_mutex_lock(&g_wl);
     if (o->owner != *teb32(TEB_TID)) { pthread_mutex_unlock(&g_wl); set_last_error(288); return 0; }
-    if (--o->rec == 0) { o->owner = 0; wake(); }
+    if (--o->rec == 0) { o->owner = 0; wake_obj(o); }
     pthread_mutex_unlock(&g_wl); return 1;
 }
 
@@ -323,21 +338,31 @@ static int try_take(uint32_t h, int consume) {
     default: return 1;
     }
 }
+static void prio_self(void);
 static uint32_t wait_many(uint32_t n, const uint32_t *hs, int all, uint32_t ms) {
+    static __thread pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+    if (n > 64) { set_last_error(87); return 0xffffffff; }           /* MAXIMUM_WAIT_OBJECTS */
+    prio_self();
+    waiter w; int listed = 0; uint32_t res = 0x102; double t0 = 0;
     struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
     uint64_t ns = (uint64_t)dl.tv_nsec + (uint64_t)(ms % 1000) * 1000000; dl.tv_sec += ms / 1000 + ns / 1000000000; dl.tv_nsec = ns % 1000000000;
     pthread_mutex_lock(&g_wl);
     for (;;) {
         if (all) {
             int ok = 1; for (uint32_t i = 0; i < n; i++) ok &= try_take(hs[i], 0);
-            if (ok) { for (uint32_t i = 0; i < n; i++) try_take(hs[i], 1); pthread_mutex_unlock(&g_wl); return 0; }
-        } else for (uint32_t i = 0; i < n; i++) if (try_take(hs[i], 1)) { pthread_mutex_unlock(&g_wl); return i; }
+            if (ok) { for (uint32_t i = 0; i < n; i++) try_take(hs[i], 1); res = 0; break; }
+        } else { uint32_t i = 0; while (i < n && !try_take(hs[i], 1)) i++; if (i < n) { res = i; break; } }
         if (ms == 0) break;
-        if (ms == 0xffffffff) pthread_cond_wait(&g_wc, &g_wl);
-        else if (pthread_cond_timedwait(&g_wc, &g_wl, &dl) == ETIMEDOUT) break;
+        if (!listed) {
+            listed = 1; t0 = secs(); w.c = &cond; w.n = n; for (uint32_t i = 0; i < n; i++) w.o[i] = h_get(hs[i], 0);
+            w.next = g_waiters; w.at = &g_waiters; if (w.next) w.next->at = &w.next; g_waiters = &w;
+        }
+        if (ms == 0xffffffff) pthread_cond_wait(&cond, &g_wl);
+        else if (pthread_cond_timedwait(&cond, &g_wl, &dl) == ETIMEDOUT) ms = 0;   /* one last look */
     }
+    if (listed) { *w.at = w.next; if (w.next) w.next->at = w.at; t_idle += secs() - t0; }
     pthread_mutex_unlock(&g_wl);
-    return 0x102;
+    return res;
 }
 NATIVE(kernel32, WaitForSingleObject, 2) {
     if (a[0] == 0xffffffff || a[0] == 0xfffffffe) { if (a[1]) usleep(a[1] == 0xffffffff ? 1000000 : a[1] * 1000); return 0x102; }
@@ -352,6 +377,16 @@ NATIVE(kernel32, WaitForSingleObject, 2) {
 NATIVE(kernel32, WaitForMultipleObjects, 4) { return wait_many(a[0], P(a[1]), a[2], a[3]); }
 
 /* ---------------- threads ---------------- */
+/* The program's priorities become macOS and iOS classes, which also decide how exactly a sleep ends. A thread can only
+   set its own, so another thread's takes effect when it starts or next waits. */
+static __thread wobj *t_self; static __thread int t_prio, t_applied;
+static void prio_apply(int p) {
+    t_applied = p;
+    if (p > 0) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    else if (p >= -1) pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 5 * p);
+    else pthread_set_qos_class_self_np(p <= -15 ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT, 0);
+}
+static void prio_self(void) { if (t_self && t_self->prio != t_applied) prio_apply(t_self->prio); }
 static pe2_ts *ts_adopt(pe2_ts *ts);
 static void *thread_main(void *arg) {
     wobj *o = arg;
@@ -361,12 +396,12 @@ static void *thread_main(void *arg) {
     pthread_mutex_lock(&g_wl);
     while (o->suspended) pthread_cond_wait(&g_wc, &g_wl);
     pthread_mutex_unlock(&g_wl);
+    t_self = o; prio_apply(o->prio);
     pe2_thread_attach(1);
     uint32_t r = (uint32_t)pe2_callback(o->start, &o->param, 1);
-    pthread_mutex_lock(&g_wl); o->exitcode = r; o->signaled = 1; wake(); pthread_mutex_unlock(&g_wl);
+    pthread_mutex_lock(&g_wl); o->exitcode = r; o->signaled = 1; wake_all(); pthread_mutex_unlock(&g_wl);
     return 0;
 }
-static __thread wobj *t_self;
 NATIVE(kernel32, CreateThread, 6) {
     wobj *o = calloc(1, sizeof *o);
     o->start = a[2]; o->param = a[3]; o->suspended = (a[4] & 4) != 0; o->exitcode = 259;
@@ -477,19 +512,30 @@ NATIVE(kernel32, ExitThread, 1) {
         wobj *o = h_type(h) == H_THREAD ? h_get(h, H_THREAD) : 0;
         if (o && o->teb == pe2_teb) { o->exitcode = a[0]; o->signaled = 1; }
     }
-    wake(); pthread_mutex_unlock(&g_wl);
+    wake_all(); pthread_mutex_unlock(&g_wl);
     pthread_exit(0);
 }
 NATIVE(kernel32, TerminateThread, 2) { fprintf(stderr, "pe2: TerminateThread not supported\n"); return 0; }
 NATIVE(kernel32, GetExitCodeThread, 2) { wobj *o = h_get(a[0], H_THREAD); if (!o) return 0; *(uint32_t *)P(a[1]) = o->signaled ? o->exitcode : 259; return 1; }
-NATIVE(kernel32, SetThreadPriority, 2) { return 1; }
-NATIVE(kernel32, GetThreadPriority, 1) { return 0; }
+NATIVE(kernel32, SetThreadPriority, 2) {
+    int p = (int32_t)a[1]; wobj *o = a[0] == 0xfffffffe ? 0 : h_get(a[0], H_THREAD);
+    if (p == 0x10000 || p == 0x20000) return 1;                      /* background mode begins or ends: no priority */
+    if (a[0] != 0xfffffffe && !o) { set_last_error(6); return 0; }
+    if (o) o->prio = p;
+    if (!o || o->teb == pe2_teb) { t_prio = p; if (t_self) t_self->prio = p; if (t_self || p) prio_apply(p); }   /* the first thread keeps its class at normal */
+    return 1;
+}
+NATIVE(kernel32, GetThreadPriority, 1) {
+    if (a[0] == 0xfffffffe) return (uint32_t)(t_self ? t_self->prio : t_prio);
+    wobj *o = h_get(a[0], H_THREAD); if (!o) { set_last_error(6); return 0x7fffffff; }
+    return (uint32_t)o->prio;
+}
 NATIVE(kernel32, GetCurrentThread, 0) { return 0xfffffffe; }
 NATIVE(kernel32, GetCurrentThreadId, 0) { return *teb32(TEB_TID); }
 NATIVE(kernel32, GetThreadId, 1) { if (a[0] == 0xfffffffeu) return *teb32(TEB_TID); wobj *o = h_get(a[0], H_THREAD); return o && o->teb ? ((uint32_t *)o->teb)[TEB_TID / 4] : 0; }
 NATIVE(kernel32, GetCurrentProcess, 0) { return 0xffffffff; }
 NATIVE(kernel32, GetCurrentProcessId, 0) { return (uint32_t)getpid(); }
-NATIVE(kernel32, Sleep, 1) { if (a[0] == 0) sched_yield(); else usleep(a[0] * 1000); return 0; }
+NATIVE(kernel32, Sleep, 1) { if (a[0] == 0) sched_yield(); else { double t0 = secs(); prio_self(); usleep(a[0] * 1000); t_idle += secs() - t0; } return 0; }
 /* APCs: a routine queued for this thread (ReadFileEx/WriteFileEx completions, QueueUserAPC on itself) runs when the
    thread next waits alertably, as on Windows. TrackMania Nations Forever reads its packs with ReadFileEx and waits in
    SleepEx; without these its completion never came and it logged "ReadAll failed" forever. */
@@ -979,7 +1025,7 @@ static void *mmt_main(void *x) {
         next += (uint64_t)(t->delay ? t->delay : 1) * 1000000ull;
         for (uint64_t now; !t->stop && (now = mono_ns()) < next; ) { struct timespec d = {0, (long)(next - now)}; if (d.tv_nsec > 999999999) { d.tv_sec = d.tv_nsec / 1000000000; d.tv_nsec %= 1000000000; } nanosleep(&d, 0); }
         if (t->stop) break;
-        if (t->flags & 0x30) { wobj *o = h_get(t->fn, H_EVENT); if (o) { pthread_mutex_lock(&g_wl); o->signaled = 1; wake(); pthread_mutex_unlock(&g_wl); } }
+        if (t->flags & 0x30) { wobj *o = h_get(t->fn, H_EVENT); if (o) { pthread_mutex_lock(&g_wl); o->signaled = 1; wake_obj(o); pthread_mutex_unlock(&g_wl); } }
         else { uint32_t ar[5] = {t->id, 0, t->user, 0, 0}; pe2_callback(t->fn, ar, 5); }
     } while ((t->flags & 1) && !t->stop);
     return 0;   /* the record stays on the list: timeKillEvent may still name it */

@@ -173,4 +173,6 @@ uint32_t h_new(int type, void *obj);
 void    *h_get(uint32_t h, int type);
 int      h_type(uint32_t h);
 int      h_close(uint32_t h);
+void     pe2_thread_times(double *file, double *idle);   /* seconds this thread has spent in file reads, and in waits, sleeps and locks */
+void     pe2_file_time(double t);
 #endif

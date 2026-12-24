@@ -206,7 +206,7 @@ static id<MTLFunction> compile_msl(id<MTLDevice> dev, NSString *key, NSString *e
     return fn;
 }
 
-/* Pipelines met on earlier runs. A pipeline is made on its first draw, which holds up that frame, and which states a
+/* Pipelines met on earlier runs. A pipeline is first made when a draw needs it (make_later), and which states a
    game combines is only known by playing it. Each one made is appended to <root>/pipelines.cache as a pdesc, and the
    next launch makes them all again on background threads, ahead of the draws that need them. Shaders are named, not
    stored: they come from the library, or from the recipe learn() kept when the library lacked them. */
@@ -214,7 +214,7 @@ typedef struct { uint32_t magic, size; uint64_t sum; pdesc d; } pipe_rec;
 #define PIPE_MAGIC 0x31504344u
 #define PIPE_MAX 8192              /* bounds the file and what a launch prepares */
 static pthread_mutex_t g_warm_lock = PTHREAD_MUTEX_INITIALIZER;   /* guards the two dictionaries */
-static NSMutableDictionary *g_warm_pipes, *g_warm_fns;            /* pdesc -> pipeline or NSNull (recorded, not ready); name -> function */
+static NSMutableDictionary *g_warm_pipes, *g_warm_fns, *g_making;   /* pdesc -> pipeline or NSNull (recorded, not ready); name -> function; pdesc being made now, or that failed */
 static MTLRenderPipelineDescriptor *pipe_descriptor(const pdesc *k, id<MTLFunction> vf, id<MTLFunction> pf);
 static id<MTLFunction> warmed_function(NSString *name) {
     pthread_mutex_lock(&g_warm_lock); id<MTLFunction> f = [g_warm_fns[name] retain]; pthread_mutex_unlock(&g_warm_lock); return f;
@@ -248,7 +248,7 @@ static const char *pipe_file(void) {
 void d3d_warm_start(device *d) {
     if (g_warm_pipes) return;
     load_library(d);
-    g_warm_pipes = [NSMutableDictionary new]; g_warm_fns = [NSMutableDictionary new];
+    g_warm_pipes = [NSMutableDictionary new]; g_warm_fns = [NSMutableDictionary new]; g_making = [NSMutableDictionary new];
     if (!pipe_file()) return;
     NSString *path = [NSString stringWithUTF8String:pipe_file()];
     NSMutableArray *todo = [NSMutableArray new];
@@ -297,6 +297,36 @@ static void remember_pipeline(NSData *key, id<MTLRenderPipelineState> p) {
     pipe_rec r; memset(&r, 0, sizeof r); r.magic = PIPE_MAGIC; r.size = sizeof(pdesc); memcpy(&r.d, key.bytes, sizeof(pdesc)); r.sum = fnv64(&r.d, sizeof(pdesc));
     int fd = open(pipe_file(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (fd >= 0) { (void)!write(fd, &r, sizeof r); close(fd); }
+}
+/* Make a pipeline away from the game's thread. Three queues: more would take the fast cores the game runs on.
+   Returns 1 when this call started it, 0 when it was under way. */
+static int make_later(device *d, NSData *key, id<MTLFunction> vf, id<MTLFunction> pf) {
+    static dispatch_queue_t q[3]; static unsigned turn;
+    if (!q[0]) for (int i = 0; i < 3; i++) q[i] = dispatch_queue_create("daisy.pipelines", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    pthread_mutex_lock(&g_warm_lock); int known = g_making[key] != nil; if (!known) g_making[key] = @1; pthread_mutex_unlock(&g_warm_lock);
+    if (known) return 0;
+    id<MTLDevice> dev = d->dev; MTLRenderPipelineDescriptor *pd = pipe_descriptor(key.bytes, vf, pf);
+    dispatch_async(q[turn++ % 3], ^{ @autoreleasepool {
+        NSError *e = nil; id<MTLRenderPipelineState> p = warmed_pipeline(key) ? nil : [dev newRenderPipelineStateWithDescriptor:pd error:&e];
+        if (p) { remember_pipeline(key, p); [p release]; }
+        else if (e) { static _Atomic int shown; if (shown++ < 6) fprintf(stderr, "d3d: pipeline failed: %s\n", e.localizedDescription.UTF8String); return; }   /* stays in g_making: not tried again */
+        pthread_mutex_lock(&g_warm_lock); [g_making removeObjectForKey:key]; pthread_mutex_unlock(&g_warm_lock);
+    } });
+    return 1;
+}
+/* May this draw be left out while its pipeline is made? Then an object appears a moment late and the game never stops
+   for it. Only depth-tested drawing into targets that are drawn again every frame or two: a picture made once (a
+   cached reflection, a static shadow map) would stay wrong, and a full-screen step left out would blank the frame. */
+static int drawn_often(res *surf, uint64_t frame) {
+    res *t = surf->parent ? surf->parent : surf;
+    if (t->drawn != frame) { t->drawn_run = t->drawn && frame - t->drawn <= 2 ? t->drawn_run + 1 : 0; t->drawn = frame; }
+    return t->drawn_run >= 3;
+}
+static int may_skip(device *d, res *ds, uint64_t frame) {
+    int often = 1;                              /* every target is counted, whatever the first one says */
+    for (int i = 0; i < 4; i++) if (d->rt[i]) often &= drawn_often(d->rt[i], frame);
+    if (ds) often &= drawn_often(ds, frame);
+    return often && ds && d->s.rs[7];
 }
 #endif
 static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0, res *ps_for_link, char *name) {
@@ -425,7 +455,9 @@ static MTLRenderPipelineDescriptor *pipe_descriptor(const pdesc *k, id<MTLFuncti
     if (k->blend[9]) pd.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
     return pd;
 }
-static id<MTLRenderPipelineState> make_pipeline(device *d, const pkey *k, NSData *key, const elem *el, int nel, res *vs, res *ps) {
+/* *later: in, whether the draw can be left out; out, whether it has to be because the pipeline is not ready */
+static id<MTLRenderPipelineState> make_pipeline(device *d, const pkey *k, NSData *key, const elem *el, int nel, res *vs, res *ps, int *later) {
+    int can = *later; *later = 0; (void)can;
     pdesc q; memset(&q, 0, sizeof q);
     double t0 = CACurrentMediaTime();
     id<MTLFunction> vf = vs ? shader_function(d, vs, &k->vk, ps, q.vs) : nil, pf = ps ? shader_function(d, ps, &k->pk, 0, q.ps) : nil;
@@ -472,6 +504,10 @@ static id<MTLRenderPipelineState> make_pipeline(device *d, const pkey *k, NSData
 #ifdef DAISY_IOS_D3D9
     NSData *desc = [NSData dataWithBytes:&q length:sizeof q];
     p = [warmed_pipeline(desc) retain];
+    if (!p && can && g_making) {
+        d->n_pipe += make_later(d, desc, vf, pf); *later = 1; [vf release]; [pf release];
+        return nil;
+    }
     if (!p) {
 #endif
         p = [d->dev newRenderPipelineStateWithDescriptor:pipe_descriptor(&q, vf, pf) error:&e];
@@ -484,16 +520,17 @@ static id<MTLRenderPipelineState> make_pipeline(device *d, const pkey *k, NSData
     if (!p) { static int shown; if (shown++ < 6) fprintf(stderr, "d3d: pipeline failed (vs %u ps %u): %s\n", vs ? vs->sh_id : 0, ps ? ps->sh_id : 0, e.localizedDescription.UTF8String); }
     return p;
 }
-static id<MTLRenderPipelineState> pipeline_slow(device *d, pkey *k, const elem *el, int nel, res *vs, res *ps) {
+static id<MTLRenderPipelineState> pipeline_slow(device *d, pkey *k, const elem *el, int nel, res *vs, res *ps, int later) {
     NSData *key = pipeline_key(k, el, nel, ps);
     id<MTLRenderPipelineState> p = d->pipes[key];
     if (p) return (id)p == (id)[NSNull null] ? nil : p;
-    p = make_pipeline(d, k, key, el, nel, vs, ps);
+    p = make_pipeline(d, k, key, el, nel, vs, ps, &later);
+    if (later) { d->n_skip++; return nil; }
     d->pipes[key] = p ? (id)p : (id)[NSNull null]; [p release];
     return p;
 }
 /* Thousands of draws a frame reuse a few hundred states: find those by the raw state, without building a key object. */
-static id<MTLRenderPipelineState> pipeline(device *d, pkey *k, const elem *el, int nel, res *vs, res *ps) {
+static id<MTLRenderPipelineState> pipeline(device *d, pkey *k, const elem *el, int nel, res *vs, res *ps, int later) {
     enum { N = 1024 };
     static struct { pkey k; id<MTLRenderPipelineState> p; } *seen; static device *owner;
     if (owner != d) { free(seen); seen = calloc(N, sizeof *seen); owner = d; }   /* shader ids start again with a device */
@@ -502,7 +539,7 @@ static id<MTLRenderPipelineState> pipeline(device *d, pkey *k, const elem *el, i
     for (size_t i = 0; i < sizeof *k / 4; i++) h = (h ^ w[i]) * 0x9e3779b97f4a7c15ull, h ^= h >> 32;
     uint32_t at = h & (N - 1);
     if (seen && seen[at].p && !memcmp(&seen[at].k, k, sizeof *k)) return seen[at].p;
-    id<MTLRenderPipelineState> p = pipeline_slow(d, k, el, nel, vs, ps);
+    id<MTLRenderPipelineState> p = pipeline_slow(d, k, el, nel, vs, ps, later);
     if (p && seen) { seen[at].k = *k; seen[at].p = p; }                        /* d->pipes keeps it */
     return p;
 }
@@ -710,7 +747,11 @@ static uint32_t draw_one(device *d, uint32_t prim, uint32_t count, int indexed, 
     k.blend[9] = points;
     @autoreleasepool {
         begin_pass(d);
-        id<MTLRenderPipelineState> p = pipeline(d, &k, el, nel, vs, ps);
+        int later = 0;
+#ifdef DAISY_IOS_D3D9
+        later = may_skip(d, dsr, pe2_frame_no() + 1);
+#endif
+        id<MTLRenderPipelineState> p = pipeline(d, &k, el, nel, vs, ps, later);
         if (trd) fprintf(stderr, "d3d: draw prim %u count %u fvf %#x vs %u ps %u pipeline %s rt %ux%u\n", prim, count, s->fvf, k.vs, k.ps, p ? "ok" : "NONE", d->rt[0] ? d->rt[0]->w : 0, d->rt[0] ? d->rt[0]->h : 0);
         if (!p) return D3D_OK;
         id<MTLRenderCommandEncoder> e = d->enc;

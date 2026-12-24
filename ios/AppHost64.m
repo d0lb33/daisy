@@ -222,6 +222,7 @@ static void *guest64ThreadMain(void *arg) {
         pthread_attr_t at;
         pthread_attr_init(&at);
         pthread_attr_setstacksize(&at, 8 << 20);
+        pthread_attr_set_qos_class_np(&at, QOS_CLASS_USER_INTERACTIVE, 0);   // its frames are what the player sees
         pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
         pthread_create(&t, &at, guest64ThreadMain, NULL);
         pthread_attr_destroy(&at);

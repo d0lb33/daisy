@@ -34,6 +34,7 @@ struct res {
     uint32_t *code; uint32_t ncode; shader_info_t info; uint32_t sh_id;
     uint32_t qtype; uint64_t qsubmit; uint32_t qissued;
     void *sb;
+    uint64_t drawn; uint32_t drawn_run;   /* a target: the last frame drawn into, and for how many frames running */
 };
 static inline res *R(uint32_t obj) { if (!obj) return 0; uint64_t p; memcpy(&p, (uint32_t *)P(obj) + CO_RES, 8); return (res *)(uintptr_t)p; }
 
@@ -90,7 +91,7 @@ typedef struct {
     backing *free_bk;
     uint32_t swap;
     uint64_t draws;
-    uint32_t n_pipe; double t_shader, t_pipe, t_upload, t_wait, t_draw;   /* what held up the game's thread since the last report */
+    uint32_t n_pipe, n_skip; double t_shader, t_pipe, t_upload, t_wait, t_draw;   /* what held up the game's thread since the last report */
 } device;
 extern device *g_dev;
 

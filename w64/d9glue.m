@@ -79,6 +79,7 @@ uint32_t d9_lo32(const void *p) {
 char *lo_strdup(const char *s) { size_t n = strlen(s) + 1; return memcpy(lo_alloc((uint32_t)n, 1), s, n); }
 gp pages_alloc(uint32_t size) { void *m = mmap(0, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); return m == MAP_FAILED ? 0 : (gp)(uintptr_t)m; }
 void pages_free(gp addr, uint32_t size) { if (addr) munmap((void *)(uintptr_t)addr, size); }
+void pe2_thread_times(double *file, double *idle) { *file = *idle = 0; }   /* the frame report: not counted in a 64-bit program */
 
 uint32_t com_vtable(const char *iface, const char *const *methods, uint32_t n) {
     char dll[96]; snprintf(dll, sizeof dll, "%s.dll", iface);

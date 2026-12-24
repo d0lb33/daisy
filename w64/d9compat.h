@@ -47,6 +47,7 @@ void    *lo_alloc(uint32_t size, int zero);       /* below 4 GB: objects and vta
 #define  SH_ALLOC(n) calloc(1, (n))               /* lock memory: anywhere */
 gp       pages_alloc(uint32_t size);
 void     pages_free(gp addr, uint32_t size);
+void     pe2_thread_times(double *file, double *idle);
 char    *lo_strdup(const char *s);
 uint32_t com_vtable(const char *iface, const char *const *methods, uint32_t n);
 void    *com_new(uint32_t vtbl, uint32_t size);

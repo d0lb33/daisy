@@ -1,4 +1,5 @@
 /* kernel32: files, directories, find, console. */
+#include <time.h>
 #include "pe2.h"
 #include <dirent.h>
 #include <errno.h>
@@ -149,7 +150,9 @@ static uint64_t file_rw(const uint32_t *a, int wr) {
     fobj *f = h_get(a[0], H_FILE); if (!f) { set_last_error(6); return 0; }
     uint32_t *ov = a[4] ? P(a[4]) : 0;
     int64_t at = ov ? ((int64_t)ov[3] << 32 | ov[2]) : -1;
-    int64_t n = rw_all(f->fd, P(a[1]), a[2], at, wr);
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    int64_t n = rw_all(f->fd, P(a[1]), a[2], at, wr); int err = errno;
+    pe2_file_time((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e9); errno = err;
     if (n < 0) { host_errno_to_win(); if (ov) ov[0] = 0xc0000185; return 0; }
     if (a[3]) *(uint32_t *)P(a[3]) = (uint32_t)n;
     if (ov) {
