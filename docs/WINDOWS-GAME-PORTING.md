@@ -183,6 +183,10 @@ tests/d3d8/build.sh "$work/D8Test"
 
 Use the sandboxed wrapper and shader helper described above with the staged test directory as `data`. A passing run prints `D3D8 center ff8000 corner 204080` and exits successfully after presenting. This covers device creation, a fixed-function triangle and back-buffer readback. Games that assemble shaders with D3DX or use other device features need separate testing.
 
+If video playback works but the first 3D scene fails during shader creation, check whether the bridge loads D3DX dynamically. Stage the matching x86 DirectX redistributables from the game installation in the private copy before conversion. For example, check for both `d3dx9_43.dll` and `D3DCompiler_43.dll` when the bridge requests version 43. Verify the converted module list and test the first 3D scene.
+
+For a PE32 menu that draws but ignores input, use `PE2_INPUTLOG=1` during a short sandboxed test. Check device enumeration, requested data layouts and acquisition. Test a press and release and then a second menu transition. A program can use buffered DirectInput with a preview followed by a one-event read. The two calls must see the same event. Turn off input logging before ordinary play.
+
 ### Render in Retina pixels on a Mac
 
 For a PE32+ game built with `tools/daisy64.py`, add `--retina` and select the desired resolution in the game. The option enables the Mac app's high-resolution mode and sets `W64_RETINA=1` in its launch environment. When repackaging, preserve both `NSHighResolutionCapable` and the `LSEnvironment` entries before signing. When testing the bare binary, set `W64_RETINA=1` yourself.
@@ -387,7 +391,8 @@ tests/ios/touch_ui.sh "$sid"  # booted ARM64 simulator
 # Mac regressions need clang, lld-link and llvm-dlltool on PATH.
 export PYTHON="$py"
 "$py" -I -B tests/pe32/jump.py
-for check in tls work cvtpi mkdir wait clock; do tests/pe32/"$check".sh; done
+"$py" -I -B tests/pe32/switch_stride.py
+for check in tls work cvtpi mkdir wait clock dinput_com dsound_com; do tests/pe32/"$check".sh; done
 ```
 
 Promote fixes into the shared translator, host, renderer or build tools when they follow an API contract or hardware capability. Keep scene names, DLL sets, saves, account data, artwork and visual quality choices in the private port directory. Regenerate from scratch with an unrelated fixture before treating a project-local change as reusable.
