@@ -80,7 +80,12 @@ int w64_codegen(uint64_t addr, uint64_t n, uint32_t prot, const char *call, uint
     if (!(prot & 0xf0)) return 0;                                      /* PAGE_EXECUTE* only */
     if (addr && w64_mod_at(addr) && w64_mod_at(addr + (n ? n - 1 : 0)) == w64_mod_at(addr)) return 0;
     const w64_mod *m = w64_mod_at(ret);
-    int g = gen_of(m);
+    /* Modules are static for the life of the process. A probe loop can
+       request thousands of addresses from the same module. Scan once. */
+    static _Thread_local const w64_mod *last;
+    static _Thread_local int cached;
+    if (m && last != m) { cached = gen_of(m); last = m; }
+    int g = m ? cached : -1;
     if (g < 0 || GEN[g].fallback) {
         static int told; if (told++ < 4) fprintf(stderr, "w64: %s (%s) asked for %s memory outside every library with %s: refused, it goes on without it\n",
                                                  g >= 0 ? GEN[g].name : "code no generator explains", m ? m->name : "?", (prot & 0xcc) ? "writable executable" : "executable", call);

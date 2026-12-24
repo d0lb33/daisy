@@ -228,7 +228,7 @@ NO(winhttp, WinHttpWriteData, 12029, 0)
 NO(winhttp, WinHttpSetOption, 12029, 0)
 NO(winhttp, WinHttpAddRequestHeaders, 12029, 0)
 NO(winhttp, WinHttpSetTimeouts, 12029, 0)
-NO(KERNEL32, TerminateThread, 5, 0) NO(KERNEL32, SuspendThread, 5, 0xffffffff)
+NO(KERNEL32, TerminateThread, 5, 0)
 K(lstrcpyA, char *, char *d, const char *s) { return strcpy(d, s); }
 K(lstrcatA, char *, char *d, const char *s) { return strcat(d, s); }
 K(lstrcmpA, int, const char *a, const char *b) { return strcmp(a, b); }

@@ -227,6 +227,9 @@ static void to_ctx(const cpu_t *c, uint8_t *x, uint64_t rip, uint64_t rsp) {
     *(uint16_t *)(x + 0x100) = c->fcw; *(uint32_t *)(x + 0x100 + 24) = c->mxcsr;
     memcpy(x + 0x1a0, c->x, 256);
 }
+void a64_thread_context(const cpu_t *c, uint8_t *x) {
+    to_ctx(c, x, c->eip, c->r[4]);
+}
 static void from_ctx(cpu_t *c, const uint8_t *x) {
     for (int k = 0; k < 16; k++) c->r[k] = CTX_REG(x, k);
     c->eip = CTX_RIP(x); c->mxcsr = *(const uint32_t *)(x + 0x34);

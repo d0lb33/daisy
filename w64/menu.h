@@ -134,7 +134,37 @@ static NSString *mtitle(const uint16_t *s, NSString **key, NSUInteger *mods) { *
 static NSImage *mimg(gobj *b) { if ((uint64_t)b < 0x10000 || b->kind != 1) return nil; int w = b->w, h = abs(b->h); NSBitmapImageRep *r = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:0 pixelsWide:w pixelsHigh:h bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:w * 4 bitsPerPixel:32]; uint8_t *d = r.bitmapData; for (int i = 0; i < w * h; i++) { uint32_t v = w64_pixel(b, i % w, i / w); d[4*i] = v >> 16; d[4*i+1] = v >> 8; d[4*i+2] = v; d[4*i+3] = v >> 24; } NSImage *im = [[NSImage alloc] initWithSize:NSMakeSize(w, h)]; [im addRepresentation:r]; return im; }
 static void mbuild(W64Menu *n, hm *m, w64win *w, W64Pick *pk) { [n removeAllItems]; for (int k = 0; k < m->n; k++) { hmi *x = &m->i[k]; if (x->ty & 0x800) { [n addItem:[NSMenuItem separatorItem]]; continue; } NSString *key; NSUInteger md; uint16_t tmp[256]; NSString *t = mtitle(x->s, &key, &md); NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:t action:x->sub ? nil : @selector(choose:) keyEquivalent:key]; it.keyEquivalentModifierMask = md; it.target = n; it.tag = x->id; it.enabled = !(x->st & 3); it.state = x->st & 8 ? NSControlStateValueOn : NSControlStateValueOff; if (x->bm) it.image = mimg(x->bm); if (x->sub) { W64Menu *s = [[W64Menu alloc] initWithTitle:t]; s.autoenablesItems = NO; s->m = x->sub; s->w = w; s->pk = pk; s->ix = k; s.delegate = s; it.submenu = s; } [n addItem:it]; } }
 static w64win *g_barw;
-static void showbar(w64win *w) { if (!W(w)) return; while (W(w->owner) && !w->menu) w = w->owner; if (!M(w->menu)) return; g_barw = w; W64Menu *bar = [[W64Menu alloc] initWithTitle:@""]; bar.autoenablesItems = NO; bar->m = w->menu; bar->w = w; bar->pk = 0; mbuild(bar, w->menu, w, 0); NSMenuItem *app = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""]; NSMenu *am = [[NSMenu alloc] initWithTitle:@""]; [am addItemWithTitle:@"Hide" action:@selector(hide:) keyEquivalent:@"h"]; [am addItem:[NSMenuItem separatorItem]]; NSMenuItem *q = [am addItemWithTitle:@"Quit" action:@selector(quitw:) keyEquivalent:@"q"]; q.target = w->win.delegate; app.submenu = am; [bar insertItem:app atIndex:0]; [NSApp setMainMenu:bar]; }
+/* Games often have no HMENU. The Mac app menu still owns Command-Q and
+   Command-H. Never replace an embedding application's menu for a plug-in. */
+static void showbar(w64win *w) {
+    if (!W(w)) return;
+    while (W(w->owner) && !w->menu) w = w->owner;
+    hm *menu = M(w->menu);
+    if (!menu && w64_plugin_mode) return;
+    g_barw = menu ? w : NULL;
+    NSMenu *bar;
+    if (menu) {
+        W64Menu *items = [[W64Menu alloc] initWithTitle:@""];
+        items.autoenablesItems = NO;
+        items->m = menu; items->w = w; items->pk = 0;
+        mbuild(items, menu, w, 0);
+        bar = items;
+    } else {
+        bar = [[NSMenu alloc] initWithTitle:@""];
+    }
+    NSMenuItem *app = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
+    NSMenu *am = [[NSMenu alloc] initWithTitle:@""];
+    [am addItemWithTitle:@"Hide" action:@selector(hide:) keyEquivalent:@"h"];
+    [am addItem:[NSMenuItem separatorItem]];
+    NSString *name = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?:
+                     [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: NSProcessInfo.processInfo.processName;
+    NSMenuItem *q = [am addItemWithTitle:[@"Quit " stringByAppendingString:name] action:@selector(quitw:) keyEquivalent:@"q"];
+    q.target = w->win.delegate;
+    app.submenu = am;
+    [bar insertItem:app atIndex:0];
+    [NSApp setMainMenu:bar];
+    [am release]; [app release]; [bar release];
+}
 static int g_mdirty; static void mdirty(void) { g_mdirty = 1; }
 void w64_menu_idle(void) { if (g_mdirty && W(g_barw)) { g_mdirty = 0; w64win *w = g_barw; dispatch_async(dispatch_get_main_queue(), ^{ if (W(w) && w->menu && [NSApp mainMenu]) { NSMenu *b = [NSApp mainMenu]; hm *m = w->menu; if (b.numberOfItems - 1 != m->n) showbar(w); else for (int k = 0; k < m->n; k++) { NSString *key; NSUInteger md; NSString *t = mtitle(m->i[k].s, &key, &md); NSMenuItem *it = [b itemAtIndex:k + 1]; it.enabled = !(m->i[k].st & 3); if (![it.title isEqual:t]) { it.title = t; it.submenu.title = t; } if (it.submenu) ((W64Menu *)it.submenu)->m = m->i[k].sub; } } }); } }
 static void setmenu(w64win *w, hm *m) { w->menu = m; if (m) m->w = w; on_main(^{ if (w->win && w->win.isKeyWindow) showbar(w); }); }
@@ -142,7 +172,7 @@ U(SetMenu, int, void *h, void *m) { w64win *w = W(h); if (!w) return 0; setmenu(
 U(GetMenu, void *, void *h) { w64win *w = W(h); return w ? w->parent ? (void *)w->id : w->menu : 0; }
 U(DrawMenuBar, int, void *h) { g_mdirty = 1; w64_menu_idle(); return 1; }
 static void minit(w64win *w, hm *m, int ix) { wsend(w, 0x117, (uint64_t)m, ix); for (int k = 0; k < m->n; k++) if (m->i[k].sub) minit(w, m->i[k].sub, k); }
-static int track(void *h, uint32_t f, int x, int y, void *wh) { hm *m = M(h); w64win *w = W(wh); if (!m || !w) return 0; wsend(w, 0x211, 1, 0); minit(w, m, 0); w64_surface_flush(); __block int r = 0; double H = w64_screen().height; on_main(^{ @autoreleasepool { W64Pick *p = [W64Pick new]; W64Menu *n = [[W64Menu alloc] initWithTitle:@""]; n.autoenablesItems = NO; n->m = m; n->w = w; n->pk = p; n.delegate = n; mbuild(n, m, w, p); [n popUpMenuPositioningItem:nil atLocation:NSMakePoint(x, H - y) inView:nil]; r = p->pk; } }); if (!W(w)) return 0; wsend(w, 0x212, 1, 0); if (f & 0x100) return r; if (r) post(w, 0x111, (uint16_t)r, 0); return r != 0; }
+static int track(void *h, uint32_t f, int x, int y, void *wh) { hm *m = M(h); w64win *w = W(wh); if (!m || !w) return 0; wsend(w, 0x211, 1, 0); minit(w, m, 0); w64_surface_flush(); __block int r = 0; double H = w64_screen().height; on_main(^{ @autoreleasepool { W64Pick *p = [W64Pick new]; W64Menu *n = [[W64Menu alloc] initWithTitle:@""]; n.autoenablesItems = NO; n->m = m; n->w = w; n->pk = p; n.delegate = n; mbuild(n, m, w, p); [n popUpMenuPositioningItem:nil atLocation:w64_host_point(x, H - y) inView:nil]; r = p->pk; } }); if (!W(w)) return 0; wsend(w, 0x212, 1, 0); if (f & 0x100) return r; if (r) post(w, 0x111, (uint16_t)r, 0); return r != 0; }
 #endif
 U(TrackPopupMenu, int, void *m, uint32_t f, int x, int y, int z, void *w, void *r) { return track(m, f, x, y, w); }
 U(TrackPopupMenuEx, int, void *m, uint32_t f, int x, int y, void *w, void *r) { return track(m, f, x, y, w); }
@@ -386,7 +416,7 @@ static NSString *winpath(NSString *u) { const char *r = getenv("W64_ROOT"); if (
 static NSURL *macdir(const uint16_t *s) { char b[1024], p[1024]; int w64_wide(const uint16_t *, char *, int), w64_hpath(const char *, char *, int); return s && *s && w64_wide(s, b, 1024) && w64_hpath(b, p, 1024) ? [NSURL fileURLWithPath:[NSString stringWithUTF8String:p]] : nil; }
 static NSArray *filepanel(int save, int multi, int folder, NSString *title, NSURL *dir, NSString *name) { (void)save; (void)multi; (void)folder; (void)title; (void)dir; (void)name; return nil; }
 #else
-U(GetMessagePos, uint32_t, void) { if (g_tcur_on) return (uint32_t)(uint16_t)g_tcur[1] << 16 | (uint16_t)g_tcur[0]; NSPoint m = [NSEvent mouseLocation]; return ((uint32_t)(uint16_t)(w64_screen().height - m.y)) << 16 | (uint16_t)m.x; }
+U(GetMessagePos, uint32_t, void) { if (g_tcur_on) return (uint32_t)(uint16_t)g_tcur[1] << 16 | (uint16_t)g_tcur[0]; NSPoint m = w64_guest_point([NSEvent mouseLocation]); return ((uint32_t)(uint16_t)(w64_screen().height - m.y)) << 16 | (uint16_t)m.x; }
 U(CloseWindow, int, void *h) { return w_user32_ShowWindow(h, 6); } U(OpenIcon, int, void *h) { return w_user32_ShowWindow(h, 9); } U(GetShellWindow, void *, void) { return 0; } U(IsMenuChar, int, void) { return 0; } U(DragDetect, int, void *w, uint64_t p) { return 0; } U(GetKeyNameTextW, int, int l, uint16_t *o, int n) { uint32_t sc = l >> 16 & 255; int v = 0; for (int i = 0; i < 128; i++) if ((km[i][1] & 0xff) == sc) v = km[i][0]; if (n > 1 && v > 32 && v < 127) { o[0] = v; o[1] = 0; return 1; } if (n) o[0] = 0; return 0; }
 W64(comdlg32, ChooseColorW, int, uint8_t *p) { __block int ok = 0; __block uint32_t c = I32(p, 24); on_main(^{ NSColorPanel *cp = [NSColorPanel sharedColorPanel]; cp.color = [NSColor colorWithDeviceRed:(c & 255) / 255. green:(c >> 8 & 255) / 255. blue:(c >> 16 & 255) / 255. alpha:1]; NSAlert *al = [NSAlert new]; al.messageText = @"Pick a color"; [al addButtonWithTitle:@"OK"]; [al addButtonWithTitle:@"Cancel"]; NSColorWell *cw = [[NSColorWell alloc] initWithFrame:NSMakeRect(0, 0, 120, 32)]; cw.color = cp.color; al.accessoryView = cw; if ([al runModal] == NSAlertFirstButtonReturn) { NSColor *q = [cw.color colorUsingColorSpace:[NSColorSpace deviceRGBColorSpace]]; c = (uint32_t)lround(q.redComponent * 255) | (uint32_t)lround(q.greenComponent * 255) << 8 | (uint32_t)lround(q.blueComponent * 255) << 16; ok = 1; } [cp orderOut:nil]; }); if (ok) I32(p, 24) = c; return ok; }
 W64(comdlg32, PrintDlgW, int, void *p) { return 0; } W64(comdlg32, PrintDlgExW, uint32_t, void *p) { return 0x80004001u; } W64(comdlg32, PageSetupDlgW, int, void *p) { return 0; } W64(comdlg32, CommDlgExtendedError, uint32_t, void) { return 0; } W64(comdlg32, ChooseFontW, int, void *p) { return 0; }

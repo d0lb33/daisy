@@ -165,11 +165,59 @@ For PE32+ review `tools/daisy64.py` and [the Mac 64-bit notes](MAC64.md). Its ar
 
 **Mac checkpoint** — reach a menu, load into an interactive scene, move the character or camera, play a movie, verify sound with your ears, change a preference, and check a save after a cold relaunch. Record each separately. A static scan warning alone does not prove that the game executes an unsupported block.
 
+### Render in Retina pixels on a Mac
+
+For a PE32+ game built with `tools/daisy64.py`, add `--retina` and select the desired resolution in the game. The option enables the Mac app's high-resolution mode and sets `W64_RETINA=1` in its launch environment. When repackaging, preserve both `NSHighResolutionCapable` and the `LSEnvironment` entries before signing. When testing the bare binary, set `W64_RETINA=1` yourself.
+
+The runtime takes its scale from the primary display at launch. On a 2× display a 2560 × 1440 client occupies 1280 × 720 Mac points. On a 1× display it still needs 2560 × 1440 points. Choose a smaller mode if necessary. Relaunch after changing primary displays. The existing single-display model cannot switch scales per window. Disabled by default.
+
+Check the D3D11 log for the requested swap chain, window size in points, backing dimensions and final IOSurface. Compare the same scene at both resolutions. Check menu clicks near opposite edges and after moving the window. Run `tests/w64/retina.sh` for coordinate checks and `tests/w64/context_views.sh` for a translated Windows probe and app metadata checks.
+
+### Check the Mac pointer
+
+Use a local mouse as well as any remote desktop connection. Click one menu item, move to another, then click outside the window and switch back. A remote session can supply absolute positions even while local movement is disconnected. Press Command to release capture. A fresh click in the game can resume capture.
+
+If the game hides or repeatedly recenters the pointer in menus, quit it and try a fresh launch with the Mac window runtime from this fork.
+
+```bash
+open --env W64_FREE_MOUSE=1 "$app"
+```
+
+This keeps the Mac pointer visible and connected. The game still receives movement and buttons, and can read back its requested clip rectangle. The host ignores cursor warps and confinement. Check camera movement at screen edges before making this the default for a title. For a persistent setting, put the string `W64_FREE_MOUSE=1` (key and value separately) in the app's `LSEnvironment` dictionary before signing. For one diagnostic run, add `--env PE2_INPUTLOG=1` before the app path and check the runtime log for `detached=0` and matching mouse-down and mouse-up positions.
+
+For a game that should keep the mouse inside its window, use `W64_CONFINE_MOUSE=1` with `W64_FREE_MOUSE=0`. After a click inside the game and a Windows `ClipCursor` request, the runtime checks the content edges at 120 Hz and returns the pointer only when it crosses a boundary. It keeps the mouse connected, ignores guest recentering, and honors cursor hiding during capture. The boundary is the whole client area even if the game asks for a smaller rectangle. This is soft confinement, so a fast movement may briefly cross an edge.
+
+Press Command or switch apps to release. Click in the game to resume. With `PE2_INPUTLOG=1` check that `edges=1` becomes `edges=0` on release and `detached=0` throughout. Free mouse mode takes precedence when both options are set.
+
+### Diagnose intermittent WASAPI sound
+
+For a Mac game using the w64 WASAPI output layer, quit the app and launch with `open --env W64_AUDIO_STATS=1 "$app"`. Compare startup against a steady scene. The log records buffer capacity and period in frames, then reports every 100 output callbacks for the first 30 seconds of submitted audio and every 500 callbacks thereafter. An underrun counts a callback where DAISY had to insert silence. The longest callback gap can include a deliberate pause. The guest counters report whole silent writes and adjacent identical non-silent writes of the same length, measured before DAISY applies volume. A repeated checksum can also reflect intentional repetition. Short glitches within a write and repeats that span multiple writes may go undetected. Compare the counters against the time of the symptom. This option logs counts and timing only, never audio, and leaves playback settings unchanged.
+
+### Test quitting a Mac game
+
+In a standalone w64 game, press Command-Q and check that the process exits. Even games without a Windows menu have a Mac application menu. With `PE2_INPUTLOG=1`, look for `Mac Quit requested` to confirm the runtime sent `WM_CLOSE`.
+
+If the game consistently hangs during shutdown, back up saves first. For games without a Windows menu or owner window, set `W64_QUIT_GRACE_MS=5000` to ask AppKit to terminate after five seconds. The optional timeout accepts 1000 to 60000 milliseconds and is disabled by default. It applies only to the Mac Quit command. The red close button still requests a normal window close. Native modal dialogs and sheets can prevent the fallback. Save before quitting because the timeout can interrupt an in-game prompt or save.
+
 ## 3. Freeze the module list and capture shaders
 
 Start with automatic discovery on a disposable copy. Compare actual loader messages against the static import list. Libraries loaded by name later, including codecs, audio middleware and older DirectX helpers, can be missed. Use same-architecture redistributables from the title or their supported installer. Recursively check their imports. Keep data files and DLLs together. Decide which modules DAISY provides natively.
 
 For iOS, choose **either** `--auto` **or** an explicit ordered list after the EXE. PE32 automatic discovery replaces the supplied list and handles `steam_api.dll` separately. An explicit list must include all required guest DLLs. Avoid registering two implementations for one DLL. For titles needing Steam, use the supported ownership verification path described in [IOS.md](IOS.md). Keep provisioning files private and use fresh output directories for different titles. A working custom installation is weak evidence for a stock store build.
+
+### Mac Direct3D 11 geometry and tessellation
+
+If an effect is absent, look for `geometry or tessellation stages not converted yet` and `.reqx` files under the private `learn` directory. Exercise the affected scene to collect all the variants. The Mac app converter passes a copy of this directory through `--sc` on a subsequent build. For a faster iteration on an existing w64 build, prepare the resources separately.
+
+```bash
+"$py" -I -B tools/convert_learned_stages.py "$root/learn" "$work/ConvertedStages"
+```
+
+Choose a fresh output directory. The tool uses the installed Mac DAISY kit by default. Supply `--kit` for another kit. It makes a private working copy of the recorded stages and runs the same merge and Metal conversion tools. A failed simple fold can be followed by a successful general merge. Check for the resulting vertex library, JSON and `.pull` layout. A geometry shader warning by itself does not establish that a draw was skipped.
+
+Merge the output into the staged Mac app's `Contents/Resources/sc` before signing, preserving any other converted resources. Keep the files private. Verify the signature and sandbox, relaunch, and check the actual scene for the missing effect. A successful import does not establish that all the draws are correct.
+
+### Direct3D 9 for iOS
 
 On a PE32 Direct3D 9 game, exercise several scenes on the Mac. Look for `*.recipe` files under the converted game's `learn/d3d9`. Include menu, video, shadows, character models, driving and effects. For the one-command workflow in step 4, skip the standalone compilation below. Use it to prepare a library for a single SDK once and reuse it across builds. A Mac Metal library and a simulator Metal library are separate artifacts.
 

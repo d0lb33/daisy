@@ -9,10 +9,46 @@
 #import <UIKit/UIKit.h>
 static inline CGSize w64_screen(void) { return UIScreen.mainScreen.bounds.size; }
 #else
-/* the primary screen's size in points. [NSScreen mainScreen] is main-thread only and is nil while the app is still
-   launching, which gave Windows programs a 0 x 0 screen on their own thread (ScummVM failed 1 start in 3).
-   CoreGraphics answers from any thread. */
-static inline CGSize w64_screen(void) { return CGDisplayBounds(CGMainDisplayID()).size; }
+#include <dispatch/dispatch.h>
+#include <math.h>
+#include <stdlib.h>
+/* Win32 sees one primary display. In Retina mode its coordinates are backing
+   pixels, while AppKit and CoreGraphics cursor positions stay in points.
+   Query the display mode without calling AppKit on a guest thread. Keep the
+   scale stable for the session, including while a window changes screens. */
+static inline CGFloat w64_backing_scale(void) {
+    static dispatch_once_t once;
+    static CGFloat scale = 1;
+    dispatch_once(&once, ^{
+        const char *v = getenv("W64_RETINA");
+        if (!v || !atoi(v)) return;
+        CGDisplayModeRef m = CGDisplayCopyDisplayMode(CGMainDisplayID());
+        if (!m) return;
+        size_t w = CGDisplayModeGetWidth(m);
+        if (w && CGDisplayModeGetPixelWidth(m) >= w * 2) scale = 2;
+        CGDisplayModeRelease(m);
+    });
+    return scale;
+}
+static inline CGSize w64_screen(void) {
+    CGSize z = CGDisplayBounds(CGMainDisplayID()).size;
+    CGFloat k = w64_backing_scale();
+    return CGSizeMake(z.width * k, z.height * k);
+}
+static inline CGPoint w64_guest_point(CGPoint p) {
+    CGFloat k = w64_backing_scale();
+    return CGPointMake(p.x * k, p.y * k);
+}
+static inline CGPoint w64_host_point(CGFloat x, CGFloat y) {
+    CGFloat k = w64_backing_scale();
+    return CGPointMake(x / k, y / k);
+}
+static inline CGRect w64_host_rect(CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
+    CGFloat k = w64_backing_scale();
+    /* AppKit rounds fractional frame edges outwards. Align the origin first
+       so centering on an odd guest coordinate never adds a row or column. */
+    return CGRectMake(round(x / k), round((w64_screen().height - y - h) / k), w / k, h / k);
+}
 #endif
 #endif
 #ifdef DAISY_W32
