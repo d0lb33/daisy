@@ -199,6 +199,20 @@ Start with automatic discovery on a disposable copy. Compare actual loader messa
 
 For iOS, choose **either** `--auto` **or** an explicit ordered list after the EXE. PE32 automatic discovery replaces the supplied list and handles `steam_api.dll` separately. An explicit list must include all required guest DLLs. Avoid registering two implementations for one DLL. For titles needing Steam, use the supported ownership verification path described in [IOS.md](IOS.md). Keep provisioning files private and use fresh output directories for different titles. A working custom installation is weak evidence for a stock store build.
 
+### Mac Direct3D 11 geometry and tessellation
+
+If an effect is absent, look for `geometry or tessellation stages not converted yet` and `.reqx` files under the private `learn` directory. Exercise the affected scene to collect all the variants. The Mac app converter passes a copy of this directory through `--sc` on a subsequent build. For a faster iteration on an existing w64 build, prepare the resources separately.
+
+```bash
+"$py" -I -B tools/convert_learned_stages.py "$root/learn" "$work/ConvertedStages"
+```
+
+Choose a fresh output directory. The tool uses the installed Mac DAISY kit by default. Supply `--kit` for another kit. It makes a private working copy of the recorded stages and runs the same merge and Metal conversion tools. A failed simple fold can be followed by a successful general merge. Check for the resulting vertex library, JSON and `.pull` layout. A geometry shader warning by itself does not establish that a draw was skipped.
+
+Merge the output into the staged Mac app's `Contents/Resources/sc` before signing, preserving any other converted resources. Keep the files private. Verify the signature and sandbox, relaunch, and check the actual scene for the missing effect. A successful import does not establish that all the draws are correct.
+
+### Direct3D 9 for iOS
+
 On a PE32 Direct3D 9 game, exercise several scenes on the Mac. Look for `*.recipe` files under the converted game's `learn/d3d9`. Include menu, video, shadows, character models, driving and effects. For the one-command workflow in step 4, skip the standalone compilation below. Use it to prepare a library for a single SDK once and reuse it across builds. A Mac Metal library and a simulator Metal library are separate artifacts.
 
 ```bash
