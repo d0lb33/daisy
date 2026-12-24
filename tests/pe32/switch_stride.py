@@ -1,0 +1,76 @@
+"""Exercise indexed indirect jumps in fixed and relocatable x86 images."""
+from pathlib import Path
+import struct
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from pe2mac.rewrite import PE, Rewriter
+
+
+def check(prefix, stride, relocated):
+    pe = PE.__new__(PE)
+    pe.base = 0x400000
+    pe.b = bytearray(256)
+    pe.sections = [('.text', 0, 256, 256, 0, 0x20000000)]
+    pe.relocs = set()
+    # jmp [ecx * 4 + table]. The pointer on the wrong side is also valid code.
+    code = prefix + bytes.fromhex('ff 24 8d') + struct.pack('<I', pe.base + 128)
+    pe.b[:len(code)] = code
+    for i, target in enumerate([64, 68, 72, 76], -1):
+        slot = 128 + i * stride
+        struct.pack_into('<I', pe.b, slot, pe.base + target)
+        pe.b[target] = 0xc3
+        if relocated:
+            pe.relocs.add(slot)
+    rw = Rewriter(pe, 'probe')
+    rw.commit(rw.decode_from(0))
+    if relocated:
+        rw.relocated_switch_tables()
+    else:
+        rw.switch_tables()
+    assert rw.entries == {68, 72, 76}, rw.entries
+    assert rw.entries <= rw.insns.keys()
+
+
+for relocated in (False, True):
+    check(bytes.fromhex('f7 d9'), -4, relocated)  # neg ecx
+    check(bytes.fromhex('f7 d8'), 4, relocated)   # neg eax
+    check(b'', 4, relocated)
+print('PASS: both table directions with and without relocation records')
+
+
+def check_callback(prefix, expected):
+    pe = PE.__new__(PE)
+    pe.base = 0x400000
+    pe.b = bytearray(128)
+    pe.sections = [('.text', 0, 128, 128, 0, 0x20000000)]
+    pe.relocs = set()
+    # and ecx, callback; ret
+    code = prefix + bytes.fromhex('81 e1') + struct.pack('<I', pe.base + 64) + b'\xc3'
+    pe.b[:len(code)] = code
+    pe.b[64] = 0xc3
+    rw = Rewriter(pe, 'probe')
+    rw.commit(rw.decode_from(0))
+    rw.switch_tables()
+    assert (64 in rw.entries) == expected
+
+
+check_callback(bytes.fromhex('31 c9 85 c0 0f 95 c1 49'), True)   # setne cl; dec ecx
+check_callback(bytes.fromhex('19 c9'), True)                    # sbb ecx,ecx
+check_callback(bytes.fromhex('19 c1'), False)                   # sbb ecx,eax
+check_callback(bytes.fromhex('48'), False)                      # dec eax
+check_callback(b'', False)
+print('PASS: masked callbacks and plain AND controls')
+
+# A tail jump has already decoded the same address that the caller pushes.
+pe = PE.__new__(PE)
+pe.base, pe.relocs, pe.b = 0x400000, set(), bytearray(128)
+pe.sections = [('.text', 0, 128, 128, 0, 0x20000000)]
+pe.b[:7] = bytes.fromhex('68 40 00 40 00 eb 39')
+pe.b[64] = 0xc3
+rw = Rewriter(pe, 'probe')
+rw.commit(rw.decode_from(0))
+assert 64 in rw.insns and 64 not in rw.entries
+rw.switch_tables()
+assert 64 in rw.entries
+print('PASS: an already decoded callback enters the indirect call map')

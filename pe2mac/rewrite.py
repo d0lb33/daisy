@@ -368,6 +368,16 @@ class Rewriter:
                 self.commit(self.decode_from(c)); self.entries.add(c)
         self.prologues_found = found
 
+    def switch_stride(self, rva, index):
+        # A negated index addresses entries before the base (e.g. the backward
+        # path of a CRT memory move). NEG r32 is a two-byte instruction.
+        prev = self.insns.get(rva - 2)
+        if prev and prev.size == 2 and prev.mnemonic == 'neg':
+            op = prev.operands[0]
+            if op.type == X.X86_OP_REG and op.reg == index:
+                return -4
+        return 4
+
     def switch_tables(self):
         """A program without relocations (Cave Story, TMNF's setup) gives no hint where its switch tables are, so their
         cases were never decoded ("indirect branch to 0x482ebd, which has no rewritten code"). Each jmp [idx*4 + table]
@@ -400,8 +410,9 @@ class Rewriter:
                         if qo[1].type == X.X86_OP_IMM: bound = qo[1].imm + 1
                         elif qo[1].type == X.X86_OP_REG and qo[1].reg in consts: bound = consts[qo[1].reg] + 1
                 n = bound if bound and 0 < bound <= 4096 else 1024
+                stride = self.switch_stride(r, m.index)
                 for e in range(n):
-                    v = pe.u32(tab + 4 * e)
+                    v = pe.u32(tab + stride * e)
                     if v is None or not pe.is_exec(v - pe.base):
                         if bound: continue   # an entry for a value the guard rules out can be anything
                         break
@@ -410,11 +421,25 @@ class Rewriter:
             # at 0x49d490): with no relocations it is found here, if it starts where functions start (after int3/nop
             # padding or a ret, or 16-aligned), so a constant that happens to fall inside code is not taken
             ends = {k + self.insns[k].size for k in order if flow_mn(self.insns[k].mnemonic) in ('ret', 'jmp')}
-            for r in order:
+            for k, r in enumerate(order):
                 i = self.insns[r]
-                if i.mnemonic not in ('push', 'mov') or not i.operands or i.operands[-1].type != X.X86_OP_IMM: continue
+                if i.mnemonic == 'and' and k:
+                    # A compiler can select a callback or NULL without a branch:
+                    # SETcc/DEC or SBB reg,reg builds a mask for AND reg,offset.
+                    prev = self.insns[order[k - 1]]
+                    if prev.mnemonic not in ('dec', 'sbb') or order[k - 1] + prev.size != r: continue
+                    dst = i.operands[0]
+                    if dst.type != X.X86_OP_REG or dst.size != 4 or any(
+                            op.type != X.X86_OP_REG or op.reg != dst.reg for op in prev.operands): continue
+                elif i.mnemonic not in ('push', 'mov'): continue
+                if not i.operands or i.operands[-1].type != X.X86_OP_IMM: continue
                 t = (i.operands[-1].imm & 0xffffffff) - pe.base
-                if t in self.insns or t in new or not pe.is_exec(t): continue
+                # A direct jump can decode an address without making it reachable
+                # through the indirect call map. Record known callbacks too.
+                if t in self.insns:
+                    self.entries.add(t)
+                    continue
+                if t in new or not pe.is_exec(t): continue
                 o = pe.off(t - 1)
                 if o is None: continue
                 # MinGW packs a function straight after the previous one's jmp (OpenArena's qsort comparator at 0x441e3c)
@@ -443,9 +468,10 @@ class Rewriter:
                 m = ops[0].mem
                 if m.base or not m.index or m.scale != 4: continue
                 tab = (m.disp & 0xffffffff) - pe.base
+                stride = self.switch_stride(r, m.index)
                 for e in range(4096):
-                    if tab + 4 * e not in pe.relocs: break
-                    v = (pe.u32(tab + 4 * e) or 0) - pe.base
+                    if tab + stride * e not in pe.relocs: break
+                    v = (pe.u32(tab + stride * e) or 0) - pe.base
                     if not pe.is_exec(v): break
                     if v not in self.insns: new.add(v)
                     self.entries.add(v)
