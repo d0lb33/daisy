@@ -18,6 +18,9 @@ typedef NSWindow W64NativeWindow;
 #include <string.h>
 #include <pthread.h>
 #include "d3d11_vtbl.h"
+#ifdef DAISY_TOUCH_CONTROLLER
+#import "PerfMonitor.h"      /* what the HUD and the log are made from */
+#endif
 void *w64_proc_or_missing(const char *dll, const char *name);
 #define E_INVALIDARG 0x80070057u
 #define E_NOINTERFACE 0x80004002u
@@ -144,8 +147,17 @@ static void time_present(void) {
     wait_ns = limit_ns = passes = maps = draws = frames = 0;
     then = now; worst = 0;
 }
+#ifdef DAISY_TOUCH_CONTROLLER
+#define NEXT_DRAWABLE(l) daisy_next_drawable(l)
+#define FRAME_SHOWN() daisy_frame_shown()
+#define GPU_TIME(c) [c addCompletedHandler:^(id<MTLCommandBuffer> done) { daisy_gpu_ran(done.GPUStartTime, done.GPUEndTime); }]
+#else
+#define NEXT_DRAWABLE(l) [l nextDrawable]
+#define FRAME_SHOWN() (void)0
+#define GPU_TIME(c) (void)0
+#endif
 static id<MTLCommandBuffer> cb(void) { if (!g_cb) g_cb = [[g_q commandBuffer] retain]; return g_cb; }
-static void flush(int wait) { end_enc(); if (g_cb) { if (timing) time_buffer(g_cb); [g_cb commit]; [g_last release]; g_last = g_cb; g_cb = nil; } if (wait && g_last) { time_wait(g_last); if (g_last.status == MTLCommandBufferStatusError) fprintf(stderr, "d3d11: GPU error: %s\n", g_last.error.localizedDescription.UTF8String); } }
+static void flush(int wait) { end_enc(); if (g_cb) { if (timing) time_buffer(g_cb); GPU_TIME(g_cb); [g_cb commit]; [g_last release]; g_last = g_cb; g_cb = nil; } if (wait && g_last) { time_wait(g_last); if (g_last.status == MTLCommandBufferStatusError) fprintf(stderr, "d3d11: GPU error: %s\n", g_last.error.localizedDescription.UTF8String); } }
 static id<MTLBlitCommandEncoder> blit(void) { end_enc(); return [cb() blitCommandEncoder]; }
 static uint32_t mipd(uint32_t v, uint32_t m) { v >>= m; return v ? v : 1; }
 static void pitch(const obj *t, uint32_t m, uint32_t *row, uint32_t *rows) { fmtinfo f = fi(t->fmt, t->bind & 0x40); *row = (mipd(t->w, m) + f.blk - 1) / f.blk * f.bpp; *rows = (mipd(t->h, m) + f.blk - 1) / f.blk; }
@@ -631,10 +643,7 @@ M(IDXGISwapChain, Present, uint32_t, obj *s, uint32_t sync, uint32_t fl) { if (s
         if (timing && due > now) limit_ns += last - now;
     }
 #endif
-#ifdef DAISY_TOUCH_CONTROLLER
-    extern void daisy_frame_shown(void); daisy_frame_shown();   /* the FPS counter */
-#endif
-    static uint64_t n, t0; id<CAMetalDrawable> dr = pe2_present_surface(s->layer, s->back->tex, cb(), present_draw) ? nil : [s->layer nextDrawable];   /* frames reach the window as IOSurfaces (d9glue.m) */ n++; if (n == 60) fprintf(stderr, "d3d11: 60 frames presented\n"); if (n % 600 == 1) { uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (n > 1) fprintf(stderr, "d3d11: %.1f fps (600 frames)\n", 600e9 / (t - t0)); t0 = t; }
+    static uint64_t n, t0; id<CAMetalDrawable> dr = pe2_present_surface(s->layer, s->back->tex, cb(), present_draw) ? nil : NEXT_DRAWABLE(s->layer);   /* frames reach the window as IOSurfaces (d9glue.m) */ n++; if (n == 60) fprintf(stderr, "d3d11: 60 frames presented\n"); if (n % 600 == 1) { uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (n > 1) fprintf(stderr, "d3d11: %.1f fps (600 frames)\n", 600e9 / (t - t0)); t0 = t; }
     if (dr) { MTLPixelFormat p = s->back->tex.pixelFormat; id<MTLTexture> src = s->back->tex;
         /* a window layer takes BGRA, not RGBA (Apple's drivers refuse RGBA8 and keep the old format) */
         MTLPixelFormat lf = p == MTLPixelFormatRGBA8Unorm ? MTLPixelFormatBGRA8Unorm : p == MTLPixelFormatRGBA8Unorm_sRGB ? MTLPixelFormatBGRA8Unorm_sRGB : p;
@@ -644,7 +653,7 @@ M(IDXGISwapChain, Present, uint32_t, obj *s, uint32_t sync, uint32_t fl) { if (s
         } else present_draw(src, dr.texture);   /* another format or size (Retina, a resized window): drawn, not copied; nothing was shown before */
         [cb() presentDrawable:dr]; }
     const char *sd = getenv("W64_SHOT"); static uint64_t at; if (!at) at = getenv("W64_SHOT_AT") ? strtoull(getenv("W64_SHOT_AT"), 0, 0) : 30; if (sd && n % at == 0) { id<MTLBuffer> b = [g_dev newBufferWithLength:s->st[0] * s->st[1] * 4 options:MTLResourceStorageModeShared]; id<MTLBlitCommandEncoder> e = [cb() blitCommandEncoder]; [e copyFromTexture:s->back->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(s->st[0], s->st[1], 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:s->st[0] * 4 destinationBytesPerImage:s->st[0] * s->st[1] * 4]; [e endEncoding]; flush(1); FILE *f = fopen(sd, "wb"); if (f) { fwrite(b.contents, 1, b.length, f); fclose(f); } }
-    flush(0); return 0; } }
+    flush(0); FRAME_SHOWN(); return 0; } }
 
 /* 11.1 and DXGI 1.2 */
 M(IDXGIFactory2, CreateSwapChainForHwnd, uint32_t, obj *t, void *dev, void *hwnd, const uint32_t *d, void *fs, void *out, obj **o) { @autoreleasepool { init(); uint32_t k[18] = {d[0], d[1], 0, 1, d[2], 0, 0, d[4] ? d[4] : 1, d[5], d[6], d[7]}; memcpy(k + 12, &hwnd, 8); k[14] = 1; k[15] = d[9]; k[16] = d[11]; *o = mkswap(k); if (is12(dev)) sw12_make(*o, dev, d[7]); return 0; } }

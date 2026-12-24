@@ -17,10 +17,11 @@ enum { CV_NONE, CV_565, CV_1555, CV_X1555, CV_4444, CV_888 };
 typedef struct { uint32_t d3d; MTLPixelFormat mtl; uint8_t bpp, block, cv, depth, stencil; MTLTextureSwizzleChannels sw; uint8_t has_sw; } fmtinfo;
 
 enum { K_SURF = 1, K_TEX, K_CUBE, K_VOL, K_VB, K_IB, K_DECL, K_VS, K_PS, K_QUERY, K_SB, K_SWAP, K_VOLUME };
-typedef struct backing { uint8_t *mem; id<MTLBuffer> buf; uint32_t size; uint64_t last_use; struct backing *next; } backing;
+typedef struct backing { uint8_t *mem; id<MTLBuffer> buf; uint32_t size; uint64_t last_use, retired; struct backing *next; } backing;
 typedef struct res res;
 struct res {
-    int kind; uint32_t obj, ref;
+    int kind; uint32_t obj; _Atomic uint32_t ref;
+    int dying; uint64_t held; res *next;     /* released: queued, last seen bound at this sweep, the queue's or the spares' link */
     uint32_t fmt, usage, pool, w, h, d, levels, faces;
     const fmtinfo *fi;
     id<MTLTexture> tex, view;
@@ -91,6 +92,7 @@ typedef struct {
     backing *free_bk;
     uint32_t swap;
     uint64_t draws;
+    uint32_t n_pass, n_up, n_tex; uint64_t up_bytes;   /* render passes, uploads and textures made in this frame */
     uint32_t n_pipe, n_skip; double t_shader, t_pipe, t_upload, t_wait, t_draw;   /* what held up the game's thread since the last report */
 } device;
 extern device *g_dev;

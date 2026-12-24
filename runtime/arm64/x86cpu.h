@@ -47,6 +47,7 @@ typedef struct cpu {
     xmm_t yh[NXMM];                /* upper halves of the ymm registers (AVX); x[] holds the lower halves */
     volatile uint32_t *poll;       /* nonzero: a collector asks this thread to stop at its next safepoint (32-bit
                                       Windows programs: runtime/k32_core.c SuspendThread, a64_safepoint) */
+    uint32_t spin;                 /* rounds of the waiting loop this thread is in (runtime/arm64/spin.h) */
 } cpu_t;
 
 enum { EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI };
@@ -54,6 +55,7 @@ enum { EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI };
 extern uint8_t *pe2_mem;
 void a64_go(cpu_t *c);                                   /* dispatch to c->eip */
 void a64_safepoint(cpu_t *c);                            /* registers stored: park while a stop is asked */
+void a64_spin(cpu_t *c);                                 /* a waiting loop past its first rounds (spin.h) */
 void a64_unimpl(cpu_t *c, greg_t addr, const char *what) __attribute__((noreturn));
 void a64_trap(cpu_t *c, greg_t addr, int kind) __attribute__((noreturn));
 #ifdef GUEST64

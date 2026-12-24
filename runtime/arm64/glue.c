@@ -31,6 +31,8 @@
 #include <unistd.h>
 #include <mach/mach_error.h>
 
+#include "spin.h"
+
 uint8_t *pe2_mem;
 uint64_t pe2_img_lo, pe2_img_hi;
 
@@ -221,7 +223,7 @@ static uint32_t guest_of_pc(uint64_t pc) {
 }
 
 /* ---------------------------------------------------------------- natives */
-static __thread uint32_t t_last_native;
+static __thread uint32_t t_last_native, t_repeat;       /* the native running now, and how often it ran before with no other between */
 /* setjmp/longjmp need the program's registers and return address, which a native does not see: call_native leaves
    the emulated cpu here, and a native that moves the program elsewhere (longjmp) sets t_jump to the new target. */
 static __thread cpu_t *t_cpu;
@@ -263,6 +265,7 @@ static uint32_t call_native(cpu_t *c, uint32_t t) {
         return ret;
     }
     uint32_t idx = off / 16, ab = pe2_argbytes[idx];
+    t_repeat = t_last_native == idx + 1 ? t_repeat + 1 : 0;
     t_last_native = idx + 1;
     memcpy(pe2_teb + TEB_ECX, &c->r[ECX], 4);           /* thiscall natives read their object here */
     if (ab & 0xe0000000u) {
@@ -345,6 +348,16 @@ __attribute__((weak)) void pe2_native_leave(int prev) { (void)prev; }
 
 /* ---------------------------------------------------------------- native -> guest */
 static __thread cpu_t *t_cpu;
+/* For a native: how many times in a row the program has made this call from one place, with no other native call
+   between and with the registers a function must keep unchanged. A loop that does work moves one of them; a loop that
+   only waits does not (k32_core.c clock_ns). */
+uint32_t a64_same_call(void) {
+    static __thread uint32_t at[6], same; cpu_t *c = t_cpu;
+    uint32_t now[6] = {LD32(pe2_mem, c->r[ESP]), (uint32_t)c->r[ESP], (uint32_t)c->r[EBX], (uint32_t)c->r[EBP], (uint32_t)c->r[ESI], (uint32_t)c->r[EDI]};
+    same = t_repeat && !memcmp(now, at, sizeof at) ? same + 1 : 0;
+    memcpy(at, now, sizeof at);
+    return same;
+}
 static cpu_t *cpu_get(void) {
     if (!t_cpu) {
         t_cpu = calloc(1, sizeof *t_cpu);

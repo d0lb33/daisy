@@ -273,6 +273,9 @@ static void show(dddev *d) {
     dispatch_async(dispatch_get_main_queue(), ^{ [CATransaction begin]; [CATransaction setDisableActions:YES]; ly.contents = (id)o; [CATransaction commit]; CFRelease(o); });
 #endif
     d->last_show = mach_absolute_time(); d->dirty = 0;
+#ifdef DAISY_TOUCH_CONTROLLER
+    extern void daisy_frame_shown(void); daisy_frame_shown();      /* ios/PerfMonitor.h */
+#endif
     pthread_mutex_unlock(&d->mu);
 }
 /* a game that draws straight onto the primary (no flip) is shown at most 60 times a second, by a timer */

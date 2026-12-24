@@ -947,6 +947,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         (os.path.join(ios_dir, "AppHost64.m"), ""),
         (os.path.join(ios_dir, "TouchController.m"), ""),
         (os.path.join(ios_dir, "Diagnostics.m"), ""),
+        (os.path.join(ios_dir, "PerfMonitor.m"), "-O2"),
         (os.path.join(ios_dir, "seed_data.m"), ""),
         (os.path.join(ios_dir, "game_import.m"), "-O2"),
         (os.path.join(ios_dir, "ImportUI.m"), ""),
@@ -1259,7 +1260,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
         if guest_api and f == "steam_ios.m":
             continue
         if f.endswith((".c", ".m")) and f not in IOS32_SKIP:
-            flags = "-O2" if f in ("gdi_uikit.m", "game_import.m") else ""
+            flags = "-O2" if f in ("gdi_uikit.m", "game_import.m", "PerfMonitor.m") else ""
             if guest_api and f == "AppHost.m":
                 flags = "-DDAISY_GUEST_STEAM_API=1"
             sources.append((os.path.join(ios_dir, f), flags))

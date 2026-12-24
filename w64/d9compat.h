@@ -45,9 +45,10 @@ static inline gp RDPTR(const void *p) { uint64_t v; memcpy(&v, p, 8); return v; 
 
 void    *lo_alloc(uint32_t size, int zero);       /* below 4 GB: objects and vtables only */
 #define  SH_ALLOC(n) calloc(1, (n))               /* lock memory: anywhere */
+#define  SH_FREE(p) free(p)
 gp       pages_alloc(uint32_t size);
 void     pages_free(gp addr, uint32_t size);
-void     pe2_thread_times(double *file, double *idle);
+void     pe2_thread_times(double t[7]);
 char    *lo_strdup(const char *s);
 uint32_t com_vtable(const char *iface, const char *const *methods, uint32_t n);
 void    *com_new(uint32_t vtbl, uint32_t size);

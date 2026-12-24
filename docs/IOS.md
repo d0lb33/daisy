@@ -128,7 +128,23 @@ PE32 uses bundled functions first, then attempts to compile missing programmable
 
 Making a pipeline takes tens of milliseconds, even when both functions are bundled. PE32 makes a new one in the background and leaves out the draws that need it until it is ready, so an object can appear a moment late but the game does not stop. This applies only to depth-tested draws into targets drawn every frame; others wait. PE32 also appends each pipeline it makes to `pipelines.cache` in the app's data folder, and keeps recipes for shaders the library lacked in `learn/d3d9` there. The next launch prepares them on background threads (`d3d: N of M pipelines ready`). A full-screen effect met for the first time ever can still hitch once. Both survive app updates and can be deleted safely.
 
-Every five seconds the log gives the frame rate, the number of frames over 50 ms, and what the worst frame spent its time on: shaders, pipelines, texture and buffer uploads, waits for the GPU and screen, encoding draws, or other (game code). It also gives the part of other spent in file reads and idle (waits, sleeps and locks), and how long the thread was running on a CPU. A frame that ran much less than it lasted, without idling, was kept off the CPU by other threads or was waiting for memory. While the app is in the background the program waits at its next frame, because iOS refuses GPU work there.
+Every five seconds the log gives the frame rate, the number of frames over 50 ms, and what the worst frame spent its time on: shaders, pipelines, texture and buffer uploads, waits for the GPU and screen, encoding draws, or other (game code). It also gives the part of other spent in file reads and idle (waits, sleeps and locks) and in loops that wait on the clock, and how long the thread was running on a CPU. A frame that ran much less than it lasted, without idling, was kept off the CPU by other threads or was waiting for memory. While the app is in the background the program waits at its next frame, because iOS refuses GPU work there.
+
+These figures are for the thread that presents. In a game with a separate render thread, that thread may loop in memory until the main thread sends it work, and `game` counts that wait as work. The samples show it.
+
+More lines describe the whole five seconds:
+
+- `average frame` splits the usual frame the same way. `game` is what remains after everything measured, and `GPU busy` is the GPU's own time. PE32+ apps count file reads, idle and clock time as game.
+- `per frame` counts render passes, uploads and textures made.
+- `memory` gives what the program's textures, the copies kept for locking them and its buffers take, how many resources it released, and on iOS how much more the app may use before the system ends it. A log that stops without a crash report after low-memory notices points to that.
+
+The program's last `Release` frees a D3D9 texture, surface, buffer or state block at the end of the frame, or when the device and state blocks no longer hold it. Buffers kept for reuse go after two seconds without use. `PE2_NOFREE=1` keeps everything, to tell whether a fault comes from a program that uses what it released. `tests/ios/release.m` covers this.
+
+The performance monitor (below) adds what every thread did, and names the cause of each late frame.
+
+A PE32 program that holds its frame rate by asking the clock over and over is given rests of a quarter of a millisecond between answers, so it does not keep a core at full speed for nothing. Only a loop that makes the same clock call from one place at least 100 times within microseconds, with no other call between and with unchanged registers, gets them. `all threads waited` in the average line gives the time spent in such loops, how many rests a frame had, and how late the threads woke from them, in milliseconds. **Rest Between Frames** in the settings sheet turns this off. On the Mac it is off unless `PE2_CLOCK_REST=1`.
+
+A thread that waits for another one in a loop is given rests too, in PE32 and PE32+ programs. The translator marks a loop only when all it does is read memory and branch, and no round leaves anything to the next, so nothing but another thread's write can end it. The first 60 microseconds go on without giving up the core; after that the thread sleeps a tenth of a millisecond at a time. **Rest Waiting Threads** turns this off. On the Mac it is off unless `PE2_SPIN_REST=1`. `tests/pe32/spin.sh` covers it.
 
 The PE32 program's first thread has the highest scheduling class, and `SetThreadPriority` moves its other threads between classes.
 
@@ -138,10 +154,30 @@ To expand coverage, run the relevant scene on the Mac, rebuild the library and b
 
 The optional `--asset-catalog /path/to/Assets.xcassets` flag adds an asset catalog with an AppIcon set. Use `--device-family universal` to target both iPhone and iPad. Test physical memory limits, performance and input latency on hardware.
 
+### Performance HUD and logs
+
+Every generated app has these, whatever the game draws with. The settings sheet opens from the gear, which also appears in games that read no controller, once the first frame is shown.
+
+- **FPS Counter** shows the frames presented through Direct3D 9, 11 or 12 or DirectDraw.
+- **Performance Details** adds what limits the frame rate, frame time and its slowest 1%, the busiest thread's time, cores in use and their speed, GPU time, resolution, memory, heat, and a graph of the last 120 frames with marks at 16.7 and 33.3 ms.
+- **Metal HUD** turns on Apple's own HUD on the game's layer. On a Mac use `MTL_HUD_ENABLED=1` instead.
+
+`ios/PerfMonitor.m` measures all of it on one thread and writes `perf:` lines to the log every five seconds: frame times on the processor's side and on the screen, what limits the rate, core speed, time spent queued for a core, each busy thread's time per frame, memory, heat, low power mode and the rests. Each hitch (a frame 1.5 times longer than usual) gets a line with its measured parts and where the presenting thread and the busiest others were during it. Slow stretches also list where those threads were, 100 times a second, as offsets into the app's executable. `offset<function>` is a system function called from that offset.
+
+`limited by` means the following. `30 fps cap` and `60 fps cap`: the rate holds steady there. `graphics`: the GPU is busy nearly all the time. `processor`: one thread fills a core. A thread that waits in a loop looks the same, and the samples tell them apart. `waiting`: neither, so threads wait for each other, files or the screen.
+
+The report tool turns a shared log into a timeline, the causes of slow stretches and hitches in order of lost time, and the functions the threads were in. Give it the symbols that `--ipa` wrote for the same build:
+
+```sh
+tools/perf_report.py Current.log --symbols MyGame-Unsigned.ipa.symbols
+```
+
+A new renderer joins by taking its drawables from `daisy_next_drawable` and calling `daisy_gpu_ran` and `daisy_frame_shown` (`ios/PerfMonitor.h`). `tests/ios/test_perf.py` runs the monitor and the report on a program whose slow frames have known causes.
+
 ### Touch controller
 
 New iOS projects from `tools/build_ios.py` include a UIKit controller for XInput games.
-For an existing generated project, add `ios/TouchController.m` to the app target
+For an existing generated project, add `ios/TouchController.m` and `ios/PerfMonitor.m` to the app target
 (with ARC) and `DAISY_TOUCH_CONTROLLER=1` to its preprocessor definitions, or
 regenerate the project. The overlay appears when the game first reads player one.
 It does not convert taps to keyboard events. Games that switch prompts based on
@@ -150,14 +186,12 @@ the last input may need a first D-pad or stick movement.
 - Drag either stick to move or look. Double-tap a stick for L3 or R3 and hold
   the second tap to keep it pressed. LT and RT apply full trigger pressure.
 - The two overlapping rectangles and the three lines are View and Menu.
-- Tap the gear to change opacity or visibility. Auto-hide waits ten seconds
+- Tap the gear for the settings sheet. Auto-Hide waits ten seconds
   after the last release. Touches between controls go straight to the game,
-  including the first tap that wakes the pad. Turn off **Show controls** to
+  including the first tap that wakes the pad. Turn off **Show Controls** to
   use the entire canvas for pointer input. The gear remains accessible.
-- **FPS counter** shows the frames the game presented through Direct3D 9, 11 or
-  12, updated twice a second. It stays when the pad fades. It shows a dash for
-  games that draw another way. **Haptics** taps when a button goes down.
-- **Input log** shows the player-one read count, packet number, recent
+- **Haptics** taps when a button goes down.
+- **Input Log** shows the player-one read count, packet number, recent
   buttons and stick axes. Changes read by the game also go to stderr in the
   session log when diagnostics are enabled. Input logging is off by default.
   Preferences are saved per app.
@@ -183,7 +217,7 @@ check. Capture the logs promptly after a failure. Files stay local unless
 you choose to share them. Review logs for file paths or game details before
 sending.
 
-Open the controller gear and tap the share icon, or open the app's directory
+Open the controller gear and tap **Share Logs…**, or open the app's directory
 in Files and select **DAISY Logs**. File sharing makes the app's Documents
 directory visible. The runtime keeps its seeded game data in Application
 Support. A tap on the share icon opens the system share sheet with snapshots

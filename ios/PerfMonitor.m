@@ -1,0 +1,514 @@
+// Tells why frames are late, for any program: frame times on the processor's and the screen's side, what each thread
+// spent, where the busiest ones were, and the state of the device. One thread does the measuring and all the printing,
+// so a frame pays only for a few stores. docs/IOS.md explains the lines; tools/perf_report.py reads them.
+#import <UIKit/UIKit.h>
+#import <os/lock.h>
+#import "PerfMonitor.h"
+#ifdef DAISY_IOS_DIAGNOSTICS
+#import "Diagnostics.h"
+#endif
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach-o/getsect.h>
+#include <os/proc.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sys/resource.h>
+extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *out);
+// The rests given to loops that wait for another thread (arm64/spin.h) and for the clock (k32_core.c), where they exist
+__attribute__((weak)) int pe2_resting(int which) { (void)which; return -1; }
+__attribute__((weak)) void pe2_spin_times(double t[3]) { t[0] = t[1] = t[2] = 0; }
+
+enum { FRAMES = 1024, SHOWN = 1024, HITCHES = 16, WATCHED = 4, RECENT = 256, WINDOW = 640, THREADS = 512 };
+typedef struct { double at, took, usual, gpu; daisy_frame_parts parts; } hitch;
+
+// Written by the presenting thread and Metal's callbacks, read by the monitor
+static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+static struct { double at, took; } frames[FRAMES];
+static uint64_t frameCount;
+static double lastFrame, usual;                     // usual: the median frame of the last second, 0 before there is one
+static double shown[SHOWN], lastShown;
+static uint32_t shownCount, neverShown;
+static double gpuBusy, gpuUntil, gpuAtFrame;        // seconds the GPU ran, overlapping work counted once
+static hitch hitches[HITCHES];
+static uint32_t hitchCount;
+static daisy_frame_parts detail;
+static uint32_t width, height;
+static NSHashTable<CAMetalLayer *> *layers;
+static BOOL metalHUD;
+static daisy_perf_stats stats;
+static _Atomic uint64_t framesShown;
+static _Atomic int away;
+static _Atomic uint64_t presenting;                 // the thread that shows the frames
+static uintptr_t imageStart, imageSize;
+
+uint64_t daisy_frames(void) { return atomic_load_explicit(&framesShown, memory_order_relaxed); }
+
+// ---------------------------------------------------------------- the renderer's side
+
+static void applyHUD(CAMetalLayer *layer, BOOL on) {
+    dispatch_async(dispatch_get_main_queue(), ^{ layer.developerHUDProperties = on ? @{@"mode": @"default"} : nil; });
+}
+void daisy_metal_hud(int on) {
+    os_unfair_lock_lock(&lock);
+    BOOL changed = metalHUD != (on != 0);
+    metalHUD = on != 0;
+    NSArray *all = changed ? layers.allObjects : nil;
+    os_unfair_lock_unlock(&lock);
+    for (CAMetalLayer *layer in all) applyHUD(layer, on != 0);
+}
+
+id<CAMetalDrawable> daisy_next_drawable(CAMetalLayer *layer) {
+    id<CAMetalDrawable> drawable = [layer nextDrawable];
+    BOOL first = NO, hud;
+    os_unfair_lock_lock(&lock);
+    if (layer && ![layers containsObject:layer]) {
+        if (!layers) layers = [NSHashTable weakObjectsHashTable];
+        [layers addObject:layer];
+        first = YES;
+    }
+    hud = metalHUD;
+    if (drawable) { width = (uint32_t)drawable.texture.width; height = (uint32_t)drawable.texture.height; }
+    os_unfair_lock_unlock(&lock);
+    if (first && hud) applyHUD(layer, YES);
+#if !TARGET_OS_SIMULATOR
+    [drawable addPresentedHandler:^(id<MTLDrawable> done) {
+        double at = done.presentedTime;
+        os_unfair_lock_lock(&lock);
+        if (at <= 0) neverShown++;
+        else {
+            if (lastShown && at > lastShown && shownCount < SHOWN) shown[shownCount++] = at - lastShown;
+            lastShown = at;
+        }
+        os_unfair_lock_unlock(&lock);
+    }];
+#endif
+    return drawable;
+}
+
+void daisy_gpu_ran(double start, double end) {
+    os_unfair_lock_lock(&lock);
+    if (start < gpuUntil) start = gpuUntil;
+    if (end > start) { gpuBusy += end - start; gpuUntil = end; }
+    os_unfair_lock_unlock(&lock);
+}
+
+void daisy_frame_detail(const daisy_frame_parts *parts) { detail = *parts; }
+
+static void *monitor(void *unused);
+static void start(void) {
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) { away = 1; }];
+    [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        os_unfair_lock_lock(&lock);
+        lastFrame = lastShown = 0;                  // the time away is no frame
+        os_unfair_lock_unlock(&lock);
+        away = 0;
+    }];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIDevice.currentDevice.batteryMonitoringEnabled = YES;
+        [NSNotificationCenter.defaultCenter postNotificationName:@"DaisyFirstFrame" object:nil];
+    });
+    Dl_info image;
+    unsigned long size = 0;
+    if (dladdr((void *)start, &image) && getsegmentdata(image.dli_fbase, "__TEXT", &size)) {
+        imageStart = (uintptr_t)image.dli_fbase;
+        imageSize = size;
+    }
+    pthread_t thread;
+    if (!pthread_create(&thread, NULL, monitor, NULL)) pthread_detach(thread);
+}
+
+void daisy_frame_shown(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ start(); });
+    static __thread uint64_t me;
+    if (!me) pthread_threadid_np(NULL, &me);
+    presenting = me;
+    double now = CACurrentMediaTime();
+    os_unfair_lock_lock(&lock);
+    double took = lastFrame ? now - lastFrame : 0;
+    lastFrame = now;
+    if (took > 0) {
+        frames[frameCount % FRAMES].at = now;
+        frames[frameCount++ % FRAMES].took = took;
+        if (usual && took > 1.5 * usual && took > usual + .010)
+            hitches[hitchCount++ % HITCHES] = (hitch){now, took, usual, gpuBusy - gpuAtFrame, detail};
+    }
+    gpuAtFrame = gpuBusy;
+    os_unfair_lock_unlock(&lock);
+    detail = (daisy_frame_parts){0};
+    atomic_fetch_add_explicit(&framesShown, 1, memory_order_relaxed);
+}
+
+// ---------------------------------------------------------------- threads: what each used, and where the busiest are
+
+typedef struct { uint64_t id, total; thread_t port; double second, window; int priority; char name[48]; BOOL seen; } usage;
+typedef struct { double at; uint32_t offset; uintptr_t system; } place;    // offset into this app's code; system: the address when it was in a library
+typedef struct { uint64_t id; thread_t port; char name[48]; place recent[RECENT], window[WINDOW]; uint32_t taken, count; } watched;
+static usage threads[THREADS];
+static int threadCount;
+static watched watch[WATCHED];
+
+static void measureThreads(double seconds) {                      // 0: the first look, which only notes what was used before
+    thread_act_array_t list;
+    mach_msg_type_number_t count;
+    if (task_threads(mach_task_self(), &list, &count)) return;
+    for (int i = 0; i < threadCount; i++) threads[i].seen = NO;
+    for (mach_msg_type_number_t i = 0; i < count; i++) {
+        thread_identifier_info_data_t who;
+        thread_extended_info_data_t info;
+        mach_msg_type_number_t n = THREAD_IDENTIFIER_INFO_COUNT, m = THREAD_EXTENDED_INFO_COUNT;
+        usage *u = NULL;
+        if (!thread_info(list[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&who, &n) &&
+            !thread_info(list[i], THREAD_EXTENDED_INFO, (thread_info_t)&info, &m)) {
+            for (int k = 0; k < threadCount && !u; k++) if (threads[k].id == who.thread_id) u = &threads[k];
+            uint64_t total = info.pth_user_time + info.pth_system_time;
+            BOOL known = u != NULL;
+            if (!u && threadCount < THREADS) {
+                u = &threads[threadCount++];
+                *u = (usage){.id = who.thread_id, .port = list[i], .total = seconds > 0 ? 0 : total};
+            }
+            if (u) {
+                u->second = (total - u->total) / 1e9;
+                u->window += u->second;
+                u->total = total;
+                u->priority = info.pth_curpri;
+                u->seen = YES;
+                if (info.pth_name[0]) strlcpy(u->name, info.pth_name, sizeof u->name);
+                else snprintf(u->name, sizeof u->name, "thread %llu", who.thread_id);
+                if (!known) continue;                             // its right to the thread is kept in the table
+            }
+        }
+        mach_port_deallocate(mach_task_self(), list[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)list, count * sizeof *list);
+    int kept = 0;
+    for (int i = 0; i < threadCount; i++) {
+        if (threads[i].seen) { threads[kept++] = threads[i]; continue; }
+        for (int w = 0; w < WATCHED; w++) if (watch[w].id == threads[i].id) watch[w].port = MACH_PORT_NULL;
+        mach_port_deallocate(mach_task_self(), threads[i].port);
+    }
+    threadCount = kept;
+}
+static void chooseThreads(void) {                  // the one that shows the frames, and those that used the most in the last second
+    uint64_t me, chosen[WATCHED] = {0};
+    pthread_threadid_np(NULL, &me);
+    for (int w = 0; w < WATCHED; w++) {
+        usage *best = NULL;
+        for (int i = 0; i < threadCount; i++) {
+            usage *u = &threads[i];
+            BOOL taken = u->id == me || u->second < .005;         // under half a percent there is nothing to show
+            for (int k = 0; k < w; k++) taken |= chosen[k] == u->id;
+            if (!w && u->id == presenting) { best = u; break; }
+            if (!taken && (!best || u->second > best->second)) best = u;
+        }
+        uint64_t before = watch[w].id;
+        watch[w].count = 0;
+        watch[w].id = chosen[w] = best ? best->id : 0;
+        watch[w].port = best ? best->port : MACH_PORT_NULL;
+        if (best) strlcpy(watch[w].name, best->name, sizeof watch[w].name);
+        if (before != watch[w].id) watch[w].taken = 0;
+    }
+}
+
+static BOOL inside(uintptr_t pc) { return pc - imageStart < imageSize; }
+static void sample(watched *w, double now) {
+#ifdef __arm64__
+    arm_thread_state64_t state;
+    mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+    if (thread_get_state(w->port, ARM_THREAD_STATE64, (thread_state_t)&state, &n)) return;
+    uintptr_t pc = arm_thread_state64_get_pc(state);
+    place p = {now, 0, 0};
+    if (inside(pc)) p.offset = (uint32_t)(pc - imageStart);
+    else {
+        // system code: the first of our own functions up its stack says what the call was for
+        enum { ADDRESS = 39 };
+        p.system = pc;
+        uintptr_t caller = arm_thread_state64_get_lr(state) & ((1ull << ADDRESS) - 1), frame = arm_thread_state64_get_fp(state);
+        for (int depth = 0; depth < 24; depth++) {
+            if (inside(caller)) { p.offset = (uint32_t)(caller - imageStart); break; }
+            uintptr_t pair[2];
+            vm_size_t got = 0;
+            if (!frame || frame & 7 || vm_read_overwrite(mach_task_self(), frame, sizeof pair, (vm_address_t)pair, &got) || got != sizeof pair) break;
+            if (pair[0] <= frame) break;
+            frame = pair[0];
+            caller = pair[1] & ((1ull << ADDRESS) - 1);
+        }
+    }
+    w->recent[w->taken++ % RECENT] = p;
+    if (w->count < WINDOW) w->window[w->count++] = p;
+#endif
+}
+
+static int byPlace(const void *a, const void *b) {
+    const place *x = a, *y = b;
+    if (x->system != y->system) return x->system < y->system ? -1 : 1;
+    return x->offset < y->offset ? -1 : x->offset > y->offset;
+}
+typedef struct { uint32_t offset, count; const char *system; } spot;
+static int byCount(const void *a, const void *b) { return (int)((const spot *)b)->count - (int)((const spot *)a)->count; }
+// "offset*count", most first; "offset<function>*count" when it was in a system function called from there
+static void places(const char *title, place *all, uint32_t n, uint32_t most) {
+    static spot spots[WINDOW];
+    uint32_t used = 0;
+    if (n > WINDOW) n = WINDOW;
+    qsort(all, n, sizeof *all, byPlace);
+    uintptr_t last = 0;
+    const char *name = NULL;
+    for (uint32_t i = 0; i < n; i++) {
+        if (all[i].system != last) {
+            Dl_info info;
+            last = all[i].system;
+            name = !last ? NULL : dladdr((void *)last, &info) && info.dli_sname ? info.dli_sname : "system";
+        }
+        uint32_t k = 0;
+        while (k < used && !(spots[k].offset == all[i].offset && spots[k].system == name)) k++;
+        if (k == used) spots[used++] = (spot){all[i].offset, 0, name};
+        spots[k].count++;
+    }
+    qsort(spots, used, sizeof *spots, byCount);
+    static char line[24576];
+    size_t at = snprintf(line, sizeof line, "%s", title);
+    uint32_t rest = 0;
+    for (uint32_t i = 0; i < used; i++) {
+        if (i >= most || at > sizeof line - 160) { rest += spots[i].count; continue; }
+        at += snprintf(line + at, sizeof line - at, spots[i].system ? " %x<%.80s>*%u" : " %x%.0s*%u", spots[i].offset, spots[i].system ?: "", spots[i].count);
+    }
+    if (rest) at += snprintf(line + at, sizeof line - at, " others*%u", rest);
+    fprintf(stderr, "%s\n", line);
+}
+
+// ---------------------------------------------------------------- the monitor
+
+static double logTime(double now) {
+#ifdef DAISY_IOS_DIAGNOSTICS
+    return daisy_logs_time();
+#else
+    static double first;
+    if (!first) first = now;
+    return now - first;
+#endif
+}
+static int byValue(const void *a, const void *b) { double x = *(double *)a, y = *(double *)b; return x < y ? -1 : x > y; }
+static double part(const double *sorted, uint32_t n, double share) { return n ? sorted[(uint32_t)(share * (n - 1) + .5)] : 0; }
+
+typedef struct { struct rusage_info_v6 use; double at, gpu; uint64_t frame; } mark;
+typedef struct { double seconds, busy, fast, ghz, fastGHz, slowGHz, queued, instructions, gpu; uint32_t n; double *times; } span;
+// what the process did between a mark and now; moves the mark
+static span since(mark *m, double now, double *times) {
+    struct rusage_info_v6 u = {0};
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    proc_pid_rusage(getpid(), RUSAGE_INFO_V6, (rusage_info_t *)&u);
+    double s = 1e-9 * tb.numer / tb.denom;
+    span r = {.seconds = now - m->at, .times = times};
+    struct rusage_info_v6 *b = &m->use;
+    double cycles = u.ri_cycles - b->ri_cycles, fastCycles = u.ri_pcycles - b->ri_pcycles;
+    r.busy = s * (u.ri_user_time + u.ri_system_time - b->ri_user_time - b->ri_system_time);
+    r.fast = s * (u.ri_user_ptime + u.ri_system_ptime - b->ri_user_ptime - b->ri_system_ptime);
+    r.queued = MAX(0, s * (u.ri_runnable_time - b->ri_runnable_time) - r.busy);
+    r.ghz = r.busy > 0 ? cycles / r.busy / 1e9 : 0;
+    r.fastGHz = r.fast > 0 ? fastCycles / r.fast / 1e9 : 0;
+    r.slowGHz = r.busy > r.fast ? (cycles - fastCycles) / (r.busy - r.fast) / 1e9 : 0;
+    r.instructions = u.ri_instructions - b->ri_instructions;
+    os_unfair_lock_lock(&lock);
+    uint64_t from = MAX(m->frame, frameCount > FRAMES ? frameCount - FRAMES : 0);
+    for (uint64_t i = from; i < frameCount; i++) times[r.n++] = frames[i % FRAMES].took;
+    r.gpu = gpuBusy - m->gpu;
+    m->gpu = gpuBusy;
+    m->frame = frameCount;
+    os_unfair_lock_unlock(&lock);
+    m->use = u;
+    m->at = now;
+    qsort(times, r.n, sizeof *times, byValue);
+    return r;
+}
+
+// What holds the frame rate. A thread that only waits in a loop looks busy too, so a rate the screen or the program
+// chose is recognized first.
+static const char *limitOf(double fps, double gpuShare, double threadShare, int thermal) {
+    for (int cap = 30; cap <= 120; cap *= 2) if (fabs(fps - cap) < cap * .025) return cap == 30 ? "30 fps cap" : cap == 60 ? "60 fps cap" : "120 fps cap";
+    if (gpuShare > .85) return thermal > 1 ? "graphics, hot" : "graphics";
+    if (threadShare > .85) return thermal > 1 ? "processor, hot" : "processor";
+    return "waiting";
+}
+static void memoryNow(uint32_t *used, uint32_t *left) {
+    task_vm_info_data_t vm = {0};
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n);
+    *used = (uint32_t)(vm.phys_footprint >> 20);
+#if TARGET_OS_MACCATALYST
+    *left = 0;
+#else
+    *left = (uint32_t)(os_proc_available_memory() >> 20);
+#endif
+}
+
+static void readSecond(mark *m, double now) {
+    static double times[FRAMES];
+    span s = since(m, now, times);
+    double most = 0;
+    for (int i = 0; i < threadCount; i++) most = MAX(most, threads[i].second);
+    daisy_perf_stats t = {0};
+    memoryNow(&t.memory, &t.available);
+    t.thermal = (int)NSProcessInfo.processInfo.thermalState;
+    t.cores = s.busy / s.seconds;
+    t.ghz = s.ghz;
+    if (s.n) {
+        double sum = 0;
+        for (uint32_t i = 0; i < s.n; i++) sum += s.times[i];
+        t.frame = 1e3 * sum / s.n;
+        t.fps = s.n / sum;
+        t.gpu = 1e3 * s.gpu / s.n;
+        t.thread = 1e3 * most / s.n;
+    }
+    t.limit = s.n ? limitOf(t.fps, s.gpu / s.seconds, most / s.seconds, t.thermal) : "no frames";
+    static double recent[FRAMES];
+    uint32_t n = 0;
+    os_unfair_lock_lock(&lock);
+    usual = part(s.times, s.n, .5);
+    t.width = width;
+    t.height = height;
+    for (uint64_t i = frameCount; i-- > 0 && n < FRAMES - 1 && now - frames[i % FRAMES].at < 10;) recent[n++] = frames[i % FRAMES].took;
+    t.count = (int)MIN(n, DAISY_GRAPH);
+    for (int i = 0; i < t.count; i++) t.times[t.count - 1 - i] = 1e3 * recent[i];
+    qsort(recent, n, sizeof *recent, byValue);
+    double low = part(recent, n, .99);
+    t.low = low > 0 ? 1 / low : 0;
+    stats = t;
+    os_unfair_lock_unlock(&lock);
+}
+void daisy_perf_read(daisy_perf_stats *out) {
+    os_unfair_lock_lock(&lock);
+    *out = stats;
+    os_unfair_lock_unlock(&lock);
+    if (!out->limit) out->limit = "starting";
+}
+
+static void printHitches(void) {
+    static uint32_t printed, left = 400;
+    hitch h[HITCHES];
+    os_unfair_lock_lock(&lock);
+    uint32_t n = MIN(hitchCount - printed, HITCHES);
+    for (uint32_t i = 0; i < n; i++) h[i] = hitches[(hitchCount - n + i) % HITCHES];
+    printed = hitchCount;
+    os_unfair_lock_unlock(&lock);
+    for (uint32_t i = 0; i < n && left; i++, left--) {
+        const daisy_frame_parts *p = &h[i].parts;
+        fprintf(stderr, "perf: hitch +%.1fs %.0f ms, usually %.0f: shaders %.0f, pipelines %.0f, uploads %.0f, screen %.0f, draws %.0f, files %.0f, idle %.0f, clock %.0f; "
+                "ran %.0f; GPU %.0f; %u draws, %u passes, %u uploads of %u KB, %u textures, %u pipelines\n",
+                logTime(h[i].at), 1e3 * h[i].took, 1e3 * h[i].usual, 1e3 * p->shaders, 1e3 * p->pipelines, 1e3 * p->uploads, 1e3 * p->screen, 1e3 * p->draws,
+                1e3 * p->files, 1e3 * p->idle, 1e3 * p->clock, 1e3 * p->running, 1e3 * h[i].gpu, p->calls, p->passes, p->upload_count, p->upload_kb, p->textures, p->new_pipelines);
+        for (int w = 0; w < WATCHED; w++) {
+            static place during[RECENT];
+            uint32_t k = 0;
+            for (uint32_t j = 0; j < MIN(watch[w].taken, RECENT); j++) {
+                place q = watch[w].recent[j];
+                if (q.at > h[i].at - h[i].took && q.at <= h[i].at) during[k++] = q;
+            }
+            char title[80];
+            snprintf(title, sizeof title, "perf:   %s was at", watch[w].name);
+            if (watch[w].id && k) places(title, during, k, 12);
+        }
+    }
+}
+
+static void report(mark *m, double now, uint32_t hitchesNow) {
+    static double times[FRAMES], screen[SHOWN], best;
+    static int left = 300, windows;
+    span s = since(m, now, times);
+    os_unfair_lock_lock(&lock);
+    uint32_t n = shownCount, lost = neverShown, w = width, h = height;
+    memcpy(screen, shown, n * sizeof *shown);
+    shownCount = neverShown = 0;
+    os_unfair_lock_unlock(&lock);
+    qsort(screen, n, sizeof *screen, byValue);
+    int thermal = (int)NSProcessInfo.processInfo.thermalState;
+    usage *top[8] = {0};
+    for (int i = 0; i < threadCount; i++) {
+        usage *u = &threads[i];
+        for (int k = 0; k < 8 && u; k++) if (!top[k] || u->window > top[k]->window) { usage *was = top[k]; top[k] = u; u = was; }
+    }
+    double most = top[0] ? top[0]->window : 0, median = part(times, s.n, .5), sum = 0;
+    for (uint32_t i = 0; i < s.n; i++) sum += times[i];
+    double fps = sum > 0 ? s.n / sum : 0;
+    fprintf(stderr, "perf: +%.1fs %.1f fps, limited by: %s | frame ms p50 %.1f p95 %.1f p99 %.1f worst %.0f | on screen p50 %.1f p95 %.1f p99 %.1f, %u never shown | GPU %.1f | %ux%u | %u hitches\n",
+            logTime(now), fps, s.n ? limitOf(fps, s.gpu / s.seconds, most / s.seconds, thermal) : "no frames", 1e3 * median, 1e3 * part(times, s.n, .95), 1e3 * part(times, s.n, .99),
+            1e3 * part(times, s.n, 1), 1e3 * part(screen, n, .5), 1e3 * part(screen, n, .95), 1e3 * part(screen, n, .99), lost, s.n ? 1e3 * s.gpu / s.n : 0, w, h, hitchesNow);
+    double each = 1e3 / MAX(s.n, 1);
+    fprintf(stderr, "perf: processor: %.2f GHz on average (fast cores %.2f for %.0f%% of the time, others %.2f); %.1f cores busy, %.1f ms/frame queued for one; %.0f M instructions/frame\n",
+            s.ghz, s.fastGHz, s.busy > 0 ? 100 * s.fast / s.busy : 0, s.slowGHz, s.busy / s.seconds, each * s.queued, s.instructions / 1e6 / MAX(s.n, 1));
+    char line[1024];
+    size_t at = snprintf(line, sizeof line, "perf: threads, ms/frame:");
+    for (int k = 0; k < 8 && top[k] && top[k]->window * each > .2; k++)
+        at += snprintf(line + at, sizeof line - at, "%s %s %.1f (priority %d)", k ? "," : "", top[k]->name, each * top[k]->window, top[k]->priority);
+    fprintf(stderr, "%s\n", line);
+    uint32_t used, available;
+    memoryNow(&used, &available);
+    UIDevice *device = UIDevice.currentDevice;
+    fprintf(stderr, "perf: device: %u MB used, %u more allowed; thermal %d%s; battery %.0f%%%s\n", used, available, thermal,
+            NSProcessInfo.processInfo.lowPowerModeEnabled ? ", low power mode" : "", 100 * device.batteryLevel,
+            device.batteryState == UIDeviceBatteryStateCharging || device.batteryState == UIDeviceBatteryStateFull ? ", charging" : "");
+    static double before[3];
+    double waits[3];
+    pe2_spin_times(waits);
+    const char *state[] = {"none", "off", "on"};
+    fprintf(stderr, "perf: rests: waiting threads %s, %.1f ms/frame in such loops, %.0f rests/frame, late %.2f ms on average; between frames %s\n", state[pe2_resting(1)+1],
+            each * (waits[0] - before[0]), (waits[1] - before[1]) / MAX(s.n, 1), waits[1] > before[1] ? 1e3 * (waits[2] - before[2]) / (waits[1] - before[1]) : 0, state[pe2_resting(0)+1]);
+    memcpy(before, waits, sizeof waits);
+    // Where the busiest threads were: in every slow stretch, and now and then in a good one to compare with. The best
+    // median forgets slowly, so a fast menu does not make the whole game look slow.
+    if (median > 0) best = best > 0 ? MIN(best * 1.05, median) : median;
+    BOOL slow = s.n && (median > 1.12 * best || part(times, s.n, .95) > 1.4 * best);
+    if (left > 0 && (slow || windows % 24 == 2)) {
+        left--;
+        for (int i = 0; i < WATCHED; i++) if (watch[i].id && watch[i].count) {
+            char title[96];
+            snprintf(title, sizeof title, "perf: %u samples (%s) of %s:", watch[i].count, slow ? "slow" : "usual", watch[i].name);
+            places(title, watch[i].window, watch[i].count, 90);
+        }
+    }
+    windows++;
+    for (int i = 0; i < threadCount; i++) threads[i].window = 0;
+}
+
+static void *monitor(void *unused) {
+    pthread_setname_np("daisy.monitor");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    static double times[FRAMES];
+    static mark second, window;
+    uint32_t hitchesBefore = 0;
+    int ticks = 0;
+    double now = CACurrentMediaTime();
+    BOOL fresh = YES;
+    for (;;) {
+        @autoreleasepool {
+            if (away) { usleep(250000); fresh = YES; continue; }
+            if (fresh) {                                  // the first look, or back from the background: count from here
+                now = CACurrentMediaTime();
+                since(&second, now, times); since(&window, now, times);
+                measureThreads(0);
+                for (int i = 0; i < threadCount; i++) threads[i].window = 0;
+                ticks = 0; fresh = NO;
+            }
+            usleep(10000);
+            now = CACurrentMediaTime();
+            for (int w = 0; w < WATCHED; w++) if (watch[w].port) sample(&watch[w], now);
+            printHitches();
+            if (now - second.at < 1) continue;
+            measureThreads(now - second.at);
+            readSecond(&second, now);
+            if (++ticks % 5 == 0) {
+                os_unfair_lock_lock(&lock);
+                uint32_t count = hitchCount;
+                os_unfair_lock_unlock(&lock);
+                report(&window, now, count - hitchesBefore);
+                hitchesBefore = count;
+            }
+            if (ticks % 5 == 0 || ticks == 1) chooseThreads();
+        }
+    }
+    return NULL;
+}

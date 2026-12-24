@@ -233,7 +233,6 @@ NATIVE(kernel32, InterlockedCompareExchange, 3) {
 static __thread double t_file, t_idle;
 static double secs(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
 void pe2_file_time(double t) { t_file += t; }
-void pe2_thread_times(double *file, double *idle) { *file = t_file; *idle = t_idle; }
 
 /* ---------------- critical sections: struct {DebugInfo, LockCount, RecursionCount, OwningThread, LockSemaphore, SpinCount} ---------------- */
 /* cs[4] (LockSemaphore) holds 0x80000000 | index of a native recursive mutex; deleted indices are reused */
@@ -397,6 +396,7 @@ static void *thread_main(void *arg) {
     while (o->suspended) pthread_cond_wait(&g_wc, &g_wl);
     pthread_mutex_unlock(&g_wl);
     t_self = o; prio_apply(o->prio);
+    char name[32]; snprintf(name, sizeof name, "game 0x%08x", (uint32_t)o->start); pthread_setname_np(name);   /* the monitor and a profiler tell threads by it */
     pe2_thread_attach(1);
     uint32_t r = (uint32_t)pe2_callback(o->start, &o->param, 1);
     pthread_mutex_lock(&g_wl); o->exitcode = r; o->signaled = 1; wake_all(); pthread_mutex_unlock(&g_wl);
@@ -832,9 +832,39 @@ static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_UPTIME_RA
 static uint64_t unix_to_ft(uint64_t ns) { return ns / 100 + 116444736000000000ull; }
 static void put64(uint32_t p, uint64_t v) { memcpy(P(p), &v, 8); }
 static uint64_t get64(uint32_t p) { uint64_t v; memcpy(&v, P(p), 8); return v; }
-NATIVE(kernel32, GetTickCount, 0) { return (uint32_t)(mono_ns() / 1000000); }
+/* A program that holds a frame rate often asks the clock over and over until the time has come, which keeps a core at
+   full speed for nothing. The time is all such a loop looks at, so its thread can sleep a moment between two answers:
+   the program still reads the true time and still decides when to go on, at most one rest late. A loop counts as
+   waiting only after WAIT_CALLS calls under WAIT_GAP apart from one place with the same registers (a64_same_call).
+   A system that wakes the thread late three times running gets no rests for two seconds. */
+enum { WAIT_CALLS = 100, WAIT_GAP = 1000, WAIT_FIRST = 20000, REST = 250000, REST_LATE = 1000000 };   /* ns */
+static _Atomic int g_rest = -1;
+static __thread double t_clock; static _Atomic uint64_t g_clock_all, g_late_all, g_latest; static _Atomic uint32_t g_rests;   /* the rest: nanoseconds, of all threads */
+__attribute__((weak)) uint32_t a64_same_call(void) { return 0; }        /* the x86 route does not say: no rests */
+int pe2_clock_rest(int on) { g_rest = on; return 1; }
+__attribute__((weak)) int pe2_spin_resting(void) { return -1; }
+int pe2_resting(int which) { return which ? pe2_spin_resting() : g_rest != 0; }   /* for the log: 0 between frames, 1 waiting threads */
+static uint64_t clock_ns(void) {
+    static __thread uint64_t first, last, none_before; static __thread uint32_t run, strikes; static __thread int waiting;
+    uint64_t now = mono_ns();
+    if (!a64_same_call() || now - last > WAIT_GAP) { first = last = now; run = 0; waiting = 0; return now; }
+    if (!waiting && (++run < WAIT_CALLS || now - first < WAIT_FIRST)) { last = now; return now; }
+    uint64_t spent = now - (waiting ? last : first); t_clock += spent / 1e9; g_clock_all += spent; waiting = 1; last = now;
+    if (g_rest < 0) { const char *e = getenv("PE2_CLOCK_REST"); g_rest = e ? atoi(e) != 0 : TARGET_OS_IPHONE; }
+    if (!g_rest || now < none_before) return now;
+    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    mach_wait_until(mach_absolute_time() + (uint64_t)REST * tb.denom / tb.numer);
+    uint64_t up = mono_ns(), late = up - now > REST ? up - now - REST : 0;
+    t_clock += (up - now) / 1e9; g_clock_all += up - now; g_rests++; g_late_all += late;
+    for (uint64_t was = g_latest; late > was && !atomic_compare_exchange_weak(&g_latest, &was, late);) {}
+    if (late < REST_LATE) strikes = 0; else if (++strikes == 3) { strikes = 0; none_before = up + 2000000000ull; }
+    return last = up;
+}
+uint64_t pe2_clock_ns(void) { return clock_ns(); }
+void pe2_thread_times(double t[7]) { t[0] = t_file; t[1] = t_idle; t[2] = t_clock; t[3] = g_rests; t[4] = g_late_all / 1e9; t[5] = atomic_exchange(&g_latest, 0) / 1e9; t[6] = g_clock_all / 1e9; }
+NATIVE(kernel32, GetTickCount, 0) { return (uint32_t)(clock_ns() / 1000000); }
 NATIVE(kernel32, QueryPerformanceFrequency, 1) { put64(a[0], 10000000); return 1; }
-NATIVE(kernel32, QueryPerformanceCounter, 1) { put64(a[0], mono_ns() / 100); return 1; }
+NATIVE(kernel32, QueryPerformanceCounter, 1) { put64(a[0], clock_ns() / 100); return 1; }
 NATIVE(kernel32, GetSystemTimeAsFileTime, 1) { put64(a[0], unix_to_ft(now_ns())); return 0; }
 static void tm_to_st(struct tm *t, uint32_t ms, uint16_t *s) {
     s[0] = t->tm_year + 1900; s[1] = t->tm_mon + 1; s[2] = t->tm_wday; s[3] = t->tm_mday;
@@ -1010,7 +1040,7 @@ NATIVE(kernel32, OutputDebugStringW, 1) {
     char *u = w2u(P(a[0])); if (u) { fprintf(stderr, "dbg: %s%s", u, *u && u[strlen(u) - 1] == '\n' ? "" : "\n"); free(u); }
     return 0;
 }
-NATIVE(kernel32, GetTickCount64, 0) { return mono_ns() / 1000000; }
+NATIVE(kernel32, GetTickCount64, 0) { return clock_ns() / 1000000; }
 NATIVE(kernel32, QueryDepthSList, 1) { return 0; }
 
 /* ---------------- multimedia timers (winmm): one thread per timer calls the program's procedure

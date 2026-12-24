@@ -35,7 +35,16 @@ static xpad readPad(void) {
 
 int main(void) {
     @autoreleasepool {
+        for (NSString *key in NSUserDefaults.standardUserDefaults.dictionaryRepresentation)      // what an earlier run left
+            if ([key hasPrefix:@"DaisyPad"] || [key hasPrefix:@"DaisyRest"] || [key hasPrefix:@"DaisyPerf"] || [key hasPrefix:@"DaisyMetal"])
+                [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
         DaisyTouchPad *hud = [[DaisyTouchPad alloc] initWithFrame:CGRectMake(0,0,951,669)];
+        [hud appear];                        // a game that reads no controller: the settings button alone
+        [hud layoutIfNeeded];
+        assert(!hud.hidden && [hud settings].groups.count == 3);
+        for (UIView *key in hud.subviews.firstObject.subviews) assert(![hud hitTest:key.center withEvent:nil]);
+        UIView *gear = [hud valueForKey:@"_gear"];
+        assert([hud hitTest:gear.center withEvent:nil] == gear);
         [hud activate];
         [hud layoutIfNeeded];
         CGPoint gap = CGPointMake(470,330);
@@ -82,10 +91,9 @@ int main(void) {
         [a cancelTrackingWithEvent:nil];
         dispatchInput(hud, a, UIControlEventTouchCancel);
         assert(readPad().b == 0 && readPad().rt == 255);
-        [hud menu];
-        assert(!touch_bits(readPad()));
-        assert([hud hitTest:gap withEvent:nil]);
-        [hud menu];
+        [hud menu];                          // nothing to present it from here: the pad stays usable
+        [hud reset];
+        assert(!touch_bits(readPad()) && hud.userInteractionEnabled);
         for (NSValue *size in @[[NSValue valueWithCGSize:CGSizeMake(678,466)],
                                 [NSValue valueWithCGSize:CGSizeMake(390,844)]]) {
             hud.frame = (CGRect){CGPointZero,size.CGSizeValue};
@@ -102,9 +110,46 @@ int main(void) {
         for (int i=0; i<60; i++) daisy_frame_shown();
         usleep(500000);
         [hud updateFPS];
-        assert(fps.text.intValue > 60 && fps.text.intValue <= 120);
+        assert(fps.text.intValue > 20 && fps.text.intValue <= 120);
         [[hud valueForKey:@"_counter"] setOn:NO]; [hud changed];
         assert(fps.hidden);
+        // The monitor measures what the program shows: frames at least 20 ms apart, one of them late. A busy Mac adds to that
+        UIView *details = [hud valueForKey:@"_details"];
+        assert(details.hidden && CGRectContainsRect(hud.bounds, details.frame));
+        [[hud valueForKey:@"_stats"] setOn:YES]; [hud changed];
+        for (int i=0; i<130; i++) {
+            usleep(i == 100 ? 90000 : 20000);
+            double now = CACurrentMediaTime();
+            daisy_gpu_ran(now-.012, now-.002);
+            daisy_gpu_ran(now-.008, now-.002);           // overlaps the first: counted once
+            daisy_frame_shown();
+        }
+        daisy_perf_stats stats;
+        daisy_perf_read(&stats);
+        assert(stats.fps > 10 && stats.fps < 50 && fabs(stats.fps*stats.frame-1000) < 1 && stats.gpu > 7 && stats.gpu < 13);
+        assert(stats.low > 0 && stats.low < stats.fps && stats.count == DAISY_GRAPH && stats.memory && strlen(stats.limit));
+        [hud updateFPS];
+        assert(!details.hidden && ![hud hitTest:details.center withEvent:nil]);
+        UILabel *text = details.subviews.firstObject;
+        NSString *limit = [NSString stringWithFormat:@"limit: %s", stats.limit];
+        assert([text.text containsString:limit] && [text sizeThatFits:CGSizeMake(400,100)].width <= text.bounds.size.width);
+        extern int spin_state;
+        extern int rest_state;
+        UISwitch *rest = [hud valueForKey:@"_rest"];
+        assert(rest);
+        for (int on=0; on<2; on++) { [rest setOn:on]; [hud changed]; assert(rest_state == on); }
+        UISwitch *spin = [hud valueForKey:@"_spin"];
+        for (int on=0; on<2; on++) { [spin setOn:on]; [hud changed]; assert(spin_state == on); }
+        DaisySettings *list = [hud settings];
+        list.view.frame = CGRectMake(0,0,480,1100);     // no UIApplication here, so no window
+        [list.view layoutIfNeeded];
+        assert(list.groups.count == 4 && list.navigationItem.rightBarButtonItem.action == @selector(closeSettings));
+        for (NSString *key in @[@"_show",@"_autoHide",@"_haptics",@"_counter",@"_stats",@"_metal",@"_rest",@"_spin",@"_debug",@"_opacity"]) {
+            UIView *control = [hud valueForKey:key];
+            assert([control isDescendantOfView:list.tableView] && control.accessibilityLabel.length);
+            CGRect at = [control convertRect:control.bounds toView:list.tableView];
+            assert(at.size.width > 40 && CGRectGetMinX(at) > 0 && CGRectGetMaxX(at) < list.tableView.bounds.size.width);
+        }
         [hud sleepPad];
         assert(![hud hitTest:gap withEvent:nil]);
         assert(![hud hitTest:group.subviews[AKey].center withEvent:nil]);

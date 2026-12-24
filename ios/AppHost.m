@@ -147,6 +147,7 @@ typedef struct {
 } GuestLaunchCtx;
 
 static void *guestThreadMain(void *arg) {
+    pthread_setname_np("game main");
     @autoreleasepool {
         GuestLaunchCtx *ctx = (GuestLaunchCtx *)arg;
         void (^completion)(NSString *) = ctx->completion;

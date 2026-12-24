@@ -1,0 +1,30 @@
+#pragma once
+// Frame, thread and device measurements for every program, whatever it draws with. A renderer calls
+// daisy_next_drawable, daisy_gpu_ran and daisy_frame_shown; the settings sheet, the HUD and the log follow from those.
+#include <stdint.h>
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+id<CAMetalDrawable> daisy_next_drawable(CAMetalLayer *layer);   // [layer nextDrawable], measured
+#endif
+
+// What a renderer knows about the frame it is about to show: seconds of the presenting thread, then counts. Optional.
+typedef struct {
+    double shaders, pipelines, uploads, screen, draws, files, idle, clock, running;
+    uint32_t calls, passes, upload_count, upload_kb, textures, new_pipelines;
+} daisy_frame_parts;
+void daisy_frame_detail(const daisy_frame_parts *parts);
+void daisy_frame_shown(void);                                    // once per frame, on the thread that presents
+void daisy_gpu_ran(double start, double end);                    // a finished command buffer's GPU times
+
+enum { DAISY_GRAPH = 120 };
+typedef struct {
+    double fps, frame, low, thread, cores, ghz, gpu;             // ms per frame, except fps, low (1% low, fps), cores and GHz
+    uint32_t memory, available, width, height;                   // MB; available is 0 where the system does not say
+    int thermal, count;
+    const char *limit;                                           // what holds the frame rate now
+    float times[DAISY_GRAPH];                                    // the latest frames, oldest first, ms
+} daisy_perf_stats;
+uint64_t daisy_frames(void);
+void daisy_perf_read(daisy_perf_stats *stats);
+void daisy_metal_hud(int on);                                    // Apple's own HUD on every layer the program draws to

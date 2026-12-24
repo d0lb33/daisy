@@ -886,7 +886,7 @@ static uint32_t draw_one(device *d, uint32_t prim, uint32_t count, int indexed, 
             for (int i = 0; i < 15; i++) {              /* 16 + 15 is past Metal's last buffer */
                 if (!(used >> i & 1)) continue;
                 res *b = R(s->stream[i]);
-                if (!b) { bind_vb(e, g_dev->ring[0], 0, 16 + i); continue; }
+                if (!b || !b->bk) { bind_vb(e, g_dev->ring[0], 0, 16 + i); continue; }
                 b->bk->last_use = d->submit;
                 bind_vb(e, b->bk->buf, s->stream_off[i], 16 + i);
             }
@@ -929,7 +929,7 @@ static uint32_t draw_one(device *d, uint32_t prim, uint32_t count, int indexed, 
             const uint8_t *src = 0; int i16 = 1;
             if (indexed) {
                 if (up_ib) { src = up_ib; i16 = up_ifmt == 101; }
-                else { res *ib = R(s->indices); if (!ib) return D3D_OK; src = ib->bk->mem; i16 = ib->fmt == 101; src += start * (i16 ? 2 : 4); }
+                else { res *ib = R(s->indices); if (!ib || !ib->bk) return D3D_OK; src = ib->bk->mem; i16 = ib->fmt == 101; src += start * (i16 ? 2 : 4); }
             }
             for (uint32_t t = 0; t < tris; t++) {
                 uint32_t v[3] = {0, t + 1, t + 2};
@@ -950,7 +950,7 @@ static uint32_t draw_one(device *d, uint32_t prim, uint32_t count, int indexed, 
         if (up_ib) {
             i16 = up_ifmt == 101; void *dst; ioff = ring_alloc(d, nv * (i16 ? 2 : 4), 4, &dst, &ibuf); if (!dst) return D3D_OK; memcpy(dst, up_ib, nv * (i16 ? 2 : 4));
         } else {
-            res *ib = R(s->indices); if (!ib) return D3D_OK;
+            res *ib = R(s->indices); if (!ib || !ib->bk) return D3D_OK;
             i16 = ib->fmt == 101; ib->bk->last_use = d->submit;
             if (((uint64_t)start + nv) * (i16 ? 2 : 4) > ib->size) return D3D_OK;
 #if defined(DAISY_IOS_D3D9) && TARGET_OS_SIMULATOR

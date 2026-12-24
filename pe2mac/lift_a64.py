@@ -127,6 +127,9 @@ class Lifter:
         # stopped thread's registers are exact, never a block's entry state with newer values only in host registers.
         # Every cycle of blocks has an edge to the same or a lower address (or goes through a64_go, which polls too)
         self.safepoints = False
+        # rests for loops that wait for another thread (a Windows program, lift()); see waits()
+        self.rests = False
+        self.waiting = {}
         self.bstart = None
         self.W = bits // 8                               # stack slot and pointer size
         self.T = 'uint32_t' if bits == 32 else 'uint64_t'   # a register value
@@ -208,6 +211,75 @@ class Lifter:
             i = ins[rva]
             prev_end = rva + i.size if flow_mn(i.mnemonic) not in ('ret', 'jmp') else None
         return L
+
+    WAIT_WRITES = {'mov', 'movzx', 'movsx', 'movsxd', 'lea', 'and', 'or', 'xor', 'add', 'sub', 'shl', 'shr', 'sar'}
+    WAIT_READS = {'cmp', 'test', 'nop', 'pause', 'lfence'}
+
+    def wait_block(self, start):
+        """(where the block goes, the registers it writes, those it reads as they were before it) when all it does is
+        read memory, compute from that and branch; None otherwise"""
+        ins, base, r = self.rw.insns, self.pe.base, start
+        while True:                                 # by name alone first: this rules out nearly every block
+            i = ins[r]; m = i.mnemonic; r += i.size
+            if m in JCC or m == 'jmp': break
+            if m not in self.WAIT_WRITES and m not in self.WAIT_READS: return None
+            if r in self.blocks or r not in ins: break
+        r = start
+        wrote, before, fresh = set(), set(), {}     # fresh: how many low bytes of a register this block has set
+        while True:
+            i = ins[r]; nxt = r + i.size; m = flow_mn(i.mnemonic); ops = i.operands
+            if m in JCC or m == 'jmp':
+                if ops[0].type != X.X86_OP_IMM: return None
+                to = {ops[0].imm - base} | ({nxt} if m in JCC else set())
+                return (to, wrote, before) if all(t in self.blocks for t in to) else None
+            if m not in self.WAIT_WRITES and m not in self.WAIT_READS or i.prefix[0] == 0xf0: return None
+            if m in self.WAIT_WRITES:
+                if ops[0].type != X.X86_OP_REG or self.reg(ops[0].reg) not in self.names: return None
+                clear = m in ('xor', 'sub') and ops[1].type == X.X86_OP_REG and ops[1].reg == ops[0].reg
+                # a compare may look at anything: it keeps nothing. What is kept must come from this round
+                reads = set() if clear else {o.reg for o in ops[1:] if o.type == X.X86_OP_REG} | \
+                    {x for o in ops if o.type == X.X86_OP_MEM for x in (o.mem.base, o.mem.index) if x}
+                if m not in ('mov', 'movzx', 'movsx', 'movsxd', 'lea') and not clear: reads.add(ops[0].reg)
+                for x in reads:
+                    n = self.names.get(self.reg(x))
+                    if n is None and self.reg(x) != 'rip': return None
+                    if n and fresh.get(n[0], 0) < (8 if n[2] else n[1]): before.add(n[0])
+                dst = self.names[self.reg(ops[0].reg)]
+                wrote.add(dst[0])
+                # a 32-bit write sets the whole register; a smaller one leaves the rest as it was
+                size = 8 if dst[1] >= 4 else 0 if dst[2] else dst[1]
+                fresh[dst[0]] = max(size, fresh.get(dst[0], 0))
+            if nxt in self.blocks or nxt not in ins:
+                return ({nxt}, wrote, before) if nxt in self.blocks else None
+            r = nxt
+
+    def waits(self):
+        """{block: loop} of the loops that only wait for another thread: every block of them only reads memory, and no
+        round leaves the next one anything but what it read. Nothing such a loop does can end it"""
+        info = {b: w for b in self.blocks for w in [self.wait_block(b)] if w}
+        out, index, low, stack, on = {}, {}, {}, [], set()
+        for root in sorted(info):                       # Tarjan's strongly connected components, without recursion
+            if root in index: continue
+            work = [(root, iter(sorted(info[root][0])))]
+            index[root] = low[root] = len(index); stack.append(root); on.add(root)
+            while work:
+                b, todo = work[-1]
+                for t in todo:
+                    if t not in info: continue
+                    if t not in index:
+                        index[t] = low[t] = len(index); stack.append(t); on.add(t)
+                        work.append((t, iter(sorted(info[t][0])))); break
+                    if t in on: low[b] = min(low[b], index[t])
+                else:
+                    work.pop()
+                    if work: low[work[-1][0]] = min(low[work[-1][0]], low[b])
+                    if low[b] != index[b]: continue
+                    loop = set()
+                    while b not in loop: loop.add(stack[-1]); on.discard(stack.pop())
+                    if len(loop) == 1 and b not in info[b][0]: continue
+                    if set().union(*(info[x][1] for x in loop)) & set().union(*(info[x][2] for x in loop)): continue
+                    out.update({x: b for x in loop})
+        return out
 
     def B(self, rva):
         return f'{self.prefix}_B{rva + self.pe.base:08x}'
@@ -341,6 +413,15 @@ class Lifter:
     POLL = 'if (__builtin_expect(__atomic_load_n(c->poll, __ATOMIC_RELAXED), 0))'
 
     def goto(self, rva):
+        w = self.waiting.get(self.bstart)
+        if w is not None:
+            # another round of the waiting loop is counted at its backward edges; leaving it ends the count
+            again = self.waiting.get(rva) == w
+            count = 'if (__builtin_expect(++c->spin > 200, 0)) a64_spin(c);' if again and rva <= self.bstart else '' if again else 'c->spin = 0;'
+            return ([count] if count else []) + self.go_on(rva)
+        return self.go_on(rva)
+
+    def go_on(self, rva):
         if rva == self.top:
             # a branch back to the start of this block (a loop that is one block): the registers and flags stay in
             # locals; going round through cpu_t stored and reloaded all of them on every iteration
@@ -1655,6 +1736,7 @@ class Lifter:
         pe, ins = self.pe, self.rw.insns
         self.blocks = self.leaders()
         order = sorted(self.blocks)
+        self.waiting = self.waits() if self.rests else {}
         os.makedirs(outdir, exist_ok=True)
         gen = '/* generated by pe2mac/lift_a64.py - do not edit */\n'
         g64 = '#define GUEST64 1\n' if self.bits == 64 else ''
@@ -1694,7 +1776,7 @@ class Lifter:
                         '    {0, 0}\n')
                 f.write(f'}};\nconst a64_mod64 {prefix}_mod = {{{pe.base:#x}ull, {len(order)}u, {int(self.vexmiss > 0)}u, map, {len(sigs)}u, sig}};\n')
         files.append(os.path.join(outdir, f'{prefix}_map.c'))
-        self.stats = dict(blocks=len(order), instructions=len(ins), shards=len(files) - 1)
+        self.stats = dict(blocks=len(order), instructions=len(ins), shards=len(files) - 1, waits=len(set(self.waiting.values())))
         return files
 
     # ---------- argument kinds (64-bit): what a native caller of a program function needs to know
@@ -2765,6 +2847,7 @@ def lift(path, prefix, outdir, base=None):
         rw.discover()
         lf = Lifter(rw, 32)
         lf.safepoints = True             # runtime/arm64/glue.c and k32_core.c: the collector's stop
+    lf.rests = True                      # runtime/arm64/spin.h
     files = lf.emit(prefix, outdir)
     return rw.pe, rw, lf, files
 

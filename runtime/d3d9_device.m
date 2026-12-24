@@ -6,11 +6,20 @@
  * draw or clear for the bound targets and closes when targets change, an upload needs a blit, or the frame ends.
  */
 #include "d3d9_priv.h"
+#ifdef DAISY_TOUCH_CONTROLLER
+#import "PerfMonitor.h"      /* what the HUD and the log are made from */
+#endif
 #ifdef DAISY_IOS_D3D9
 #include "bc_upload.h"
 #endif
 #include <TargetConditionals.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <sys/resource.h>
 #include <pthread.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -22,6 +31,7 @@ __attribute__((weak)) int pe2_present_surface(CAMetalLayer *ly, id<MTLTexture> s
 void pe2_window_size(gp h, int *cw, int *ch);
 void pe2_d3d_caps(uint32_t *c);
 device *g_dev;
+static _Atomic uint64_t d3d_gpu_ns;   /* what the GPU was busy for since the last report, added up as command buffers finish */
 
 /* ---------------- formats (unsupported packed 16-bit formats are widened to BGRA8 on upload) ---------------- */
 #define SWZ(r, g, b, a) {MTLTextureSwizzle##r, MTLTextureSwizzle##g, MTLTextureSwizzle##b, MTLTextureSwizzle##a}
@@ -102,8 +112,36 @@ static void vtables(void) {
     g_vt[K_SB] = vt_make("D3DStateBlock", SB_M, 6, 0, 0, 0, 0);
     g_vt[K_SWAP] = vt_make("D3DSwap", SWAP_M, 10, 0, 0, 0, 0);
 }
+/* A program's last Release destroys an object, but the device keeps what is bound to it alive, and state blocks what
+   they recorded. So a released object waits in g_dying, and the frame's end frees those nothing holds any more. What
+   is left of a freed object, its few hundred bytes, serves again only after SPARES others: a program that still
+   touches one it just released finds an empty object rather than somebody else's. */
+enum { SPARES = 1024 };
+static pthread_mutex_t g_dying_lock = PTHREAD_MUTEX_INITIALIZER;   /* guards the lists below: programs release on any thread */
+static res *g_dying, *g_blocks;                                    /* released; the state blocks alive */
+static struct { res *first, *last; uint32_t n; } g_spare[K_VOLUME + 1];
+static _Atomic int64_t g_mem_tex, g_mem_shadow, g_mem_buf, g_mem_idle; static uint32_t g_freed;
+static res *root_of(res *r) { return r->parent ? r->parent : r; }
+static uint32_t res_addref(res *r) { return atomic_fetch_add(&r->ref, 1) + 1; }
+static void res_unref(res *r) {                                    /* one reference went: queue what it may have ended */
+    res *t = root_of(r);
+    pthread_mutex_lock(&g_dying_lock);
+    if (!t->dying) { t->dying = 1; t->next = g_dying; g_dying = t; }
+    pthread_mutex_unlock(&g_dying_lock);
+}
+static uint32_t res_release(res *r) {
+    uint32_t n = atomic_load(&r->ref);
+    while (n && !atomic_compare_exchange_weak(&r->ref, &n, n - 1)) {}
+    if (n == 1) res_unref(r);
+    return n ? n - 1 : 0;
+}
 res *res_new(int kind) {
     vtables();
+    pthread_mutex_lock(&g_dying_lock);
+    res *old = g_spare[kind].n > SPARES ? g_spare[kind].first : 0;
+    if (old) { g_spare[kind].first = old->next; g_spare[kind].n--; }
+    pthread_mutex_unlock(&g_dying_lock);
+    if (old) { uint32_t obj = old->obj; memset(old, 0, sizeof *old); old->kind = kind; old->ref = 1; old->obj = obj; return old; }
     res *r = calloc(1, sizeof *r); r->kind = kind; r->ref = 1;
     uint32_t *o = com_new(g_vt[kind], 32);   /* com_new writes the whole vtable pointer (64 bits in the 64-bit build) */
     uint64_t p = (uint64_t)(uintptr_t)r; memcpy(o + CO_RES, &p, 8); o[CO_KIND] = kind;
@@ -121,6 +159,10 @@ void cmd_begin(device *d) {
     uint64_t id_ = d->submit; device *dd = d;
     [d->cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
         if (cb.status == MTLCommandBufferStatusError) fprintf(stderr, "d3d: command buffer failed: %s\n", cb.error.localizedDescription.UTF8String);
+#ifdef DAISY_TOUCH_CONTROLLER
+        daisy_gpu_ran(cb.GPUStartTime, cb.GPUEndTime);
+#endif
+        atomic_fetch_add(&d3d_gpu_ns, cb.GPUEndTime > cb.GPUStartTime ? (uint64_t)(1e9 * (cb.GPUEndTime - cb.GPUStartTime)) : 0);
         atomic_store(&dd->done, id_);
     }];
 }
@@ -168,12 +210,13 @@ static res *tex_create(device *d, int kind, uint32_t w, uint32_t h, uint32_t dep
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
     if ((usage & 3) || fi->depth) td.usage |= MTLTextureUsageRenderTarget;
     td.storageMode = MTLStorageModePrivate;
-    t->tex = [d->dev newTextureWithDescriptor:td];
+    t->tex = [d->dev newTextureWithDescriptor:td]; d->n_tex++;
     [td release];
     if (!t->tex) { fprintf(stderr, "d3d: newTexture %ux%u fmt %#x failed\n", w, h, fmt); return 0; }
     if (fi->has_sw) t->view = [t->tex newTextureViewWithPixelFormat:fi->mtl textureType:t->tex.textureType levels:NSMakeRange(0, t->levels) slices:NSMakeRange(0, t->faces) swizzle:fi->sw];
     else t->view = [t->tex retain];
     uint32_t nsub = t->levels * t->faces;
+    atomic_fetch_add(&g_mem_tex, t->tex.allocatedSize);
     t->sub_obj = calloc(nsub, 4); t->shadow = calloc(nsub, sizeof(uint8_t *)); t->pitch = calloc(nsub, 4); t->slice = calloc(nsub, 4);
     if (fi->depth || (usage & 1)) {          /* targets start defined: clear them once */
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -199,7 +242,7 @@ static res *surface_for(res *t, uint32_t level, uint32_t face) {
 static res *surf_create(device *d, uint32_t w, uint32_t h, uint32_t fmt, uint32_t usage) {
     res *t = tex_create(d, K_TEX, w, h, 1, 1, usage, fmt, 0);
     if (!t) return 0;
-    res *s = surface_for(t, 0, 0); s->ref = 1;
+    res *s = surface_for(t, 0, 0); s->ref = 1; t->ref = 0;   /* the program only ever sees the surface */
     return s;
 }
 static void readback(device *d, res *t, uint32_t l, uint32_t face) {
@@ -220,7 +263,7 @@ static void readback(device *d, res *t, uint32_t l, uint32_t face) {
 static uint8_t *lock_sub(device *d, res *t, uint32_t l, uint32_t face, uint32_t *pitch_out, uint32_t *slice_out) {
     uint32_t i = face * t->levels + l, pitch, rows; level_pitch(t, l, &pitch, &rows);
     uint32_t w, h, dd; level_dims(t, l, &w, &h, &dd);
-    if (!t->shadow[i]) { t->shadow[i] = SH_ALLOC(pitch * rows * dd); t->pitch[i] = pitch; t->slice[i] = pitch * rows; }
+    if (!t->shadow[i]) { t->shadow[i] = SH_ALLOC(pitch * rows * dd); atomic_fetch_add(&g_mem_shadow, pitch * rows * dd); t->pitch[i] = pitch; t->slice[i] = pitch * rows; }
     if (t->gpu_dirty) readback(d, t, l, face);
     *pitch_out = pitch; if (slice_out) *slice_out = pitch * rows;
     return t->shadow[i];
@@ -262,14 +305,14 @@ static void upload_sub(device *d, res *t, uint32_t l, uint32_t face) {
     if ((t->usage & 0x400) && l == 0 && t->levels > 1) [be generateMipmapsForTexture:t->tex];
     [be endEncoding];
     [b release];
-    d->t_upload += CACurrentMediaTime() - t0;
+    d->t_upload += CACurrentMediaTime() - t0; d->n_up++; d->up_bytes += dpitch * rows * dd;
 }
 
 /* ---------------- buffers ---------------- */
 static backing *bk_new(device *d, uint32_t size) {
     for (backing **pp = &d->free_bk; *pp; pp = &(*pp)->next) {
         backing *b = *pp;
-        if (b->size >= size && b->size <= size * 2 + 4096 && b->last_use <= atomic_load(&d->done)) { *pp = b->next; b->next = 0; return b; }
+        if (b->size >= size && b->size <= size * 2 + 4096 && b->last_use <= atomic_load(&d->done)) { *pp = b->next; b->next = 0; atomic_fetch_sub(&g_mem_idle, b->size); return b; }
     }
     if (size > UINT32_MAX - 0xfff) return 0;
     backing *b = calloc(1, sizeof *b);
@@ -286,9 +329,66 @@ static backing *bk_new(device *d, uint32_t size) {
     b->buf = [d->dev newBufferWithBytesNoCopy:b->mem length:b->size options:MTLResourceStorageModeShared deallocator:nil];
 #endif
     if (!b->buf) { pages_free(addr, b->size); free(b); return 0; }
+    atomic_fetch_add(&g_mem_buf, b->size);
     return b;
 }
-static void bk_retire(device *d, backing *b) { b->next = d->free_bk; d->free_bk = b; }
+static uint64_t g_sweep;
+static void bk_retire(device *d, backing *b) { b->retired = g_sweep; b->next = d->free_bk; d->free_bk = b; atomic_fetch_add(&g_mem_idle, b->size); }
+static void bk_trim(device *d) {                                   /* buffers nothing has asked for in two seconds */
+    for (backing **pp = &d->free_bk; *pp;) {
+        backing *b = *pp;
+        if (g_sweep - b->retired < 120 || b->last_use > atomic_load(&d->done)) { pp = &b->next; continue; }
+        *pp = b->next; [b->buf release]; pages_free(A32(b->mem), b->size);
+        atomic_fetch_sub(&g_mem_buf, b->size); atomic_fetch_sub(&g_mem_idle, b->size); free(b);
+    }
+}
+
+/* ---------------- released objects ---------------- */
+static void spare(res *r) {                                        /* the caller holds g_dying_lock */
+    r->next = 0; r->dying = 2;                                     /* a stray Release must not queue it again */
+    if (g_spare[r->kind].n++) g_spare[r->kind].last->next = r; else g_spare[r->kind].first = r;
+    g_spare[r->kind].last = r;
+}
+static void res_free(device *d, res *t) {
+    if (t->tex) {                                                  /* command buffers keep the textures they use */
+        atomic_fetch_sub(&g_mem_tex, t->tex.allocatedSize);
+        [t->view release]; [t->tex release]; t->view = t->tex = nil;
+        for (uint32_t i = 0; i < t->levels * t->faces; i++) {
+            if (t->shadow[i]) { uint32_t w, h, dd; level_dims(t, i % t->levels, &w, &h, &dd); atomic_fetch_sub(&g_mem_shadow, t->slice[i] * dd); SH_FREE(t->shadow[i]); }
+            if (t->sub_obj[i]) spare(R(t->sub_obj[i]));
+        }
+        free(t->sub_obj); free(t->shadow); free(t->pitch); free(t->slice); t->sub_obj = t->pitch = t->slice = 0; t->shadow = 0; t->levels = 0;
+    }
+    if (t->bk) { bk_retire(d, t->bk); t->bk = 0; }
+    g_freed++; spare(t);
+}
+static void hold(res *r) { if (r) root_of(r)->held = g_sweep; }
+static void hold_state(const dstate *s) {
+    for (int i = 0; i < 20; i++) hold(R(s->tex[i]));
+    for (int i = 0; i < 16; i++) hold(R(s->stream[i]));
+    hold(R(s->indices));
+}
+static void res_sweep(device *d) {
+    static int keep = -1; if (keep < 0) keep = getenv("PE2_NOFREE") != 0;   /* diagnosis, as in the heap */
+    g_sweep++;
+    if (keep) return;
+    pthread_mutex_lock(&g_dying_lock);
+    if (g_dying) {
+        hold_state(&d->s); if (d->rec) hold_state(&d->rec->s);
+        for (res *b = g_blocks; b; b = b->next) hold_state(&((sblock *)b->sb)->s);
+        for (int i = 0; i < 4; i++) hold(d->rt[i]);
+        hold(d->ds); hold(d->bb); hold(d->ds_auto);
+        for (res **pp = &g_dying; *pp;) {
+            res *t = *pp; uint32_t refs = t->ref;
+            for (uint32_t i = 0; t->sub_obj && i < t->levels * t->faces; i++) if (t->sub_obj[i]) refs += R(t->sub_obj[i])->ref;
+            if (!refs && t->held == g_sweep) { pp = &t->next; continue; }
+            *pp = t->next; t->dying = 0;                           /* taken up again (GetTexture), or gone */
+            if (!refs) res_free(d, t);
+        }
+    }
+    pthread_mutex_unlock(&g_dying_lock);
+    bk_trim(d);
+}
 
 /* ---------------- device ---------------- */
 static const char *DEV_M[] = {"QueryInterface","AddRef","Release","TestCooperativeLevel","GetAvailableTextureMem",
@@ -339,9 +439,11 @@ static void make_backbuffer(device *d) {
     uint32_t w = d->pp[0], h = d->pp[1];
     if (!w || !h) { int cw, ch; pe2_window_size(d->hwnd, &cw, &ch); w = cw; h = ch; d->pp[0] = w; d->pp[1] = h; }
     uint32_t f = d->pp[2] == 22 || d->pp[2] == 0 ? 21 : d->pp[2];
+    res *bb = d->bb, *ds = d->ds_auto;
     d->bb = surf_create(d, w, h, f, 1);
     d->ds_auto = d->pp[9] ? surf_create(d, w, h, d->pp[10], 2) : 0;
     d->rt[0] = d->bb; d->ds = d->ds_auto;
+    if (bb) res_release(bb); if (ds) res_release(ds);
     d->layer.drawableSize = CGSizeMake(w, h); [CATransaction flush];   /* this thread never sleeps in a run loop: send the change now */
     extern void pe2_set_mode(gp, int, int);
     if (!d->pp[8]) pe2_set_mode(d->hwnd, w, h);      /* exclusive fullscreen: the display is now this mode */
@@ -459,22 +561,77 @@ uint64_t pe2_frame_no(void) { return g_total_frames; }
 /* A steady frame rate hides single late frames, so each 5 second report also says how many took over 50 ms, and what
    the worst one spent its time on: making shaders and pipelines, uploading textures and buffers, waiting for the
    GPU and screen, or encoding draws. "other" is the game's own code, and the part of it this thread spent in file
-   reads and in waits, sleeps and locks. "running" is the frame's time on a CPU: much less than the frame, with little
+   reads, in waits, sleeps and locks, and in loops that wait on the clock. "running" is the frame's time on a CPU: much less than the frame, with little
    waiting, means the thread was kept off one. */
-static double g_last, g_worst; static int g_late; static uint32_t g_pipes, g_skips; static double g_part[5], g_file, g_idle, g_cpu;
+static double g_last, g_worst; static int g_late; static uint32_t g_pipes, g_skips, g_passes, g_ups, g_texs; static uint64_t g_up_bytes; static double g_part[5], g_file, g_idle, g_clock, g_cpu;
+/* The worst frame says nothing of the usual one, and a frame that holds the rate by waiting looks as busy as a slow
+   one. So each report also gives the average frame, with the program's waiting on the clock apart from its work, and
+   what the processor did for the whole process: how fast its fast cores ran tells a slowed-down phone from a program
+   with more to do. */
+static struct { int n; double t, part[5], own[7], cpu; } g_sum;
+#ifndef DAISY_TOUCH_CONTROLLER                 /* the monitor has this line for every renderer (ios/PerfMonitor.m) */
+extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *out);
+static struct rusage_info_v6 g_use; static double g_use_at;
+static void processor_report(double now, int frames) {
+    struct rusage_info_v6 u; memset(&u, 0, sizeof u);
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V6, (rusage_info_t *)&u)) return;
+    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    double s = 1e-9 * tb.numer / tb.denom, all = s * (u.ri_user_time + u.ri_system_time - g_use.ri_user_time - g_use.ri_system_time),
+           fast = s * (u.ri_user_ptime + u.ri_system_ptime - g_use.ri_user_ptime - g_use.ri_system_ptime), queued = s * (u.ri_runnable_time - g_use.ri_runnable_time) - all;
+    if (g_use_at && all > 0 && frames)
+        fprintf(stderr, "d3d: processor: %.2f GHz on average (fast cores %.2f for %.0f%% of the time, others %.2f); %.1f cores busy, %.1f ms/frame queued for one; %.0f M instructions/frame\n",
+                (u.ri_cycles - g_use.ri_cycles) / all / 1e9, fast > 0 ? (u.ri_pcycles - g_use.ri_pcycles) / fast / 1e9 : 0, 100 * fast / all,
+                all > fast ? (u.ri_cycles - g_use.ri_cycles - (u.ri_pcycles - g_use.ri_pcycles)) / (all - fast) / 1e9 : 0,
+                all / (now - g_use_at), queued > 0 ? 1e3 * queued / frames : 0, (u.ri_instructions - g_use.ri_instructions) / 1e6 / frames);
+    g_use = u; g_use_at = now;
+}
+#endif
 static void frame_time(device *d, double now) {
     double t = g_last ? now - g_last : 0; g_last = now;
     if (t > 0.05) g_late++;
-    static double file0, idle0, cpu0; double file, idle, cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) / 1e9; pe2_thread_times(&file, &idle);
-    if (t > g_worst) { g_worst = t; g_part[0] = d->t_shader; g_part[1] = d->t_pipe; g_part[2] = d->t_upload; g_part[3] = d->t_wait; g_part[4] = d->t_draw; g_file = file - file0; g_idle = idle - idle0; g_cpu = cpu - cpu0; }
-    file0 = file; idle0 = idle; cpu0 = cpu;
+    static double own0[7], cpu0; double own[7], cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) / 1e9; pe2_thread_times(own);
+    double part[5] = {d->t_shader, d->t_pipe, d->t_upload, d->t_wait, d->t_draw};
+    if (t > g_worst) { g_worst = t; memcpy(g_part, part, sizeof part); g_file = own[0] - own0[0]; g_idle = own[1] - own0[1]; g_clock = own[2] - own0[2]; g_cpu = cpu - cpu0; }
+    if (t > 0) {
+        g_sum.n++; g_sum.t += t; g_sum.cpu += cpu - cpu0;
+        for (int i = 0; i < 5; i++) { g_sum.part[i] += part[i]; g_sum.own[i] += own[i] - own0[i]; }
+        g_sum.own[6] += own[6] - own0[6]; if (own[5] > g_sum.own[5]) g_sum.own[5] = own[5];
+    }
+#ifdef DAISY_TOUCH_CONTROLLER
+    static uint64_t draws0; if (d->draws < draws0) draws0 = 0;      /* the report starts it again */
+    daisy_frame_detail(&(daisy_frame_parts){part[0], part[1], part[2], part[3], part[4], own[0] - own0[0], own[1] - own0[1], own[2] - own0[2], cpu - cpu0,
+        (uint32_t)(d->draws - draws0), d->n_pass, d->n_up, (uint32_t)(d->up_bytes >> 10), d->n_tex, d->n_pipe});
+    draws0 = d->draws;
+#endif
+    g_passes += d->n_pass; g_ups += d->n_up; g_up_bytes += d->up_bytes; g_texs += d->n_tex; d->n_pass = d->n_up = d->n_tex = 0; d->up_bytes = 0;
+    memcpy(own0, own, sizeof own); cpu0 = cpu;
     g_pipes += d->n_pipe; g_skips += d->n_skip; d->n_pipe = d->n_skip = 0; d->t_shader = d->t_pipe = d->t_upload = d->t_wait = d->t_draw = 0;
 }
-static void frame_report(void) {
+/* what the program's resources take, and on iOS how much more the app may use before the system ends it */
+static void memory_report(void) {
+    fprintf(stderr, "d3d: memory: textures %lld MB, their copies %lld, buffers %lld (%lld unused); %u resources freed", g_mem_tex >> 20, g_mem_shadow >> 20, g_mem_buf >> 20, g_mem_idle >> 20, g_freed);
+#if TARGET_OS_IPHONE
+    fprintf(stderr, "; the app may use %zu MB more", os_proc_available_memory() >> 20);
+#endif
+    fprintf(stderr, "\n"); g_freed = 0;
+}
+static void frame_report(double now) {
     double o = g_worst; for (int i = 0; i < 5; i++) o -= g_part[i];
-    fprintf(stderr, "d3d: %d late frames, %u new pipelines (%u draws left out meanwhile), worst %.0f ms: shaders %.0f, pipelines %.0f, uploads %.0f, waits %.0f, draws %.0f, other %.0f (files %.0f, idle %.0f); running %.0f\n",
-            g_late, g_pipes, g_skips, 1e3 * g_worst, 1e3 * g_part[0], 1e3 * g_part[1], 1e3 * g_part[2], 1e3 * g_part[3], 1e3 * g_part[4], 1e3 * o, 1e3 * g_file, 1e3 * g_idle, 1e3 * g_cpu);
-    g_worst = 0; g_late = 0; g_pipes = g_skips = 0;
+    fprintf(stderr, "d3d: %d late frames, %u new pipelines (%u draws left out meanwhile), worst %.0f ms: shaders %.0f, pipelines %.0f, uploads %.0f, waits %.0f, draws %.0f, other %.0f (files %.0f, idle %.0f, clock %.0f); running %.0f\n",
+            g_late, g_pipes, g_skips, 1e3 * g_worst, 1e3 * g_part[0], 1e3 * g_part[1], 1e3 * g_part[2], 1e3 * g_part[3], 1e3 * g_part[4], 1e3 * o, 1e3 * g_file, 1e3 * g_idle, 1e3 * g_clock, 1e3 * g_cpu);
+    uint64_t gpu = atomic_exchange(&d3d_gpu_ns, 0); int n = g_sum.n;
+    if (n) {
+        double k = 1e3 / n, *p = g_sum.part, *w = g_sum.own, work = g_sum.t - w[0] - w[1] - w[2]; for (int i = 0; i < 5; i++) work -= p[i];
+        fprintf(stderr, "d3d: average frame %.1f ms: game %.1f, draws %.1f, shaders and uploads %.1f, GPU and screen %.1f, files %.1f, idle %.1f, clock %.1f; running %.1f; all threads waited %.1f on the clock (%.0f rests, late %.2f, worst %.1f); GPU busy %.1f\n",
+                k * g_sum.t, k * work, k * p[4], k * (p[0] + p[1] + p[2]), k * p[3], k * w[0], k * w[1], k * w[2], k * g_sum.cpu, k * w[6], w[3] / n, w[3] ? 1e3 * w[4] / w[3] : 0, 1e3 * w[5], gpu / 1e6 / n);
+    }
+#ifndef DAISY_TOUCH_CONTROLLER
+    processor_report(now, n);
+#endif
+    if (n) fprintf(stderr, "d3d: per frame: %.0f passes, %.1f uploads of %.2f MB, %.1f textures made\n", (double)g_passes / n, (double)g_ups / n, g_up_bytes / 1048576.0 / n, (double)g_texs / n);
+    g_passes = g_ups = g_texs = 0; g_up_bytes = 0;
+    memory_report();
+    g_worst = 0; g_late = 0; g_pipes = g_skips = 0; memset(&g_sum, 0, sizeof g_sum);
 }
 #if TARGET_OS_IPHONE
 /* iOS refuses GPU work from an app in the background: the program waits at its next frame until it is back. */
@@ -505,7 +662,11 @@ static uint32_t present(device *d) {
         if (getenv("PE2_SHOT_DIR")) { int every = getenv("PE2_SHOT_EVERY") ? atoi(getenv("PE2_SHOT_EVERY")) : 300; if (every > 0 && g_total_frames % every == 0) dump_frame(d, g_total_frames); }
         if (pe2_present_surface && pe2_present_surface(d->layer, d->bb->parent->tex, d->cmd, 0)) goto shown;
         double w0 = CACurrentMediaTime();
+#ifdef DAISY_TOUCH_CONTROLLER
+        id<CAMetalDrawable> dr = daisy_next_drawable(d->layer);
+#else
         id<CAMetalDrawable> dr = [d->layer nextDrawable];
+#endif
         d->t_wait += CACurrentMediaTime() - w0;
         if (dr) {
             id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder];
@@ -534,14 +695,15 @@ static uint32_t present(device *d) {
         wait_for(d, d->ring_use[d->ring_idx]);
         d->t_wait += CACurrentMediaTime() - w2;
         cmd_begin(d);
+        res_sweep(d);
         g_frames++;
-#ifdef DAISY_TOUCH_CONTROLLER
-        extern void daisy_frame_shown(void); daisy_frame_shown();
-#endif
         double now = CACurrentMediaTime();
         if (!g_t0) g_t0 = now;
         frame_time(d, now);
-        if (now - g_t0 >= 5.0) { fprintf(stderr, "d3d: %.1f fps, %llu draws/frame\n", g_frames / (now - g_t0), d->draws / (g_frames ? g_frames : 1)); frame_report(); g_frames = 0; d->draws = 0; g_t0 = now; }
+#ifdef DAISY_TOUCH_CONTROLLER
+        daisy_frame_shown();
+#endif
+        if (now - g_t0 >= 5.0) { fprintf(stderr, "d3d: %.1f fps, %llu draws/frame\n", g_frames / (now - g_t0), d->draws / (g_frames ? g_frames : 1)); frame_report(now); g_frames = 0; d->draws = 0; g_t0 = now; }
         extern void pe2_pump_events(void); extern void pe2_autoclick_frame(uint64_t);
         pe2_autoclick_frame(g_total_frames);
         pe2_pump_events();
@@ -582,9 +744,9 @@ COM(IDirect3DDevice9, CreateVertexBuffer, 7) { @autoreleasepool { DEV; return ou
 COM(IDirect3DDevice9, CreateIndexBuffer, 7) { @autoreleasepool { DEV; return out_obj(a[5], buf_create(d, K_IB, a[1], a[2], a[3], a[4])); } }
 
 #define RESCOMMON(I) \
-    COM(I, QueryInterface, 3) { PUTOBJ(a[2], a[0]); R(a[0])->ref++; return 0; } \
-    COM(I, AddRef, 1) { return ++R(a[0])->ref; } \
-    COM(I, Release, 1) { res *r = R(a[0]); if (r->ref) r->ref--; return r->ref; } \
+    COM(I, QueryInterface, 3) { PUTOBJ(a[2], a[0]); res_addref(R(a[0])); return 0; } \
+    COM(I, AddRef, 1) { return res_addref(R(a[0])); } \
+    COM(I, Release, 1) { return res_release(R(a[0])); } \
     COM(I, GetDevice, 2) { PUTOBJ(a[1], g_dev->obj); return D3D_OK; } \
     COM(I, SetPrivateData, 5) { return D3D_OK; } \
     COM(I, GetPrivateData, 4) { return 0x88760866u; } \
@@ -635,21 +797,21 @@ COM(D3DVolTex, LockBox, 5) { @autoreleasepool { res *t = R(a[0]); uint32_t pitch
 COM(D3DVolTex, UnlockBox, 2) { @autoreleasepool { upload_sub(g_dev, R(a[0]), a[1], 0); return D3D_OK; } }
 COM(D3DVolTex, AddDirtyBox, 2) { return D3D_OK; }
 COM(D3DVolume, QueryInterface, 3) { return E_NOINTERFACE; }
-COM(D3DVolume, AddRef, 1) { return ++R(a[0])->ref; }
-COM(D3DVolume, Release, 1) { res *r = R(a[0]); if (r->ref) r->ref--; return r->ref; }
+COM(D3DVolume, AddRef, 1) { return res_addref(R(a[0])); }
+COM(D3DVolume, Release, 1) { return res_release(R(a[0])); }
 COM(D3DVolume, GetDevice, 2) { PUTOBJ(a[1], g_dev->obj); return 0; }
 COM(D3DVolume, SetPrivateData, 5) { return 0; }
 COM(D3DVolume, GetPrivateData, 4) { return 0x88760866u; }
 COM(D3DVolume, FreePrivateData, 2) { return 0; }
-COM(D3DVolume, GetContainer, 3) { res *s = R(a[0]); PUTOBJ(a[2], s->parent->obj); return 0; }
+COM(D3DVolume, GetContainer, 3) { res *s = R(a[0]); res_addref(s->parent); PUTOBJ(a[2], s->parent->obj); return 0; }
 COM(D3DVolume, GetDesc, 2) { res *s = R(a[0]); uint32_t *o = P(a[1]); o[0] = s->fmt; o[1] = 3; o[2] = s->usage; o[3] = s->pool; o[4] = s->w; o[5] = s->h; o[6] = s->d; return 0; }
 COM(D3DVolume, LockBox, 4) { @autoreleasepool { res *s = R(a[0]); uint32_t pitch, slice; uint8_t *p = lock_sub(g_dev, s->parent, s->level, 0, &pitch, &slice); uint32_t *o = P(a[1]); o[0] = pitch; o[1] = slice; PUTPTR(A32(o + 2), p); return 0; } }
 COM(D3DVolume, UnlockBox, 1) { @autoreleasepool { res *s = R(a[0]); upload_sub(g_dev, s->parent, s->level, 0); return 0; } }
 COM(D3DSurface, GetContainer, 3) {
     res *s = R(a[0]);
-    if (s->parent && s->parent->sub_obj[0] != s->obj) { PUTOBJ(a[2], s->parent->obj); return 0; }
-    if (s->parent && s->parent->levels > 1) { PUTOBJ(a[2], s->parent->obj); return 0; }
-    PUTOBJ(a[2], g_dev->obj); return 0;
+    if (s->parent && s->parent->sub_obj[0] != s->obj) { res_addref(s->parent); PUTOBJ(a[2], s->parent->obj); return 0; }
+    if (s->parent && s->parent->levels > 1) { res_addref(s->parent); PUTOBJ(a[2], s->parent->obj); return 0; }
+    PUTOBJ(a[2], g_dev->obj); ((uint32_t *)P(g_dev->obj))[CO_REF]++; return 0;
 }
 COM(D3DSurface, GetDesc, 2) { res *s = R(a[0]); uint32_t *o = P(a[1]); o[0] = s->fmt; o[1] = 1; o[2] = s->usage; o[3] = s->pool; o[4] = 0; o[5] = 0; o[6] = s->w; o[7] = s->h; return 0; }
 COM(D3DSurface, LockRect, 4) { res *s = R(a[0]); s->locked_off = a[3]; return lock_rect(s->parent, s->level, s->face, a[1], a[2]); }
@@ -659,6 +821,7 @@ COM(D3DSurface, ReleaseDC, 2) { return 0; }
 
 static uint32_t buf_lock(res *b, uint32_t off, uint32_t len, gp pp, uint32_t flags) {
     device *d = g_dev;
+    if (!b->bk) return D3DERR_INVALIDCALL;
     if (flags & 0x2000) {
         if (b->bk->last_use > atomic_load(&d->done)) { backing *nb = bk_new(d, b->size); if (nb) { bk_retire(d, b->bk); b->bk = nb; } }
     } else if (!(flags & 0x1000) && !(flags & 0x10)) {
@@ -683,7 +846,7 @@ static uint32_t buf_unlock(res *b) {
     if (b->locks) {
         double t0 = CACurrentMediaTime();
         memcpy((uint8_t *)b->bk->buf.contents + b->lock_lo, b->bk->mem + b->lock_lo, b->lock_hi - b->lock_lo); b->locks = 0;
-        g_dev->t_upload += CACurrentMediaTime() - t0;
+        g_dev->t_upload += CACurrentMediaTime() - t0; g_dev->n_up++; g_dev->up_bytes += b->lock_hi - b->lock_lo;
     }
 #endif
     return D3D_OK;
@@ -788,7 +951,7 @@ void begin_pass(device *d) {
         }
     }
     d->clear_flags = 0;
-    d->enc = [[d->cmd renderCommandEncoderWithDescriptor:rp] retain]; d->enc_serial++;
+    d->enc = [[d->cmd renderCommandEncoderWithDescriptor:rp] retain]; d->enc_serial++; d->n_pass++;
 }
 COM(IDirect3DDevice9, Clear, 7) {
     @autoreleasepool { DEV;
@@ -893,22 +1056,33 @@ static void sb_apply(device *d, sblock *b, int capture) {
     if (m->scissor) memcpy(dst->scissor, src->scissor, 16);
     if (m->material) memcpy(dst->material, src->material, 68);
 }
+static void sb_alive(res *r) { pthread_mutex_lock(&g_dying_lock); r->next = g_blocks; g_blocks = r; pthread_mutex_unlock(&g_dying_lock); }
 COM(IDirect3DDevice9, CreateStateBlock, 3) {
     DEV; res *r = res_new(K_SB); sblock *b = calloc(1, sizeof *b); r->sb = b;
     memset(&b->m, 1, sizeof b->m);
     sb_apply(d, b, 1);
+    sb_alive(r);
     PUTOBJ(a[2], r->obj); return 0;
 }
 /* As in D3D9: a BeginStateBlock while already recording is refused and the outer recording continues (replacing
    it lost the outer block, so its End restored nothing and an effect pass's COLORWRITEENABLE 0 stuck) */
 COM(IDirect3DDevice9, BeginStateBlock, 1) { DEV; if (d->rec) return D3DERR_INVALIDCALL; sblock *b = calloc(1, sizeof *b); b->s = d->s; d->rec = b; return 0; }
-COM(IDirect3DDevice9, EndStateBlock, 2) { DEV; if (!d->rec) return D3DERR_INVALIDCALL; res *r = res_new(K_SB); r->sb = d->rec; d->rec = 0; PUTOBJ(a[1], r->obj); return 0; }
+COM(IDirect3DDevice9, EndStateBlock, 2) { DEV; if (!d->rec) return D3DERR_INVALIDCALL; res *r = res_new(K_SB); r->sb = d->rec; d->rec = 0; sb_alive(r); PUTOBJ(a[1], r->obj); return 0; }
 COM(D3DStateBlock, QueryInterface, 3) { return E_NOINTERFACE; }
-COM(D3DStateBlock, AddRef, 1) { return ++R(a[0])->ref; }
-COM(D3DStateBlock, Release, 1) { res *r = R(a[0]); if (r->ref) r->ref--; return r->ref; }
+COM(D3DStateBlock, AddRef, 1) { return res_addref(R(a[0])); }
+COM(D3DStateBlock, Release, 1) {
+    res *r = R(a[0]); uint32_t n = atomic_load(&r->ref);
+    while (n && !atomic_compare_exchange_weak(&r->ref, &n, n - 1)) {}
+    if (n == 1) {
+        pthread_mutex_lock(&g_dying_lock);
+        for (res **pp = &g_blocks; *pp; pp = &(*pp)->next) if (*pp == r) { *pp = r->next; free(r->sb); r->sb = 0; spare(r); break; }
+        pthread_mutex_unlock(&g_dying_lock);
+    }
+    return n ? n - 1 : 0;
+}
 COM(D3DStateBlock, GetDevice, 2) { PUTOBJ(a[1], g_dev->obj); return 0; }
-COM(D3DStateBlock, Capture, 1) { sb_apply(g_dev, R(a[0])->sb, 1); return 0; }
-COM(D3DStateBlock, Apply, 1) { sb_apply(g_dev, R(a[0])->sb, 0); return 0; }
+COM(D3DStateBlock, Capture, 1) { if (R(a[0])->sb) sb_apply(g_dev, R(a[0])->sb, 1); return 0; }
+COM(D3DStateBlock, Apply, 1) { if (R(a[0])->sb) sb_apply(g_dev, R(a[0])->sb, 0); return 0; }
 
 /* ---------------- declarations and shaders ---------------- */
 COM(IDirect3DDevice9, CreateVertexDeclaration, 3) {

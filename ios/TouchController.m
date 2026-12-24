@@ -4,6 +4,7 @@
 #include <stdatomic.h>
 #import "TouchController.h"
 #import "TouchState.h"
+#import "PerfMonitor.h"
 #ifdef DAISY_IOS_DIAGNOSTICS
 #import "Diagnostics.h"
 #endif
@@ -14,9 +15,6 @@ static NSString *const ready = @"DaisyTouchReady";
 static BOOL logging;
 static xpad recent;
 static double recentTime;
-
-static _Atomic uint64_t framesShown;
-void daisy_frame_shown(void) { atomic_fetch_add_explicit(&framesShown, 1, memory_order_relaxed); }
 
 uint32_t daisy_touch_poll(xpad physical, uint32_t *packet, xpad *out) {
     if (!out) return 0; // capability and vibration queries must not consume taps
@@ -258,43 +256,112 @@ static const CGFloat travel = .56, thumbSize = .5;
 
 static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAuto",
     *const opacityKey = @"DaisyPadOpacity", *const traceKey = @"DaisyPadTrace",
-    *const fpsKey = @"DaisyPadFPS", *const hapticKey = @"DaisyPadHaptics";
+    *const fpsKey = @"DaisyPadFPS", *const hapticKey = @"DaisyPadHaptics",
+    *const restKey = @"DaisyRestBetweenFrames", *const spinKey = @"DaisyRestWaitingThreads",
+    *const statsKey = @"DaisyPerfDetails", *const metalKey = @"DaisyMetalHUD";
 
-@interface DaisyTouchPad : UIView
+// The runtime's own replace these where a game waiting on the clock (k32_core.c), or a thread waiting for another in a
+// loop (arm64/spin.h), can be given rests.
+__attribute__((weak)) int pe2_clock_rest(int on) { (void)on; return 0; }
+__attribute__((weak)) int pe2_spin_rest(int on) { (void)on; return 0; }
+
+// The numbers behind the frame rate, for any renderer, with the latest frames as a graph. It takes no touches.
+@interface DaisyStats : UIView
+- (void)show:(const daisy_perf_stats *)stats;
+@end
+@implementation DaisyStats {
+    UILabel *_text;
+    CAShapeLayer *_line, *_mark;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.userInteractionEnabled = NO;
+    self.backgroundColor = ink(0x071018,.72);
+    self.layer.cornerRadius = 11;
+    self.clipsToBounds = YES;
+    _text = [UILabel new];
+    _text.numberOfLines = 4;
+    _text.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];
+    _text.textColor = ink(0xffffff,.94);
+    [self addSubview:_text];
+    _mark = [CAShapeLayer layer];
+    _line = [CAShapeLayer layer];
+    for (CAShapeLayer *shape in @[_mark,_line]) {
+        shape.fillColor = nil;
+        shape.lineWidth = 1;
+        shape.actions = @{@"path":NSNull.null, @"strokeColor":NSNull.null};
+        [self.layer addSublayer:shape];
+    }
+    _mark.strokeColor = ink(0xffffff,.22).CGColor;
+    _line.strokeColor = accent().CGColor;
+    return self;
+}
+- (void)show:(const daisy_perf_stats *)s {
+    NSArray *heat = @[@"cool",@"warm",@"hot",@"very hot"];
+    NSString *room = s->available ? [NSString stringWithFormat:@", %.1f left",s->available/1024.] : @"";
+    NSString *size = s->width ? [NSString stringWithFormat:@"%u×%u   ",s->width,s->height] : @"";
+    _text.text = [NSString stringWithFormat:@"%.0f fps   limit: %s\n%.1f ms   1%% low %.0f fps   GPU %.1f ms\nCPU %.1f ms   %.1f cores   %.1f GHz\n%@%.1f GB%@   %@",
+        s->fps,s->limit,s->frame,s->low,s->gpu,s->thread,s->cores,s->ghz,size,s->memory/1024.,room,heat[MIN(MAX(s->thermal,0),3)]];
+    CGRect area = CGRectInset(self.bounds,10,7);
+    _text.frame = CGRectMake(area.origin.x,area.origin.y,area.size.width,58);
+    // 50 ms fills the graph; the lines mark 16.7 and 33.3
+    CGFloat bottom = CGRectGetMaxY(area), height = bottom-CGRectGetMaxY(_text.frame)-3;
+    UIBezierPath *marks = [UIBezierPath bezierPath], *line = [UIBezierPath bezierPath];
+    for (int i=1; i<3; i++) {
+        CGFloat y = bottom-height*i/3;
+        [marks moveToPoint:CGPointMake(area.origin.x,y)];
+        [marks addLineToPoint:CGPointMake(CGRectGetMaxX(area),y)];
+    }
+    for (int i=0; i<s->count; i++) {
+        CGPoint p = CGPointMake(area.origin.x+area.size.width*i/(DAISY_GRAPH-1.),bottom-height*MIN(s->times[i],50)/50);
+        if (i) [line addLineToPoint:p]; else [line moveToPoint:p];
+    }
+    _mark.path = marks.CGPath;
+    _line.path = line.CGPath;
+}
+@end
+
+// A settings list with fixed rows: each group is a title, its cells and a note.
+@interface DaisySettings : UITableViewController
+@property NSArray<NSArray *> *groups;
+@property UITableViewCell *share;
+@end
+@implementation DaisySettings
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return self.groups.count; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return [self.groups[section][1] count]; }
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path { return self.groups[path.section][1][path.row]; }
+- (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section { return self.groups[section][0]; }
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return [self.groups[section][2] length] ? self.groups[section][2] : nil; }
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+#ifdef DAISY_IOS_DIAGNOSTICS
+    if ([table cellForRowAtIndexPath:path] == self.share) daisy_logs_share(self.share,self);
+#endif
+}
+@end
+
+@interface DaisyTouchPad : UIView <UIAdaptivePresentationControllerDelegate>
 @end
 
 @implementation DaisyTouchPad {
     DaisyKey *_keys[Count];
-    UIView *_controls, *_card;
-    UIButton *_gear, *_shade;
+    UIView *_controls;
+    UIButton *_gear;
     UILabel *_status, *_percent, *_fps;
-    UISwitch *_show, *_autoHide, *_debug, *_counter, *_haptics;
+    DaisyStats *_details;
+    UISwitch *_show, *_autoHide, *_debug, *_counter, *_haptics, *_rest, *_spin, *_stats, *_metal;
     UISlider *_opacity;
-    BOOL _asleep;
+    BOOL _asleep, _open, _pad;       // _pad: the game reads a controller
     CGRect _safe;
     NSTimer *_timer, *_fpsTimer;
     uint64_t _framesBefore;
     double _framesTime;
 }
 
-- (UILabel *)label:(NSString *)text y:(CGFloat)y size:(CGFloat)size {
-    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(20,y,212,32)];
-    label.text = text;
-    label.font = [UIFont systemFontOfSize:size weight:UIFontWeightMedium];
-    label.textColor = UIColor.whiteColor;
-    [_card addSubview:label];
-    return label;
-}
-
-- (UISwitch *)toggle:(NSString *)name key:(NSString *)key y:(CGFloat)y {
-    [self label:name y:y size:16];
+- (UISwitch *)toggle:(NSString *)key {
     UISwitch *toggle = [UISwitch new];
-    toggle.center = CGPointMake(262,y+16);
-    toggle.accessibilityLabel = name;
-    toggle.onTintColor = ink(0x119879,1);
     toggle.on = [NSUserDefaults.standardUserDefaults boolForKey:key];
     [toggle addTarget:self action:@selector(changed) forControlEvents:UIControlEventValueChanged];
-    [_card addSubview:toggle];
     return toggle;
 }
 
@@ -307,62 +374,98 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     return button;
 }
 
-- (void)buildMenu {
-    _shade = [UIButton buttonWithType:UIButtonTypeCustom];
-    _shade.backgroundColor = ink(0,.32);
-    _shade.accessibilityLabel = @"Dismiss controller settings";
-    [_shade addTarget:self action:@selector(menu) forControlEvents:UIControlEventTouchUpInside];
-    _shade.hidden = YES;
-    [self addSubview:_shade];
-    _card = [[UIView alloc] initWithFrame:CGRectMake(0,0,308,344)];
-    _card.hidden = YES;
-    _card.accessibilityViewIsModal = YES;
-    _card.backgroundColor = ink(0x101722,.97);
-    _card.layer.cornerRadius = 25;
-    _card.layer.cornerCurve = kCACornerCurveContinuous;
-    _card.layer.borderWidth = 1;
-    _card.layer.borderColor = ink(0xffffff,.22).CGColor;
-    [self addSubview:_card];
-    UIButton *close = [self button:@"xmark.circle.fill" label:@"Close controller settings"];
-    close.frame = CGRectMake(254,6,46,46);
-    close.tintColor = ink(0xdce6ef,.75);
-    [_card addSubview:close];
-#ifdef DAISY_IOS_DIAGNOSTICS
-    UIButton *share = [UIButton buttonWithType:UIButtonTypeSystem];
-    [share setImage:symbol(@"square.and.arrow.up",17) forState:UIControlStateNormal];
-    share.accessibilityLabel = @"Share diagnostics logs";
-    share.tintColor = accent();
-    share.frame = CGRectMake(209,6,44,46);
-    [share addTarget:self action:@selector(shareLogs:) forControlEvents:UIControlEventTouchUpInside];
-    [_card addSubview:share];
-#endif
-    [self label:@"Touch controller" y:14 size:20].font = [UIFont boldSystemFontOfSize:20];
-    _show = [self toggle:@"Show controls" key:showKey y:54];
-    _autoHide = [self toggle:@"Auto-hide after 10s" key:autoKey y:94];
-    _haptics = [self toggle:@"Haptics" key:hapticKey y:134];
-    _counter = [self toggle:@"FPS counter" key:fpsKey y:174];
-    _debug = [self toggle:@"Input log" key:traceKey y:214];
-    [self label:@"Opacity" y:252 size:16];
-    _percent = [self label:@"" y:252 size:15];
-    _percent.frame = CGRectMake(222,252,66,32);
+// The switches hold the settings, so they exist before the sheet that shows them.
+- (void)buildSettings {
+    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+    _show = [self toggle:showKey];
+    _autoHide = [self toggle:autoKey];
+    _haptics = [self toggle:hapticKey];
+    _counter = [self toggle:fpsKey];
+    _stats = [self toggle:statsKey];
+    _metal = [self toggle:metalKey];
+    _debug = [self toggle:traceKey];
+    if (pe2_clock_rest([prefs boolForKey:restKey])) _rest = [self toggle:restKey];
+    if (pe2_spin_rest([prefs boolForKey:spinKey])) _spin = [self toggle:spinKey];
+    _percent = [UILabel new];
+    _percent.font = [UIFont monospacedDigitSystemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleBody].pointSize weight:UIFontWeightRegular];
+    _percent.textColor = UIColor.secondaryLabelColor;
     _percent.textAlignment = NSTextAlignmentRight;
-    _percent.textColor = accent();
-    _opacity = [[UISlider alloc] initWithFrame:CGRectMake(18,280,272,30)];
+    _opacity = [UISlider new];
     _opacity.accessibilityLabel = @"Controller opacity";
     _opacity.minimumValue = .25;
-    _opacity.minimumTrackTintColor = accent();
-    _opacity.value = [NSUserDefaults.standardUserDefaults floatForKey:opacityKey];
+    _opacity.value = [prefs floatForKey:opacityKey];
     [_opacity addTarget:self action:@selector(changed) forControlEvents:UIControlEventValueChanged];
-    [_card addSubview:_opacity];
-    UILabel *hint = [self label:@"Double-tap a stick for L3 or R3" y:310 size:13];
-    hint.frame = CGRectMake(20,310,270,26);
-    hint.textColor = ink(0xc6d1e0,1);
+}
+
+- (UITableViewCell *)row:(NSString *)name with:(UIView *)control {
+    UITableViewCell *cell = [UITableViewCell new];
+    UIListContentConfiguration *text = UIListContentConfiguration.cellConfiguration;
+    text.text = name;
+    cell.contentConfiguration = text;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    cell.accessoryView = control;
+    control.accessibilityLabel = name;
+    return cell;
+}
+
+- (UITableViewCell *)opacityRow {
+    UITableViewCell *cell = [UITableViewCell new];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    UILabel *name = [UILabel new];
+    name.text = @"Opacity";
+    name.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    [name setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView *line = [[UIStackView alloc] initWithArrangedSubviews:@[name,_opacity,_percent]];
+    line.spacing = 14;
+    line.alignment = UIStackViewAlignmentCenter;
+    line.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:line];
+    UILayoutGuide *edge = cell.contentView.layoutMarginsGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [line.leadingAnchor constraintEqualToAnchor:edge.leadingAnchor], [line.trailingAnchor constraintEqualToAnchor:edge.trailingAnchor],
+        [line.topAnchor constraintEqualToAnchor:edge.topAnchor], [line.bottomAnchor constraintEqualToAnchor:edge.bottomAnchor],
+        [_percent.widthAnchor constraintEqualToConstant:52]]];
+    return cell;
+}
+
+- (DaisySettings *)settings {
+    DaisySettings *list = [[DaisySettings alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    list.title = @"Settings";
+    NSMutableArray *groups = [NSMutableArray array];
+    if (_pad) [groups addObject:@[@"Controller", @[[self row:@"Show Controls" with:_show], [self opacityRow],
+        [self row:@"Auto-Hide" with:_autoHide], [self row:@"Haptics" with:_haptics]],
+        @"Auto-Hide fades the controls 10 seconds after your last touch. Double-tap a stick for L3 or R3."]];
+    [groups addObject:@[@"Performance", @[[self row:@"FPS Counter" with:_counter], [self row:@"Performance Details" with:_stats],
+        [self row:@"Metal HUD" with:_metal]],
+        @"Details show what limits the frame rate. The Metal HUD is Apple's own and covers what the graphics chip does."]];
+    NSMutableArray *rests = [NSMutableArray array];
+    if (_rest) [rests addObject:[self row:@"Rest Between Frames" with:_rest]];
+    if (_spin) [rests addObject:[self row:@"Rest Waiting Threads" with:_spin]];
+    if (rests.count) [groups addObject:@[@"Cooling", rests,
+        @"Resting lets the processor cool down while the game waits. Turn one off if the game feels less smooth."]];
+    NSMutableArray *logs = [NSMutableArray arrayWithObject:[self row:@"Input Log" with:_debug]];
+#ifdef DAISY_IOS_DIAGNOSTICS
+    UITableViewCell *share = [self row:@"Share Logs…" with:nil];
+    UIListContentConfiguration *text = (UIListContentConfiguration *)share.contentConfiguration;
+    text.textProperties.color = UIColor.tintColor;
+    text.image = [UIImage systemImageNamed:@"square.and.arrow.up"];
+    share.contentConfiguration = text;
+    share.selectionStyle = UITableViewCellSelectionStyleDefault;
+    share.accessibilityTraits = UIAccessibilityTraitButton;
+    [logs addObject:share];
+    list.share = share;
+#endif
+    [groups addObject:@[@"Diagnostics", logs, @"The input log shows what the game reads from the controller."]];
+    list.groups = groups;
+    list.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+        target:self action:@selector(closeSettings)];
+    return list;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [NSUserDefaults.standardUserDefaults registerDefaults:@{showKey:@YES,autoKey:@YES,opacityKey:@.84,hapticKey:@YES}];
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{showKey:@YES,autoKey:@YES,opacityKey:@.84,hapticKey:@YES,restKey:@YES,spinKey:@YES}];
     _controls = [UIView new];
     [self addSubview:_controls];
     for (int i=0; i<Count; i++) {
@@ -401,23 +504,26 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     _fps.backgroundColor = ink(0x071018,.72);
     _fps.textAlignment = NSTextAlignmentCenter;
     [self addSubview:_fps];
-    [self buildMenu];
+    _details = [DaisyStats new];
+    [self addSubview:_details];
+    [self buildSettings];
     self.hidden = YES;
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(activate) name:ready object:nil];
+    [nc addObserver:self selector:@selector(appear) name:@"DaisyFirstFrame" object:nil];
     [nc addObserver:self selector:@selector(reset) name:UIApplicationWillResignActiveNotification object:nil];
     [nc addObserver:self selector:@selector(reset) name:UISceneWillDeactivateNotification object:nil];
     return self;
 }
 
-#ifdef DAISY_IOS_DIAGNOSTICS
-- (void)shareLogs:(UIButton *)sender {
-    daisy_logs_share(sender,self);
-}
-#endif
-
 - (void)activate {
+    _pad = YES;
+    [self appear];
+}
+// A game that never reads a controller still gets the settings and the numbers.
+- (void)appear {
     self.hidden = NO;
+    _controls.hidden = !_pad;
     [self changed];
     [self wake];
 }
@@ -428,7 +534,7 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     if (CGRectEqualToRect(_safe, area)) return;
     _safe = area;
     [self reset];
-    _shade.frame = _controls.frame = self.bounds;
+    _controls.frame = self.bounds;
     CGFloat w=area.size.width, h=area.size.height;
     CGFloat left=CGRectGetMinX(area), right=CGRectGetMaxX(area), center=CGRectGetMidX(area);
     CGFloat top=CGRectGetMinY(area)+30, bottom=CGRectGetMaxY(area)-10;
@@ -458,11 +564,13 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     _gear.frame = box(center,top,44,44);
     _status.frame = box(center,row+52,MIN(340,w),41);
     _fps.frame = box(center-116,top,62,22);
-    CGFloat fit = MIN(1,MIN(h/(_card.bounds.size.height+8),w/(_card.bounds.size.width+8)));
-    _card.transform = CGAffineTransformMakeScale(fit,fit);
-    _card.center = CGPointMake(center,CGRectGetMidY(area));
+    [self placeDetails];
 }
 
+- (void)placeDetails {           // under the settings button, or under the input log while that shows
+    CGFloat top = _debug.on ? CGRectGetMaxY(_status.frame)+4 : CGRectGetMinY(_status.frame)-2;
+    _details.frame = CGRectMake(_status.center.x-134,top,268,100);
+}
 - (void)reset {
     for (int i=0; i<Count; i++) {
         [_keys[i] releaseKey];
@@ -494,10 +602,15 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
                     s.reads,s.packet,last,s.last.lx,s.last.ly,s.last.rx,s.last.ry];
 }
 - (void)updateFPS {
-    uint64_t frames = atomic_load_explicit(&framesShown, memory_order_relaxed);
+    uint64_t frames = daisy_frames();
     double now = CACurrentMediaTime(), rate = _framesTime ? (frames-_framesBefore)/(now-_framesTime) : 0;
     _framesBefore = frames; _framesTime = now;
     _fps.text = frames ? [NSString stringWithFormat:@"%.0f fps",rate] : @"– fps";   // not every renderer counts
+    if (_stats.on) {
+        daisy_perf_stats stats;
+        daisy_perf_read(&stats);
+        [_details show:&stats];
+    }
     _fps.textColor = rate >= 27 ? accent() : rate >= 18 ? ink(0xffd463,1) : ink(0xff807d,1);
 }
 - (void)changed {
@@ -508,6 +621,11 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     [prefs setBool:_counter.on forKey:fpsKey];
     [prefs setBool:_haptics.on forKey:hapticKey];
     haptics = _haptics.on;
+    if (_rest) { [prefs setBool:_rest.on forKey:restKey]; pe2_clock_rest(_rest.on); }
+    if (_spin) { [prefs setBool:_spin.on forKey:spinKey]; pe2_spin_rest(_spin.on); }
+    [prefs setBool:_stats.on forKey:statsKey];
+    [prefs setBool:_metal.on forKey:metalKey];
+    daisy_metal_hud(_metal.on);
     [prefs setFloat:_opacity.value forKey:opacityKey];
     _autoHide.enabled = _opacity.enabled = _show.on;
     _percent.text = [NSString stringWithFormat:@"%.0f%%",_opacity.value*100];
@@ -518,12 +636,15 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     os_unfair_lock_unlock(&padLock);
     _status.hidden = !_debug.on;
     _fps.hidden = !_counter.on;
-    if (_counter.on && !_fpsTimer) {
+    _details.hidden = !_stats.on;
+    [self placeDetails];
+    BOOL numbers = _counter.on || _stats.on;
+    if (numbers && !_fpsTimer) {
         _framesTime = 0;
         [self updateFPS];
         __weak typeof(self) weak = self;
         _fpsTimer = [NSTimer scheduledTimerWithTimeInterval:.5 repeats:YES block:^(NSTimer *t) { [weak updateFPS]; }];
-    } else if (!_counter.on) {
+    } else if (!numbers) {
         [_fpsTimer invalidate]; _fpsTimer = nil;
     }
     if (_debug.on && !_timer) {
@@ -538,14 +659,42 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
 - (void)dealloc { [_timer invalidate]; [_fpsTimer invalidate]; }
 
 - (void)menu {
+    UIViewController *root = self.window.rootViewController;
+    if (!root || root.presentedViewController) return;
     [self reset];
-    _shade.hidden = _card.hidden = !_card.hidden;
-    if (!_card.hidden) [self changed];
-    if (_card.hidden) [self wake];
-    else [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    [self changed];
+    _open = YES;
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[self settings]];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    nav.preferredContentSize = CGSizeMake(480,560);
+    UISheetPresentationController *sheet = nav.sheetPresentationController;
+    sheet.detents = @[UISheetPresentationControllerDetent.mediumDetent, UISheetPresentationControllerDetent.largeDetent];
+    sheet.prefersGrabberVisible = YES;
+    sheet.prefersEdgeAttachedInCompactHeight = YES;           // a phone held sideways: a sheet, not a full screen
+    sheet.widthFollowsPreferredContentSizeWhenEdgeAttached = YES;
+    nav.presentationController.delegate = self;
+    // The pad sits in the window beside the game's view, so it could cover the sheet or take its touches.
+    self.userInteractionEnabled = NO;
+    void (^raise)(void) = ^{
+        UIView *over = nav.presentationController.containerView;
+        while (over && over.superview != self.superview) over = over.superview;
+        [over.superview bringSubviewToFront:over];
+    };
+    [root presentViewController:nav animated:YES completion:raise];
+    raise();
+}
+- (void)closeSettings {
+    [self.window.rootViewController dismissViewControllerAnimated:YES completion:^{ [self settingsClosed]; }];
+}
+- (void)presentationControllerDidDismiss:(UIPresentationController *)controller { [self settingsClosed]; }
+- (void)settingsClosed {
+    _open = NO;
+    self.userInteractionEnabled = YES;
+    [self wake];
 }
 - (void)sleepPad {
-    if (!_card.hidden) return;
+    if (_open) return;
     for (int i=0; i<Count; i++) if (_keys[i].down) return;
     _asleep = YES;
     [self reset];
@@ -559,7 +708,7 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     _asleep = NO;
     _gear.alpha = 1;
     _controls.alpha = _show.on ? _opacity.value : 0;
-    if (_show.on && _autoHide.on)
+    if (!_pad || (_show.on && _autoHide.on))
         [self performSelector:@selector(sleepPad) withObject:nil afterDelay:10];
 }
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
@@ -569,7 +718,7 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     // Defer revealing buttons until UIKit has assigned this touch to the canvas.
     if (_asleep && event.type == UIEventTypeTouches) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (self->_asleep && self->_card.hidden) [self wake];
+            if (self->_asleep && !self->_open) [self wake];
         });
     }
     return nil;

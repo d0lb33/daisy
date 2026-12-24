@@ -369,7 +369,7 @@ tests/ios/touch_ui.sh "$sid"  # booted ARM64 simulator
 # Mac regressions need clang, lld-link and llvm-dlltool on PATH.
 export PYTHON="$py"
 "$py" -I -B tests/pe32/jump.py
-for check in tls work cvtpi mkdir; do tests/pe32/"$check".sh; done
+for check in tls work cvtpi mkdir wait clock; do tests/pe32/"$check".sh; done
 ```
 
 Promote fixes into the shared translator, host, renderer or build tools when they follow an API contract or hardware capability. Keep scene names, DLL sets, saves, account data, artwork and visual quality choices in the private port directory. Regenerate from scratch with an unrelated fixture before treating a project-local change as reusable.

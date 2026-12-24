@@ -123,6 +123,7 @@ static NSURL *prepareWritableDataDir(NSError **error) {
 @end
 
 static void *guest64ThreadMain(void *arg) {
+    pthread_setname_np("game main");
     (void)arg;
     @autoreleasepool {
         NSError *err = nil;

@@ -43,6 +43,7 @@ typedef uint32_t gp;                         /* an argument, or an address the p
 #define PUTOBJ(pp, v) (*(uint32_t *)P(pp) = (uint32_t)(v))
 #define PUTPTR(pp, v) (*(uint32_t *)P(pp) = A32(v))
 #define SH_ALLOC(n) lo_alloc((n), 1)
+#define SH_FREE(p) lo_free(p)
 #define RDPTR(p) (*(const uint32_t *)(p))   /* a pointer field inside a program struct */
 
 typedef struct { uint32_t orig, pad; uint64_t neu; } pe2_entry;
@@ -173,6 +174,9 @@ uint32_t h_new(int type, void *obj);
 void    *h_get(uint32_t h, int type);
 int      h_type(uint32_t h);
 int      h_close(uint32_t h);
-void     pe2_thread_times(double *file, double *idle);   /* seconds this thread has spent in file reads, and in waits, sleeps and locks */
+void     pe2_thread_times(double t[7]);     /* what this thread's time went on, in seconds: file reads; waits, sleeps and locks; loops that wait on the clock.
+                                               Then how many rests those loops were given, how late it woke from them in all, and the latest since the last call */
+uint64_t pe2_clock_ns(void);                /* the program's clock: resting a loop that only waits on it */
+int      pe2_clock_rest(int on);            /* whether to give such a loop rests; 1 where that is possible */
 void     pe2_file_time(double t);
 #endif

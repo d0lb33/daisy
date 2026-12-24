@@ -277,6 +277,8 @@ RAW(w64_longjmp) {
 }
 
 /* ---------------------------------------------------------------- what lifted code calls */
+#include "../runtime/arm64/spin.h"
+int pe2_resting(int which) { return which ? pe2_spin_resting() : -1; }
 void a64_unimpl(cpu_t *c, greg_t a, const char *what) {
     /* the line goes out before anything that could fault: the module lookup once faulted here (sqlite3, pcmpistri) and the
        program hung in the fault handler instead of reporting */

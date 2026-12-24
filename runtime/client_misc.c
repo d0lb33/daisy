@@ -188,7 +188,7 @@ COM(IDirectInputDevice8A, SetActionMap, 4) { return 0x80004001; }
 COM(IDirectInputDevice8A, GetImageInfo, 2) { return 0x80004001; }
 
 /* ---------------- winmm (waveOut has no device; DirectSound is in dsound.c) ---------------- */
-NATIVE(winmm, timeGetTime, 0) { struct timespec t; clock_gettime(CLOCK_UPTIME_RAW, &t); return (uint32_t)(t.tv_sec * 1000 + t.tv_nsec / 1000000); }
+NATIVE(winmm, timeGetTime, 0) { return (uint32_t)(pe2_clock_ns() / 1000000); }
 NATIVE(winmm, timeBeginPeriod, 1) { return 0; }
 NATIVE(winmm, timeEndPeriod, 1) { return 0; }
 NATIVE(winmm, waveOutOpen, 6) { return 6; }

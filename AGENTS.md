@@ -23,6 +23,7 @@ A successful port should be reproducible from a clean checkout, a private game d
 | Launch, writable data and crash evidence | `ios/AppHost.m`, `ios/AppHost64.m`, `ios/seed_data.m`, `ios/Diagnostics.m` |
 | Slim apps, game zip and first-launch import | `tools/game_data.py`, `ios/game_import.m`, `ios/ImportUI.m` |
 | D3D9, Metal and audio | `runtime/d3d9_device.m`, `runtime/d3d9_draw.m`, `runtime/d3d9_shader.c`, `runtime/d3d9_ff.c`, `runtime/dsound.c` |
+| Performance HUD, frame logs and their report | `ios/PerfMonitor.m`, `tools/perf_report.py` |
 | Virtual pad, physical controllers and pointer input | `ios/TouchController.m`, `ios/TouchState.h`, `ios/user32_uikit.m`, `w64/xpad_state.h` |
 
 Fix shared sources or the generator. Regenerate projects in a fresh output directory to catch hidden dependencies on hand-edited projects. Preserve the Mac sandbox and the platform's existing ownership and provisioning paths. Keep game files, extracted code, recipes, profiles, credentials, logs, saves, IPAs and debug symbols out of Git.
@@ -49,4 +50,4 @@ The SDK smoke test builds both PE formats for both SDKs, checks the device archi
 
 ## Current performance question
 
-The reference game runs on a physical Duo. Movement and scene transitions hitched. All 129 vertex shaders its logged simulator runs compiled during play were the bundled functions again under pairing-specific names. The runtime now uses the bundled function for those, remembers pipelines between launches, and logs what the worst frame of each five seconds spent its time on (see the shader section of the platform notes). Hardware results are still missing. Compare a first and a second launch over the same scene, then follow the largest part of the late frames that remain. A large "draws" means encoding, a large "other" means game code or file reads. Keep the experiment general and preserve a baseline for comparison.
+The reference game runs on a physical phone and holds 30 fps in quiet scenes. Busy outdoor scenes fall to 20-25 fps. There the GPU has time to spare. The render thread waits in a loop for the main thread, and the processor's speed drops as the phone warms. The runtime now rests threads that wait in such loops, and logs where every busy thread is. Hardware results for that build are still missing. Read the next device log with `tools/perf_report.py` and its build's symbols, compare **Rest Waiting Threads** on and off over the same scene, then follow the functions that take the most time in the slow stretches. Keep the experiment general and preserve a baseline for comparison.

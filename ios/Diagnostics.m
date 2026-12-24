@@ -13,6 +13,8 @@ static NSURL *folder;
 static NSUncaughtExceptionHandler *previousHandler;
 static double started;
 
+double daisy_logs_time(void) { return NSProcessInfo.processInfo.systemUptime - started; }
+
 static NSURL *logURL(NSString *name) {
     return [folder URLByAppendingPathComponent:name];
 }
@@ -60,7 +62,7 @@ static void snapshot(const char *event) {
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count);
     fprintf(stderr,"DAISY +%.1fs %s | footprint=%llu MiB thermal=%ld\n",
-            NSProcessInfo.processInfo.systemUptime - started, event,
+            daisy_logs_time(), event,
             (unsigned long long)(vm.phys_footprint >> 20), (long)NSProcessInfo.processInfo.thermalState);
 }
 
@@ -85,8 +87,7 @@ void daisy_logs_start(void) {
     [NSTimer scheduledTimerWithTimeInterval:10 repeats:YES block:^(NSTimer *timer) { snapshot("running"); }];
 }
 
-void daisy_logs_share(UIView *button, UIView *overlay) {
-    UIViewController *vc = overlay.window.rootViewController;
+void daisy_logs_share(UIView *button, UIViewController *vc) {
     if (!vc || vc.presentedViewController) return;
     NSFileManager *fm = NSFileManager.defaultManager;
     NSURL *dir = [[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
@@ -105,9 +106,7 @@ void daisy_logs_share(UIView *button, UIView *overlay) {
     share.popoverPresentationController.sourceView = vc.view;
     share.popoverPresentationController.sourceRect = [button convertRect:button.bounds toView:vc.view];
     share.completionWithItemsHandler = ^(UIActivityType type, BOOL completed, NSArray *returned, NSError *error) {
-        overlay.hidden = NO;
         [fm removeItemAtURL:dir error:nil];
     };
-    overlay.hidden = YES;
     [vc presentViewController:share animated:YES completion:nil];
 }
