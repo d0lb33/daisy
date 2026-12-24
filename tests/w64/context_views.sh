@@ -15,7 +15,7 @@ for spec in ole32:CoGetContextToken d3d11:D3D11CreateDevice user32:ClipCursor ke
     printf 'LIBRARY %s.dll\nEXPORTS\n%s\n' "$dll" "${spec#*:}" > "$temp/$dll.def"
     if [[ "$dll" == user32 ]]; then echo GetClipCursor >> "$temp/$dll.def"; fi
     if [[ "$dll" == kernel32 ]]; then
-        printf '%s\n' CreateThread SuspendThread ResumeThread GetThreadContext Sleep >> "$temp/$dll.def"
+        printf '%s\n' CreateThread SuspendThread ResumeThread GetThreadContext Sleep CreateEventW SetEvent ResetEvent CreateSemaphoreW ReleaseSemaphore CreateMutexW ReleaseMutex WaitForSingleObject WaitForMultipleObjects >> "$temp/$dll.def"
     fi
     "$llvm/llvm-dlltool" -m i386:x86-64 -d "$temp/$dll.def" -l "$temp/$dll.lib"
 done
@@ -28,4 +28,4 @@ plist="$DAISY_OUT/$name.app/Contents/Info.plist"
 test "$(plutil -extract NSHighResolutionCapable raw -o - "$plist")" = true
 test "$(plutil -extract LSEnvironment.W64_RETINA raw -o - "$plist")" = 1
 W64_RETINA=1 W64_FREE_MOUSE=1 "$DAISY_OUT/$name.app/Contents/MacOS/$name"
-echo "PASS: cursor clip state, MMX, thread context, COM context and D3D11 typed array views"
+echo "PASS: object waits, cursor clip state, MMX, thread context, COM context and D3D11 typed array views"

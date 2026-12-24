@@ -33,7 +33,54 @@ static void check_clip(void) {
     for (U i = 0; i < 4; i++) if (got[i] != screen[i]) ExitProcess(65);
 }
 
+__declspec(dllimport) void *CreateEventW(void *, int, int, void *);
+__declspec(dllimport) void *CreateSemaphoreW(void *, int, int, void *);
+__declspec(dllimport) void *CreateMutexW(void *, int, void *);
+__declspec(dllimport) int SetEvent(void *);
+__declspec(dllimport) int ResetEvent(void *);
+__declspec(dllimport) int ReleaseMutex(void *);
+__declspec(dllimport) int ReleaseSemaphore(void *, int, int *);
+__declspec(dllimport) U WaitForSingleObject(void *, U);
+__declspec(dllimport) U WaitForMultipleObjects(U, void **, int, U);
+
+static void *queue, *start, *ready, *finished;
+static U wait_worker(void *unused) {
+    ReleaseSemaphore(ready, 1, 0);
+    if (WaitForSingleObject(start, 3000)) ExitProcess(71);
+    if (WaitForSingleObject(queue, 3000)) ExitProcess(72);
+    ReleaseSemaphore(finished, 1, 0);
+    return 0;
+}
+static U post_worker(void *event) {
+    Sleep(15);
+    SetEvent(event);
+    return 0;
+}
+
+static void check_waits(void) {
+    void *workers[4];
+    queue = CreateSemaphoreW(0, 0, 4, 0);
+    ready = CreateSemaphoreW(0, 0, 4, 0);
+    finished = CreateSemaphoreW(0, 0, 4, 0);
+    start = CreateEventW(0, 1, 0, 0);
+    for (U i = 0; i < 4; i++) workers[i] = CreateThread(0, 0, wait_worker, 0, 0, 0);
+    for (U i = 0; i < 4; i++) if (WaitForSingleObject(ready, 3000)) ExitProcess(73);
+    SetEvent(start);
+    ReleaseSemaphore(queue, 1, 0);
+    if (WaitForSingleObject(finished, 3000) || WaitForSingleObject(finished, 0) != 258) ExitProcess(74);
+    ReleaseSemaphore(queue, 3, 0);
+    if (WaitForMultipleObjects(4, workers, 1, 3000)) ExitProcess(75);
+    for (U i = 0; i < 3; i++) if (WaitForSingleObject(finished, 0)) ExitProcess(76);
+    ResetEvent(start);
+    void *pair[2] = {start, CreateEventW(0, 0, 0, 0)};
+    CreateThread(0, 0, post_worker, pair[1], 0, 0);
+    if (WaitForMultipleObjects(2, pair, 0, 3000) != 1 || WaitForSingleObject(pair[1], 0) != 258) ExitProcess(77);
+    void *lock = CreateMutexW(0, 1, 0);
+    if (WaitForSingleObject(lock, 0) || !ReleaseMutex(lock) || !ReleaseMutex(lock)) ExitProcess(78);
+}
+
 void entry(void) {
+    check_waits();
     check_clip();
     volatile Token in = 0x123456789abcdef0ULL, out = 0;
     __asm__ volatile("movq %1, %%mm1; movq %%mm1, %0; emms" : "=m"(out) : "m"(in) : "mm1");
