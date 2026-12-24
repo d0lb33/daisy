@@ -74,3 +74,20 @@ assert 64 in rw.insns and 64 not in rw.entries
 rw.switch_tables()
 assert 64 in rw.entries
 print('PASS: an already decoded callback enters the indirect call map')
+
+# A compare against a previous value of EAX is unrelated to a newly
+# loaded byte index. The default target is also reachable by a direct jump.
+pe = PE.__new__(PE)
+pe.base, pe.relocs, pe.b = 0x400000, set(), bytearray(256)
+pe.sections = [('.text', 0, 256, 256, 0, 0x20000000)]
+code = bytes.fromhex('83 f8 01 77 47 0f b6 83 a0 00 40 00 ff 24 85 80 00 40 00')
+pe.b[:len(code)] = code
+for i, target in enumerate([64, 68, 72, 76]):
+    struct.pack_into('<I', pe.b, 128 + 4*i, pe.base + target)
+    pe.b[target] = 0xc3
+    pe.b[160 + i] = i
+rw = Rewriter(pe, 'probe')
+rw.commit(rw.decode_from(0))
+rw.switch_tables()
+assert rw.entries == {64, 68, 72, 76}, rw.entries
+print('PASS: sparse table ignores a stale compare on the index register')

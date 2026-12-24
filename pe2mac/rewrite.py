@@ -398,7 +398,13 @@ class Rewriter:
                 back = [self.insns[order[j]] for j in range(max(0, at[r] - 10), at[r])]
                 for j, q in enumerate(back):   # forward through the window: the last constant a register was given
                     qo = q.operands
-                    if q.mnemonic == 'mov' and len(qo) == 2 and qo[0].type == X.X86_OP_REG and qo[1].type == X.X86_OP_IMM:
+                    # Sparse MSVC switches load a new index from a byte/word
+                    # table. A comparison of the old register value cannot
+                    # bound this second jump table, even if the register is reused.
+                    if q.mnemonic == 'movzx' and qo[0].type == X.X86_OP_REG:
+                        consts.pop(qo[0].reg, None)
+                        if qo[0].reg == m.index: bound = None
+                    elif q.mnemonic == 'mov' and len(qo) == 2 and qo[0].type == X.X86_OP_REG and qo[1].type == X.X86_OP_IMM:
                         consts[qo[0].reg] = qo[1].imm
                     elif q.mnemonic == 'pop' and qo and qo[0].type == X.X86_OP_REG and j and back[j - 1].mnemonic == 'push' \
                             and back[j - 1].operands[0].type == X.X86_OP_IMM:
