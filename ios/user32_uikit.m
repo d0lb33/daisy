@@ -107,8 +107,11 @@ static bool pointerLocked(void) {
 /* ---- UIKit views: CAMetalLayer-backed canvas supports GDI, DirectDraw, and D3D9 ---- */
 @interface DaisyGuestCanvas : UIView
 @property(nonatomic) uint32_t guestHandle;
-- (int)tapAt:(CGPoint)point;
+- (int)tapAt:(CGPoint)point right:(int)right;
+- (int)second:(int)on;
 @end
+
+static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on it
 
 @implementation DaisyGuestCanvas {
     FingerMouse _finger; BOOL _rightDown;
@@ -152,13 +155,21 @@ static bool pointerLocked(void) {
         [self act];
     });
 }
-- (int)tapAt:(CGPoint)p {
-    if (pointerLocked() || !finger_begin(&_finger, p.x, p.y, 0, 0, CACurrentMediaTime(), daisy_frames())) return 0;
+- (int)tapAt:(CGPoint)p right:(int)right {
+    bool locked = pointerLocked();
+    if ((locked && !right) || !finger_begin(&_finger, p.x, p.y, locked, 0, CACurrentMediaTime(), daisy_frames())) return 0;
+    _finger.second = right;
     finger_end(&_finger, CACurrentMediaTime());
     [self act];
     return 1;
 }
+- (int)second:(int)on {
+    int joined = _first ? finger_second(&_finger, on, CACurrentMediaTime()) : 0;
+    [self act];
+    return joined;
+}
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    g_touched = self;
     for (UITouch *t in touches) {
         CGPoint p = [t locationInView:self];
         if (t.type == UITouchTypeIndirectPointer) {     // a real mouse is already there
@@ -426,9 +437,10 @@ void daisy_key(int vk, int down, int ch) {
     if (down && ch && g_active_hwnd) postMessage((GuestMessage){.window = g_active_hwnd, .message = WM_CHAR, .wparam = (uint16_t)ch, .lparam = lp});
 }
 
-int daisy_tap(UIWindow *from, CGPoint point) {
+int daisy_second(int on) { return [g_touched second:on]; }
+int daisy_tap(UIWindow *from, CGPoint point, int right) {
     UIView *v = [g_root_view hitTest:[g_root_view convertPoint:point fromView:from] withEvent:nil];
-    return [v isKindOfClass:DaisyGuestCanvas.class] ? [(DaisyGuestCanvas *)v tapAt:[v convertPoint:point fromView:from]] : 0;
+    return [v isKindOfClass:DaisyGuestCanvas.class] ? [(DaisyGuestCanvas *)v tapAt:[v convertPoint:point fromView:from] right:right] : 0;
 }
 
 NSSet<UIPress *> *pe2_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down) {

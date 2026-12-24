@@ -5,7 +5,8 @@
 #include <assert.h>
 
 extern char typed_keys[512];
-extern int passed_taps;
+extern int passed_taps, right_taps, game_finger, seconds;
+extern double scrolled;
 static void settle(double seconds) { [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]]; }
 static void expectKeys(const char *keys, double seconds) {
     settle(seconds);
@@ -18,6 +19,7 @@ static void expectKeys(const char *keys, double seconds) {
 @property NSTimeInterval timestamp;
 @end
 @implementation SamplePoint
+- (UITouchType)type { return UITouchTypeDirect; }        // UIKit asks
 - (CGPoint)locationInView:(UIView *)view { return self.point; }
 @end
 
@@ -72,6 +74,128 @@ static void press(DaisyTouchPad *hud, NSString *title) {
     assert(actions.count == 1);
     SEL action = NSSelectorFromString(actions.firstObject);
     ((void (*)(id,SEL))[hud methodForSelector:action])(hud,action);
+}
+
+@interface SampleEvent : NSObject
+@property NSTimeInterval timestamp;
+@property UIEventType type;
+@property UIEventButtonMask buttonMask;
+@end
+@implementation SampleEvent
+@end
+static SampleEvent *sample(double time, UIEventButtonMask buttons) {
+    SampleEvent *e = [SampleEvent new];
+    e.timestamp = time; e.type = UIEventTypeTouches; e.buttonMask = buttons;
+    return e;
+}
+static SamplePoint *finger(double time, CGFloat x, CGFloat y) {
+    SamplePoint *t = [SamplePoint new];
+    t.timestamp = time; t.point = CGPointMake(x,y);
+    return t;
+}
+static void checkClicks(int left, int right) {
+    settle(.35);
+    if (passed_taps-right_taps != left || right_taps != right) { fprintf(stderr,"%d left and %d right clicks, not %d and %d\n",passed_taps-right_taps,right_taps,left,right); abort(); }
+    passed_taps = right_taps = 0;
+}
+
+// Two fingers together are a right click wherever they land, and never a left one too. The pad is 951 x 669.
+static void checkTwoFingers(DaisyTouchPad *hud) {
+    NSArray<DaisyKey *> *keys = [[hud valueForKey:@"_controls"] subviews];
+    DaisyKey *left = keys[Left], *right = keys[Right];
+    [hud reset]; [hud wake]; settle(.4);
+    passed_taps = right_taps = 0;
+    for (int playing=0; playing<2; playing++) {
+        double t = 1000+playing*1000;
+        #define in_play() played = playing ? CACurrentMediaTime() : 0
+        // Both on one stick's side: at once, one after the other, and lifted in either order
+        for (int n=0; n<4; n++, t+=10) {
+            SamplePoint *a = finger(t,300,330), *b = finger(t+(n&1)*.06,360,320);
+            in_play();
+            if (n & 1) {
+                [left touchesBegan:(id)[NSSet setWithObject:a] withEvent:nil];
+                assert([hud hitTest:b.point withEvent:(id)sample(b.timestamp,0)] == left);
+                [left touchesBegan:(id)[NSSet setWithObject:b] withEvent:nil];
+            } else [left touchesBegan:(id)[NSSet setWithObjects:a,b,nil] withEvent:nil];
+            assert(left.two && left.down && !left.offset.x && !left.offset.y);
+            a.timestamp = b.timestamp = t+.3;
+            [left touchesEnded:(id)[NSSet setWithObject:n&2 ? a : b] withEvent:nil];
+            [left touchesEnded:(id)[NSSet setWithObject:n&2 ? b : a] withEvent:nil];
+            assert(!left.down);
+            checkClicks(0,1);
+        }
+        // One on each side
+        for (int n=0; n<2; n++, t+=10) {
+            SamplePoint *a = finger(t,300,330), *b = finger(t+.05,640,330);
+            in_play();
+            begin(hud,left,a,t,a.point); begin(hud,right,b,t+.05,b.point);
+            a.timestamp = b.timestamp = t+.2;
+            if (n) { end(hud,right,b); end(hud,left,a); } else { end(hud,left,a); end(hud,right,b); }
+            checkClicks(0,1);
+        }
+        // One of them pushes its stick: the other's tap is a plain one
+        for (int n=0; n<2; n++, t+=10) {
+            SamplePoint *a = finger(t,300,330), *b = finger(t+.05,640,330);
+            in_play();
+            begin(hud,left,a,t,a.point); begin(hud,right,b,t+.05,b.point);
+            if (n) move(hud,left,a,CGPointMake(300,280)); else move(hud,right,b,CGPointMake(640,280));
+            assert(n ? readPad().ly > 0 : readPad().ry > 0);
+            a.timestamp = b.timestamp = t+.2;
+            end(hud,left,a); end(hud,right,b);
+            checkClicks(1,0);
+        }
+        // One on the game, which makes the click: first or second
+        for (int n=0; n<2; n++, t+=10) {
+            SamplePoint *a = finger(t,300,330);
+            in_play(); seconds = 0;
+            if (n) game_finger = 1;
+            begin(hud,left,a,t,a.point);
+            game_finger = 1;
+            if (!n) { assert(![hud hitTest:CGPointMake(475,300) withEvent:(id)sample(t+.05,0)]); settle(.02); }
+            assert(left.second && seconds == 1);
+            game_finger = 0;
+            a.timestamp = t+.2; end(hud,left,a);
+            checkClicks(0,0);
+        }
+        // It moves after all, and gives the game its finger back
+        SamplePoint *a = finger(t,300,330);
+        in_play(); seconds = 0; game_finger = 1;
+        begin(hud,left,a,t,a.point); move(hud,left,a,CGPointMake(300,280));
+        assert(!seconds && !left.second && readPad().ly > 0);
+        end(hud,left,a); game_finger = 0; checkClicks(0,0); t += 10;
+        // A finger that comes later is the game's, as before, and the stick goes on
+        begin(hud,left,a,t,CGPointMake(300,330)); move(hud,left,a,CGPointMake(300,280));
+        assert(![hud hitTest:CGPointMake(180,220) withEvent:(id)sample(t+.05,0)]);
+        end(hud,left,a); t += 10;
+        begin(hud,left,a,t,CGPointMake(300,330));
+        assert(![hud hitTest:CGPointMake(180,220) withEvent:(id)sample(t+.5,0)]);
+        a.timestamp = t+.6; end(hud,left,a); checkClicks(0,0); t += 10;
+        // One finger still taps, and two right clicks in a row are no L3
+        in_play(); begin(hud,left,a,t,CGPointMake(300,330)); a.timestamp += .1; end(hud,left,a); checkClicks(1,0); t += 10;
+        for (int n=0; n<2; n++) {
+            SamplePoint *c = finger(t+n*.2,300,330), *d = finger(t+n*.2,360,320);
+            [left touchesBegan:(id)[NSSet setWithObjects:c,d,nil] withEvent:nil];
+            assert(!left.bits);
+            c.timestamp = d.timestamp = t+n*.2+.1;
+            [left touchesEnded:(id)[NSSet setWithObjects:c,d,nil] withEvent:nil];
+        }
+        checkClicks(0,2); t += 10;
+        // Two fingers that drag scroll the game and leave the stick alone
+        a = finger(t,300,330); SamplePoint *b = finger(t,360,320);
+        [left touchesBegan:(id)[NSSet setWithObjects:a,b,nil] withEvent:nil];
+        SamplePoint *first = (id)left.finger;
+        scrolled = 0; CGFloat from = first.point.y;
+        for (int i=1; i<=5; i++) {
+            a.point = CGPointMake(a.point.x,a.point.y+10); b.point = CGPointMake(b.point.x,b.point.y+10);
+            [left touchesMoved:(id)[NSSet setWithObjects:a,b,nil] withEvent:nil];
+        }
+        assert(fabs(scrolled-(first.point.y-from)) < .1 && !left.offset.y);
+        [left touchesEnded:(id)[NSSet setWithObjects:a,b,nil] withEvent:nil];
+        checkClicks(0,0);
+    }
+    [hud reset];                             // the probe has no UIApplication to send a stick home
+    // A mouse is the game's in the sticks' areas
+    assert([hud hitTest:CGPointMake(300,330) withEvent:(id)sample(5000,0)] == left && ![hud hitTest:CGPointMake(300,330) withEvent:(id)sample(5000,UIEventButtonMaskSecondary)]);
 }
 
 // Floating sticks, forgiving buttons, the mode that shows only what is pressed, and the layout editor. 951 x 669.
@@ -129,14 +253,40 @@ static void checkPad(DaisyTouchPad *hud) {
     UIView *group = [hud valueForKey:@"_controls"];
     assert(group.alpha == 0 && [hud hitTest:land withEvent:nil] == left && [hud hitTest:a.center withEvent:nil] != a);
     begin(hud,left,touch,260,land); assert(group.alpha > 0); end(hud,left,touch);
-    // Only what is pressed shows
+    // A stick in use floats onto the buttons and the D-pad: they stay above it and take the other finger
+    for (int side=0; side<2; side++) {
+        DaisyKey *stick = side ? right : left, *under = side ? x : keys[Cross];
+        CGPoint by = CGPointMake(under.center.x+(side ? -1 : 1)*(under.bounds.size.width/2+20),under.center.y);
+        if (side) by.y -= 20;
+        assert([hud hitTest:by withEvent:nil] == stick);
+        begin(hud,stick,touch,265,by);
+        assert(CGRectIntersectsRect(stick.frame,under.frame) && [hud hitTest:under.center withEvent:nil] == under);
+        assert([hud hitTest:CGPointMake(by.x+(side ? -6 : 6),by.y) withEvent:nil] == stick);
+        assert([group.subviews indexOfObject:under] > [group.subviews indexOfObject:stick]);
+        end(hud,stick,touch);
+    }
+    // Opacity goes low, and a pressed button still stands out
+    UISlider *opacity = [hud valueForKey:@"_opacity"];
+    CGFloat before = opacity.value;
+    opacity.value = 0; [hud changed];
+    assert(opacity.value < .06 && opacity.value > .04 && fabs(b.alpha-opacity.value) < .01);
+    UIView *gear = [hud valueForKey:@"_gear"];
+    assert(gear.alpha > .15 && gear.alpha < .25);
+    begin(hud,a,touch,268,a.center); assert(a.alpha > .4 && b.alpha < .1); end(hud,a,touch);
+    assert(a.alpha < .1);
+    opacity.value = before; [hud changed];
+    // Minimal: the D-pad and A, B, X and Y stay, the rest shows while it is pressed
     mode.selectedSegmentIndex = Touched; [hud changed];
-    for (DaisyKey *key in keys) assert(key.alpha == 0 && [hud hitTest:key.center withEvent:nil] == key);
-    begin(hud,a,touch,270,a.center); assert(a.alpha == 1 && b.alpha == 0); 
-    begin(hud,left,other,270,land); assert(left.alpha == 1 && a.alpha == 1);
-    end(hud,left,other); end(hud,a,touch); assert(a.alpha == 0 && left.alpha == 0);
-    [hud sleepPad]; assert([hud hitTest:a.center withEvent:nil] == a);
-    [hud preview:.2]; assert(b.alpha == 1); settle(.5); assert(b.alpha == 0);
+    DaisyKey *rt = keys[RT];
+    for (DaisyKey *key in keys) {
+        BOOL stays = key.part >= Cross && key.part <= YKey;
+        assert((key.alpha > 0) == stays && [hud hitTest:key.center withEvent:nil] == key);
+    }
+    begin(hud,rt,touch,270,rt.center); assert(rt.alpha > 0 && keys[LT].alpha == 0);
+    begin(hud,left,other,270,land); assert(left.alpha > 0 && rt.alpha > 0);
+    end(hud,left,other); end(hud,rt,touch); assert(rt.alpha == 0 && left.alpha == 0 && a.alpha > 0);
+    [hud sleepPad]; assert(a.alpha > 0 && [hud hitTest:a.center withEvent:nil] == a);
+    [hud preview:.2]; assert(rt.alpha > 0); settle(.5); assert(rt.alpha == 0 && b.alpha > 0);
     mode.selectedSegmentIndex = Hidden; [hud changed];
     assert(![hud hitTest:a.center withEvent:nil] && ![hud hitTest:land withEvent:nil]);
     mode.selectedSegmentIndex = Fades; [hud changed]; [hud wake];
@@ -256,6 +406,7 @@ int main(void) {
         dispatchInput(hud, a, UIControlEventTouchCancel);
         assert(readPad().b == 0 && readPad().rt == 255);
         checkPad(hud);
+        checkTwoFingers(hud);
         [hud menu];                          // nothing to present it from here: the pad stays usable
         [hud reset];
         assert(!touch_bits(readPad()) && hud.userInteractionEnabled);

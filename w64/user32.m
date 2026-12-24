@@ -265,8 +265,7 @@ static void pointer_apply(void) {   /* main thread */
 - (void)onScroll:(UIPanGestureRecognizer *)gr {
     if (!w || gr.state != UIGestureRecognizerStateChanged) return;
     CGPoint t = [gr translationInView:self]; [gr setTranslation:CGPointZero inView:self];
-    int d = (int)(t.y * 4.0);
-    if (d) { mouse(w, 0x20a, 0, 0, 0x400, (uint64_t)(uint16_t)d << 16); if (w64_input_tap) w64_input_tap(3, d, 0); }
+    [self scroll:t.y];
 }
 /* fingers: w64/pointer_state.h decides, this carries it out */
 - (void)act {
@@ -285,10 +284,17 @@ static void pointer_apply(void) {   /* main thread */
         ticking = 0; if (!w) return; finger_tick(&finger, CACurrentMediaTime(), daisy_frames()); [self act]; });
 }
 /* a tap that the controls passed on: 0 while the program holds the pointer, when a tap would only fire */
-- (int)tapAt:(CGPoint)p {
-    if (!w || g_mode == PointerLocked || !finger_begin(&finger, p.x, p.y, 0, 0, CACurrentMediaTime(), daisy_frames())) return 0;
+- (int)tapAt:(CGPoint)p right:(int)right {
+    int locked = g_mode == PointerLocked;
+    if (!w || (locked && !right) || !finger_begin(&finger, p.x, p.y, locked, 0, CACurrentMediaTime(), daisy_frames())) return 0;
+    finger.second = right;
     finger_end(&finger, CACurrentMediaTime()); [self act]; return 1;
 }
+- (int)second:(int)on { if (!w || !first) return 0; int r = finger_second(&finger, on, CACurrentMediaTime()); [self act]; return r; }
+- (int)scroll:(double)by {
+    int d = (int)(by * 4.0); if (!w) return 0;
+    if (d) { mouse(w, 0x20a, 0, 0, 0x400, (uint64_t)(uint16_t)d << 16); if (w64_input_tap) w64_input_tap(3, d, 0); }
+    return 1; }
 - (UITouch *)mouseOf:(NSSet<UITouch *> *)touches { for (UITouch *t in touches) if (t.type == UITouchTypeIndirectPointer) return t; return nil; }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (!w) return;
@@ -331,10 +337,15 @@ static void pointer_apply(void) {   /* main thread */
     [self touchesEnded:touches withEvent:event];
 }
 @end
-int daisy_tap(UIWindow *from, CGPoint p) {
-    for (UIView *v in w64_ios_host_view().subviews.reverseObjectEnumerator) if (!v.hidden && [v isKindOfClass:W64View.class]) {
-        CGPoint q = [v convertPoint:p fromView:from]; if ([v pointInside:q withEvent:nil]) return [(W64View *)v tapAt:q]; }
-    return 0; }
+static W64View *view_at(UIWindow *from, CGPoint p) {
+    for (UIView *v in w64_ios_host_view().subviews.reverseObjectEnumerator)
+        if (!v.hidden && [v isKindOfClass:W64View.class] && [v pointInside:[v convertPoint:p fromView:from] withEvent:nil]) return (W64View *)v;
+    return nil; }
+int daisy_tap(UIWindow *from, CGPoint p, int right) { W64View *v = view_at(from, p); return v ? [v tapAt:[v convertPoint:p fromView:from] right:right] : 0; }
+int daisy_scroll(UIWindow *from, CGPoint p, double by) { return [view_at(from, p) scroll:by]; }
+int daisy_second(int on) {
+    int r = 0; for (UIView *v in w64_ios_host_view().subviews) if ([v isKindOfClass:W64View.class]) r |= [(W64View *)v second:on];
+    return r; }
 void w64_main_loop(void) { for (;;) @autoreleasepool { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, true); [CATransaction flush]; } }
 #else
 @interface W64View : NSView @end

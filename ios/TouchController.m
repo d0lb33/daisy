@@ -68,7 +68,9 @@ static UIImage *symbol(NSString *name, CGFloat size) {
 
 // The runtime's own replace these: w64/user32.m and ios/user32_uikit.m.
 __attribute__((weak)) void daisy_key(int vk, int down, int ch) { (void)vk; (void)down; (void)ch; }
-__attribute__((weak)) int daisy_tap(UIWindow *from, CGPoint point) { (void)from; (void)point; return 0; }
+__attribute__((weak)) int daisy_tap(UIWindow *from, CGPoint point, int right) { (void)from; (void)point; (void)right; return 0; }
+__attribute__((weak)) int daisy_second(int on) { (void)on; return 0; }
+__attribute__((weak)) int daisy_scroll(UIWindow *from, CGPoint point, double by) { (void)from; (void)point; (void)by; return 0; }
 
 typedef NS_ENUM(NSInteger, PadPart) {
     Left, Right, Cross, AKey, BKey, XKey, YKey, LT, LB, RB, RT, Back, Start, Count
@@ -95,6 +97,14 @@ static const uint16_t masks[] = {
 @property BOOL floats;                     // sticks: the center goes to the finger, and follows one that drifts away
 @property BOOL held;                       // a finger began here, which may have slid to another button since
 @property(weak) DaisyKey *slid;            // that button
+// Two fingers that land together are the game's: a tap is a right click, a drag scrolls. A stick may have both of them,
+// or one while the other stick or the game has the other.
+@property BOOL two;                        // another finger came with this one, whose tap is the right click
+@property BOOL second;                     // this is the other finger: its tap is part of that click
+@property BOOL joined;                     // the game has the first finger
+@property(weak) DaisyKey *pair;            // the other stick
+@property(weak) UITouch *finger;           // the one that is tracked
+@property CGFloat scrolled;
 @property(nonatomic) UIImageView *thumb;   // sticks: moved, not redrawn, while a finger drags
 @end
 
@@ -104,6 +114,7 @@ static const CGFloat travel = .56, thumbSize = .5;
 // Ring radii from the center at which a floating stick starts to follow the finger. Full tilt is at .64, so turning back
 // from there is quick.
 static const CGFloat leash = 1.3;
+static const double together = .15;
 static double played;                      // when a control last did something in the game
 
 @implementation DaisyKey
@@ -230,7 +241,8 @@ static double played;                      // when a control last did something 
     CGPoint at = [touch locationInView:self.superview];
     BOOL again = touch.timestamp-_lastTap <= .3 && hypot(at.x-_start.x,at.y-_start.y) < 70;     // L3 or R3
     _start = at;
-    _moved = NO;
+    _moved = _two = _second = _joined = NO;
+    _pair = nil;
     _held = YES;
     if (_floats) { [self.layer removeAllAnimations]; self.center = at; }
     [self push:touch.timestamp];
@@ -238,7 +250,45 @@ static double played;                      // when a control last did something 
     if (_part > Cross || _bits) tap(.7);       // a button, or a stick's L3 or R3
     [self drawThumb];
     [self track:touch];
+    if (_part > Right || _bits) return YES;
+    for (DaisyKey *other in self.superview.subviews)
+        if (other != self && other.part <= Right && !other.second && [other fresh:touch.timestamp]) {
+            other.two = _second = YES;
+            other.pair = self; _pair = other;
+        }
+    [self join:touch.timestamp];
     return YES;
+}
+// A finger that lands now came together with the stick's.
+- (BOOL)fresh:(double)time {
+    return _part <= Right && _held && !_moved && !_bits && fabs(time-_lastTap) < together;
+}
+- (void)join:(double)time {
+    if (!_second && !_two && [self fresh:time] && daisy_second(1)) _second = _joined = YES;
+}
+// A stick takes a second finger and follows the first alone, which UIControl does not promise.
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_part > Right) { [super touchesBegan:touches withEvent:event]; return; }
+    for (UITouch *touch in touches) {
+        if (!_finger) { _finger = touch; [self beginTrackingWithTouch:touch withEvent:event]; }
+        else if (!_second && [self fresh:touch.timestamp]) _two = YES;
+    }
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_part > Right) [super touchesMoved:touches withEvent:event];
+    else if (_finger && _held && [touches containsObject:_finger]) [self continueTrackingWithTouch:_finger withEvent:event];
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_part > Right) { [super touchesEnded:touches withEvent:event]; return; }
+    if (!_finger || ![touches containsObject:_finger]) return;
+    if (_held) [self endTrackingWithTouch:_finger withEvent:event];
+    _finger = nil;
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_part > Right) { [super touchesCancelled:touches withEvent:event]; return; }
+    if (!_finger || ![touches containsObject:_finger]) return;
+    if (_held) [self cancelTrackingWithEvent:event];
+    _finger = nil;
 }
 - (void)push:(double)time {
     _down = YES;
@@ -269,7 +319,16 @@ static double played;                      // when a control last did something 
 }
 - (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
     CGPoint at = [touch locationInView:self.superview];
-    if (hypot(at.x-_start.x,at.y-_start.y) > FINGER_SLOP) _moved = YES;
+    if (!_moved && hypot(at.x-_start.x,at.y-_start.y) > FINGER_SLOP) {
+        _moved = YES;
+        _scrolled = _start.y;
+        if (_joined) { daisy_second(0); _second = _joined = NO; }       // a stick after all: the game's finger is alone
+    }
+    if (_two && !_pair) {                      // both fingers are here
+        if (!_moved) return _held;
+        if (_held && daisy_scroll(self.window,[self.superview convertPoint:_start toView:self.window],at.y-_scrolled)) { _scrolled = at.y; return YES; }
+        _two = NO;
+    }
     if (_down && _part <= Cross) [self track:touch];
     else if (_held) [self slide:at time:touch.timestamp];
     return _held;
@@ -295,12 +354,18 @@ static double played;                      // when a control last did something 
 // the controls are in use when it can't become L3 or R3 any more.
 - (void)passTap:(UITouch *)touch {
     CGPoint at = [touch locationInView:self.superview];
-    if (_part > Right || _bits || _moved || touch.timestamp-_lastTap > .25) return;
+    BOOL paired = !_pair.moved, right = _two && paired;
+    if (_part > Right || _bits || _moved || touch.timestamp-_lastTap > (right ? .4 : .25)) return;
     UIWindow *window = self.window;
     CGPoint point = [self.superview convertPoint:at toView:window];
+    if (right || (_second && paired)) {
+        if (right) daisy_tap(window, point, 1);
+        _lastTap = 0;                          // the next tap is no double tap
+        return;
+    }
     double time = _lastTap;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, CACurrentMediaTime()-played < 3 ? 300*NSEC_PER_MSEC : 0), dispatch_get_main_queue(), ^{
-        if (self.lastTap == time) daisy_tap(window, point);
+        if (self.lastTap == time) daisy_tap(window, point, 0);
     });
 }
 - (void)endTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
@@ -654,7 +719,7 @@ static const CGFloat smallest = .6, largest = 1.6;
     UISwitch *_float, *_debug, *_counter, *_haptics, *_rest, *_spin, *_stats, *_metal;
     UISlider *_opacity;
     UISegmentedControl *_mode, *_lines, *_rate;
-    BOOL _asleep, _open, _pad, _touchKeys, _menuEscape, _menuDown;
+    BOOL _asleep, _dim, _open, _pad, _touchKeys, _menuEscape, _menuDown;
     Place _places[2][Pieces];
     BOOL _narrow;
     CGFloat _zoneTop;                // sticks float below this
@@ -700,7 +765,7 @@ static const CGFloat smallest = .6, largest = 1.6;
 // The switches hold the settings, so they exist before the sheet that shows them.
 - (void)buildSettings {
     NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
-    _mode = [[UISegmentedControl alloc] initWithItems:@[@"Always", @"Auto", @"Pressed", @"Off"]];
+    _mode = [[UISegmentedControl alloc] initWithItems:@[@"Always", @"Auto", @"Minimal", @"Off"]];
     _mode.selectedSegmentIndex = [prefs objectForKey:modeKey] ? MIN(MAX([prefs integerForKey:modeKey],Always),Hidden) :
         ![prefs boolForKey:showKey] ? Hidden : [prefs boolForKey:autoKey] ? Fades : Always;       // two switches, before
     [_mode addTarget:self action:@selector(modeChanged) forControlEvents:UIControlEventValueChanged];
@@ -726,7 +791,7 @@ static const CGFloat smallest = .6, largest = 1.6;
     _percent.textAlignment = NSTextAlignmentRight;
     _opacity = [UISlider new];
     _opacity.accessibilityLabel = @"Controller opacity";
-    _opacity.minimumValue = .25;
+    _opacity.minimumValue = .05;
     _opacity.value = [prefs floatForKey:opacityKey];
     [_opacity addTarget:self action:@selector(changed) forControlEvents:UIControlEventValueChanged];
 }
@@ -781,7 +846,7 @@ static const CGFloat smallest = .6, largest = 1.6;
             __weak typeof(self) weak = self;
             list.edit = ^{ [weak editLayout]; };
         }
-        NSString *show = @"Auto fades the controls 10 seconds after your last touch. Pressed shows only what you press. ";
+        NSString *show = @"Auto fades the controls 10 seconds after your last touch. Minimal keeps the D-pad and A, B, X and Y, and shows the rest as you press it. ";
         [groups addObject:@[@"Controller", rows, [show stringByAppendingString:_touchKeys ?
             @"A floating stick starts where your thumb lands. Left stick moves with WASD. D-pad sends arrows. Menu confirms (Enter), B goes back (Esc). A sends Space, X and Y click left and right. LB holds Shift, RB holds Space. Triggers hold S and W. Right stick uses the number pad." :
             @"Floating sticks start where your thumb lands, on that side of the screen. Double-tap a stick for L3 or R3."]]];
@@ -843,6 +908,7 @@ static const CGFloat smallest = .6, largest = 1.6;
     for (int i=0; i<Count; i++) {
         DaisyKey *key = [DaisyKey new];
         key.part = i;
+        key.multipleTouchEnabled = i <= Right;
         key.opaque = NO;
         key.backgroundColor = UIColor.clearColor;
         key.contentMode = UIViewContentModeRedraw;
@@ -1125,6 +1191,7 @@ static const CGFloat smallest = .6, largest = 1.6;
     _keys[Right].floats = _float.on && !_touchKeys;
     _percent.text = [NSString stringWithFormat:@"%.0f%%",_opacity.value*100];
     [self present];
+    if (!_dim && !_editing) _gear.alpha = _type.alpha = [self buttons];
     os_unfair_lock_lock(&padLock);
     logging = _debug.on;
     if (!logging) recentTime = 0;
@@ -1157,12 +1224,20 @@ static const CGFloat smallest = .6, largest = 1.6;
 }
 - (void)present {
     PadMode mode = _mode.selectedSegmentIndex;
-    _controls.alpha = _editing ? 1 : mode == Hidden || _asleep ? 0 : _opacity.value;
+    _controls.alpha = !_editing && (mode == Hidden || _asleep) ? 0 : 1;
     for (int i=0; i<Count; i++) {
         BOOL hidden = _places[_narrow][piece_of(i)].hidden;
         _keys[i].hidden = hidden && !_editing;
-        _keys[i].alpha = _editing ? (hidden ? .3 : 1) : mode == Touched && !_keys[i].down && !_previewing ? 0 : 1;
+        _keys[i].alpha = _editing ? (hidden ? .3 : 1) : [self shows:_keys[i]];
     }
+}
+// How much of a control is seen. Each has its own opacity, so that a pressed button can stand out of a faint pad, and
+// a stick that floats onto the D-pad or A, B, X and Y stays under them.
+- (CGFloat)shows:(DaisyKey *)key {
+    CGFloat opacity = _opacity.value;
+    if (key.down && key.part > Right) return MAX(opacity,.5);
+    BOOL stays = key.part >= Cross && key.part <= YKey;      // a thumb looking for the stick has to see these
+    return _mode.selectedSegmentIndex == Touched && !stays && !key.down && !_previewing ? 0 : opacity;
 }
 // Shows controls that are only seen when pressed for a moment, so the player knows where they are.
 - (void)preview:(double)seconds {
@@ -1179,13 +1254,15 @@ static const CGFloat smallest = .6, largest = 1.6;
 }
 // After a touch: what is up fades if it should, and a stick that floated goes home.
 - (void)settle:(DaisyKey *)key {
-    if (key.down) { if (key.alpha < 1) { [key.layer removeAnimationForKey:@"opacity"]; key.alpha = 1; } return; }
-    BOOL fades = _mode.selectedSegmentIndex == Touched && !_previewing && !_editing;
+    if (_editing) return;
+    CGFloat shows = [self shows:key];
+    if (key.down) { if (key.alpha != shows) { [key.layer removeAnimationForKey:@"opacity"]; key.alpha = shows; } return; }
+    BOOL fades = shows == 0;
     BOOL away = key.part <= Right && !CGPointEqualToPoint(key.center,key.home);
-    if (fades && key.alpha > 0)
+    if (key.alpha != shows)
         [UIView animateWithDuration:.3 delay:.08 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
-                         animations:^{ key.alpha = 0; } completion:^(BOOL done) { if (!key.down) key.center = key.home; }];
-    else if (away && !fades)
+                         animations:^{ key.alpha = shows; } completion:^(BOOL done) { if (fades && !key.down) key.center = key.home; }];
+    if (away && !fades)
         [UIView animateWithDuration:.18 delay:0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
                          animations:^{ key.center = key.home; } completion:nil];
 }
@@ -1278,16 +1355,19 @@ static const CGFloat smallest = .6, largest = 1.6;
     BOOL quiet = _pad && _mode.selectedSegmentIndex >= Touched;         // nothing on the picture: the two buttons almost too
     _asleep = _mode.selectedSegmentIndex != Touched;
     if (_asleep) [self reset];
+    _dim = YES;
     [UIView animateWithDuration:.32 animations:^{
         [self present];
-        self->_gear.alpha = self->_type.alpha = quiet ? .2 : .48;
+        self->_gear.alpha = self->_type.alpha = MIN(quiet ? .2 : .48,[self buttons]);
     }];
 }
+// The gear and the keyboard button are as faint as the pad, but never lost.
+- (CGFloat)buttons { return _pad && _mode.selectedSegmentIndex != Hidden ? MAX(.2,_opacity.value) : 1; }
 - (void)wake {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     if (_editing) return;
-    _asleep = NO;
-    _gear.alpha = _type.alpha = 1;
+    _asleep = _dim = NO;
+    _gear.alpha = _type.alpha = [self buttons];
     [self present];
     if (!_pad || _mode.selectedSegmentIndex != Always)
         [self performSelector:@selector(sleepPad) withObject:nil afterDelay:10];
@@ -1295,19 +1375,21 @@ static const CGFloat smallest = .6, largest = 1.6;
 - (void)padConnected {               // a real controller: the drawn one leaves the picture
     if (_pad && _mode.selectedSegmentIndex == Fades) dispatch_async(dispatch_get_main_queue(), ^{ [self sleepPad]; });
 }
-// The nearest control a finger is on, or close to: a thumb is not precise.
+// The nearest control a finger is on, or close to: a thumb is not precise. A stick in use has its thumb, so a button
+// that it floated onto comes first.
 - (DaisyKey *)keyAt:(CGPoint)point {
     DaisyKey *best = nil;
     CGFloat least = 0;
     for (int i=0; i<Count; i++) {
         CGFloat gap = [_keys[i] gap:point];
-        if (_keys[i].hidden || gap > (i <= YKey ? 12 : 8) || (best && gap >= least)) continue;
+        if (_keys[i].hidden || gap > (i <= YKey ? 12 : 8) || (best && gap >= least && !(best.part <= Right && best.held))) continue;
         best = _keys[i]; least = gap;
     }
     return best;
 }
 // The stick that floats on this side of the screen. The middle and the top stay with the game.
-- (DaisyKey *)stickAt:(CGPoint)point {
+- (DaisyKey *)stickAt:(CGPoint)point event:(UIEvent *)event {
+    if (event.buttonMask) return nil;    // a mouse
     CGFloat middle = CGRectGetMidX(_safe), reach = _safe.size.width*.44;
     BOOL left = point.x < middle;
     if (point.y < _zoneTop || (left ? point.x > CGRectGetMinX(_safe)+reach : point.x < CGRectGetMaxX(_safe)-reach)) return nil;
@@ -1317,7 +1399,7 @@ static const CGFloat smallest = .6, largest = 1.6;
         if (!key.floats || key.hidden || (key.home.x < middle) != left) continue;
         if (!best || hypot(point.x-key.home.x,point.y-key.home.y) < hypot(point.x-best.home.x,point.y-best.home.y)) best = key;
     }
-    return best.held ? nil : best;       // a second finger there is the game's
+    return best.held && !(event && [best fresh:event.timestamp]) ? nil : best;     // a later finger there is the game's
 }
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *target = [super hitTest:point withEvent:event];
@@ -1330,18 +1412,22 @@ static const CGFloat smallest = .6, largest = 1.6;
     if (target && !ours) return target;
     if (_pad && _mode.selectedSegmentIndex != Hidden && !_keyboard.isFirstResponder) {
         DaisyKey *key = _asleep ? nil : [self keyAt:point];     // faded buttons take nothing; a floating stick shows itself
-        key = key ?: [self stickAt:point];
+        key = key ?: [self stickAt:point event:event];
         if (key) {
             if (key.part <= Right) [self touched:point event:event];
             return key;
         }
     }
     [self touched:point event:event];
+    if (_pad && event.type == UIEventTypeTouches && !event.buttonMask) {
+        double time = event.timestamp;       // once the game and the sticks have their fingers
+        dispatch_async(dispatch_get_main_queue(), ^{ for (int i=Left; i<=Right; i++) [self->_keys[i] join:time]; });
+    }
     // The gaps belong to the guest canvas, even on the first tap after a fade.
     // Defer revealing buttons until UIKit has assigned this touch to the canvas.
-    if ((_asleep || _gear.alpha < 1) && event.type == UIEventTypeTouches) {
+    if ((_asleep || _dim) && event.type == UIEventTypeTouches) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if ((self->_asleep || self->_gear.alpha < 1) && !self->_open) [self wake];
+            if ((self->_asleep || self->_dim) && !self->_open) [self wake];
         });
     }
     return nil;
