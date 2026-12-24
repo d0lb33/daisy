@@ -104,8 +104,48 @@ static fmtinfo fi(uint32_t f, int depth) {
 static MTLVertexFormat vf(uint32_t f) { switch (f) { case 2: return MTLVertexFormatFloat4; case 3: return MTLVertexFormatUInt4; case 4: return MTLVertexFormatInt4; case 6: return MTLVertexFormatFloat3; case 7: return MTLVertexFormatUInt3; case 8: return MTLVertexFormatInt3; case 10: return MTLVertexFormatHalf4; case 11: return MTLVertexFormatUShort4Normalized; case 12: return MTLVertexFormatUShort4; case 13: return MTLVertexFormatShort4Normalized; case 14: return MTLVertexFormatShort4; case 16: return MTLVertexFormatFloat2; case 17: return MTLVertexFormatUInt2; case 18: return MTLVertexFormatInt2; case 24: return MTLVertexFormatUInt1010102Normalized; case 28: return MTLVertexFormatUChar4Normalized; case 30: return MTLVertexFormatUChar4; case 31: return MTLVertexFormatChar4Normalized; case 32: return MTLVertexFormatChar4; case 34: return MTLVertexFormatHalf2; case 35: return MTLVertexFormatUShort2Normalized; case 36: return MTLVertexFormatUShort2; case 37: return MTLVertexFormatShort2Normalized; case 38: return MTLVertexFormatShort2; case 41: return MTLVertexFormatFloat; case 42: return MTLVertexFormatUInt; case 43: return MTLVertexFormatInt; case 49: return MTLVertexFormatUChar2Normalized; case 50: return MTLVertexFormatUChar2; case 54: return MTLVertexFormatHalf; case 56: return MTLVertexFormatUShortNormalized; case 57: return MTLVertexFormatUShort; case 61: return MTLVertexFormatUCharNormalized; case 62: return MTLVertexFormatUChar; case 87: return MTLVertexFormatUChar4Normalized_BGRA; default: return MTLVertexFormatInvalid; } }
 static uint32_t fsize(uint32_t f) { if (f >= 5 && f <= 8) return 12; return fi(f, 0).bpp; }
 /* ---- commands */
+/* Optional D3D11 performance samples. The render thread never waits on a
+   timing query. Completed command buffer totals can lag by in-flight work. */
+static int timing;
+static uint64_t gpu_ns, gpu_count, wait_ns, limit_ns;
+static unsigned passes, maps, draws;
+static void time_buffer(id<MTLCommandBuffer> b) {
+    [b addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        double dt = done.GPUEndTime - done.GPUStartTime;
+        if (dt > 0) {
+            __atomic_fetch_add(&gpu_ns, (uint64_t)(dt * 1e9), __ATOMIC_RELAXED);
+            __atomic_fetch_add(&gpu_count, 1, __ATOMIC_RELAXED);
+        }
+    }];
+}
+static void time_wait(id<MTLCommandBuffer> b) {
+    uint64_t start = timing ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+    [b waitUntilCompleted];
+    if (timing) wait_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+}
+static void time_present(void) {
+    static uint64_t then;
+    static unsigned frames;
+    static double worst;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    static uint64_t prev;
+    if (!then) { then = prev = now; return; }
+    double ms = (now - prev) * 1e-6;
+    prev = now;
+    if (ms > worst) worst = ms;
+    if (++frames < 120) return;
+    double span = (now - then) * 1e-6;
+    uint64_t gpu = __atomic_exchange_n(&gpu_ns, 0, __ATOMIC_RELAXED);
+    uint64_t buffers = __atomic_exchange_n(&gpu_count, 0, __ATOMIC_RELAXED);
+    fprintf(stderr, "d3d11 timing: %.1f fps, %.2f ms/frame, worst %.1f, GPU sum %.2f, waits %.2f, limit %.2f, %.1f buffers, %.1f passes, %.1f maps, %.1f draws\n",
+            frames * 1000.0 / span, span / frames, worst, gpu * 1e-6 / frames, wait_ns * 1e-6 / frames,
+            limit_ns * 1e-6 / frames, (double)buffers / frames, (double)passes / frames,
+            (double)maps / frames, (double)draws / frames);
+    wait_ns = limit_ns = passes = maps = draws = frames = 0;
+    then = now; worst = 0;
+}
 static id<MTLCommandBuffer> cb(void) { if (!g_cb) g_cb = [[g_q commandBuffer] retain]; return g_cb; }
-static void flush(int wait) { end_enc(); if (g_cb) { [g_cb commit]; [g_last release]; g_last = g_cb; g_cb = nil; } if (wait && g_last) { [g_last waitUntilCompleted]; if (g_last.status == MTLCommandBufferStatusError) fprintf(stderr, "d3d11: GPU error: %s\n", g_last.error.localizedDescription.UTF8String); } }
+static void flush(int wait) { end_enc(); if (g_cb) { if (timing) time_buffer(g_cb); [g_cb commit]; [g_last release]; g_last = g_cb; g_cb = nil; } if (wait && g_last) { time_wait(g_last); if (g_last.status == MTLCommandBufferStatusError) fprintf(stderr, "d3d11: GPU error: %s\n", g_last.error.localizedDescription.UTF8String); } }
 static id<MTLBlitCommandEncoder> blit(void) { end_enc(); return [cb() blitCommandEncoder]; }
 static uint32_t mipd(uint32_t v, uint32_t m) { v >>= m; return v ? v : 1; }
 static void pitch(const obj *t, uint32_t m, uint32_t *row, uint32_t *rows) { fmtinfo f = fi(t->fmt, t->bind & 0x40); *row = (mipd(t->w, m) + f.blk - 1) / f.blk * f.bpp; *rows = (mipd(t->h, m) + f.blk - 1) / f.blk; }
@@ -125,7 +165,7 @@ static void upload(obj *o, uint32_t sub, const uint8_t *p, uint32_t rowp, uint32
     /* a loader thread can have many uploads in flight, each holding its staging buffer until the GPU runs it, and then a
        large staging buffer is refused (FFXIV: three 4 MB BC7 textures lost). Wait for this thread's last upload, try
        again, and if that still fails send the rows in two halves. */
-    if (!b && o->tex && t_last) { [t_last waitUntilCompleted]; [t_last release]; t_last = nil; b = [g_dev newBufferWithLength:(NSUInteger)row * rows * d options:MTLResourceStorageModeShared]; }
+    if (!b && o->tex && t_last) { time_wait(t_last); [t_last release]; t_last = nil; b = [g_dev newBufferWithLength:(NSUInteger)row * rows * d options:MTLResourceStorageModeShared]; }
     if (!b && o->tex && rows > 1 && o->tex.pixelFormat != MTLPixelFormatDepth32Float_Stencil8) { uint32_t hr = rows / 2, bx[6] = {x, y, z, x + w, y + hr * f.blk, z + d}; upload(o, sub, p, rowp, slp, bx);
         bx[1] = y + hr * f.blk; bx[4] = y + h; upload(o, sub, p + (size_t)hr * rowp, rowp, slp, bx); return; }
     if (!b || !o->tex) { fprintf(stderr, "d3d11: upload skipped: format %u %ux%ux%u, bytes %u, texture %s\n", o->fmt, w, h, d, row * rows * d, o->tex ? "ok" : "MISSING"); [b release]; return; }
@@ -387,7 +427,7 @@ static id<MTLRenderCommandEncoder> renc(void) {
     if (g_re) return g_re; MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor]; int any = 0;
     for (int i = 0; i < 8; i++) if (C.rtv[i]) { attach(p.colorAttachments[i], C.rtv[i]); any = 1; if (C.rtv[i]->vcount > 1) p.renderTargetArrayLength = C.rtv[i]->vcount; }
     if (C.dsv) { attach(p.depthAttachment, C.dsv); if (has_stencil(C.dsv)) attach(p.stencilAttachment, C.dsv); any = 1; if (C.dsv->vcount > 1) p.renderTargetArrayLength = C.dsv->vcount; }
-    if (!any) return nil; p.visibilityResultBuffer = g_vis; g_re = [[cb() renderCommandEncoderWithDescriptor:p] retain]; qmark(); return g_re; }
+    if (!any) return nil; p.visibilityResultBuffer = g_vis; if (timing) passes++; g_re = [[cb() renderCommandEncoderWithDescriptor:p] retain]; qmark(); return g_re; }
 static MTLBlendFactor bfac(uint32_t b, int al) { switch (b) { case 1: return 0; case 2: return MTLBlendFactorOne; case 3: return MTLBlendFactorSourceColor; case 4: return MTLBlendFactorOneMinusSourceColor; case 5: return MTLBlendFactorSourceAlpha; case 6: return MTLBlendFactorOneMinusSourceAlpha; case 7: return MTLBlendFactorDestinationAlpha; case 8: return MTLBlendFactorOneMinusDestinationAlpha; case 9: return MTLBlendFactorDestinationColor; case 10: return MTLBlendFactorOneMinusDestinationColor; case 11: return MTLBlendFactorSourceAlphaSaturated; case 14: return al ? MTLBlendFactorBlendAlpha : MTLBlendFactorBlendColor; case 15: return al ? MTLBlendFactorOneMinusBlendAlpha : MTLBlendFactorOneMinusBlendColor; case 16: return MTLBlendFactorSource1Color; case 17: return MTLBlendFactorOneMinusSource1Color; case 18: return MTLBlendFactorSource1Alpha; case 19: return MTLBlendFactorOneMinusSource1Alpha; } return MTLBlendFactorOne; }
 static id<MTLRenderPipelineState> pso(void) {
     struct { obj *vs, *ps, *il; uint32_t st[16], f[9], smp, tc; uint32_t bl[66]; } k; memset(&k, 0, sizeof k); k.vs = C.s[VS].sh; k.ps = C.s[PS].sh; k.il = C.il; for (int i = 0; i < 16; i++) k.st[i] = C.vb[i] ? C.vbs[i] : 0;
@@ -422,7 +462,7 @@ static int predraw_(void); static int d11state(id<MTLRenderCommandEncoder> e); s
 static void d11x(int indexed, uint32_t n, uint32_t ni, uint32_t first, int32_t base, uint32_t si);
 /* tessellation, or a geometry shader that is more than a pass-through, runs through the Direct3D 12 path (d3d12.h d11x) */
 static int x11(void) { return g_hs || g_ds || (g_gs && !g_gs->bi); }
-static int predraw(void) { if (!g_gs || !g_gs->bi || g_hs || !C.s[VS].sh) return predraw_(); obj *vs = C.s[VS].sh, *gs = g_gs, *v = slice_vs(vs, gs); if (!v) return 0; C.s[VS].sh = v; g_gs = 0; int r = predraw_(); g_gs = gs; C.s[VS].sh = vs; return r; }
+static int predraw(void) { if (timing) draws++; if (!g_gs || !g_gs->bi || g_hs || !C.s[VS].sh) return predraw_(); obj *vs = C.s[VS].sh, *gs = g_gs, *v = slice_vs(vs, gs); if (!v) return 0; C.s[VS].sh = v; g_gs = 0; int r = predraw_(); g_gs = gs; C.s[VS].sh = vs; return r; }
 static int predraw_(void) {
     if (g_gs || g_hs || g_ds) { static int n; if (n++ < 5) fprintf(stderr, "d3d11: draw with a geometry or tessellation shader skipped\n"); return 0; }
     if (!C.s[VS].sh || !C.s[VS].sh->fn || (C.s[PS].sh && !C.s[PS].sh->fn) || C.topo < 1 || C.topo > 5) return 0;
@@ -448,8 +488,9 @@ static void disp(uint32_t x, uint32_t y, uint32_t z, obj *ib, uint32_t io) { obj
 X(Dispatch, void, uint32_t x, uint32_t y, uint32_t z) { if (x && y && z) disp(x, y, z, 0, 0); }
 X(DispatchIndirect, void, obj *b, uint32_t o) { disp(0, 0, 0, b, o); }
 /* reading a staging resource waits only for the work that wrote it */
-static uint32_t readwait(obj *r, uint32_t type, uint32_t fl) { if (r->usage != 3 || type != 1) { flush(1); return 0; } id<MTLCommandBuffer> c = r->wcb; if (!c) return 0; if (c == g_cb) flush(0); if (c.status < MTLCommandBufferStatusCompleted) { if (fl & 0x100000) return 0x887a000au; [c waitUntilCompleted]; } [r->wcb release]; r->wcb = nil; return 0; }
+static uint32_t readwait(obj *r, uint32_t type, uint32_t fl) { if (r->usage != 3 || type != 1) { flush(1); return 0; } id<MTLCommandBuffer> c = r->wcb; if (!c) return 0; if (c == g_cb) flush(0); if (c.status < MTLCommandBufferStatusCompleted) { if (fl & 0x100000) return 0x887a000au; time_wait(c); } [r->wcb release]; r->wcb = nil; return 0; }
 X(Map, uint32_t, obj *r, uint32_t sub, uint32_t type, uint32_t fl, uint64_t *m) {
+    if (timing) maps++;
     if (r->kind == K_BUF) { if (type == 4) { id<MTLBuffer> n = [g_dev newBufferWithLength:r->buf.length options:MTLResourceStorageModeShared]; [r->buf release]; r->buf = n; } else if (type != 5) { uint32_t w = readwait(r, type, fl); if (w) return w; } m[0] = (uint64_t)r->buf.contents; m[1] = (uint64_t)r->size << 32 | r->size; return 0; }
     if (!r->stg) return E_INVALIDARG; if (type == 4) { id<MTLBuffer> n = [g_dev newBufferWithLength:r->stg.length options:MTLResourceStorageModeShared]; [r->stg release]; r->stg = n; } else if (type != 5) { uint32_t w = readwait(r, type, fl); if (w) return w; }
     uint32_t row, rows; pitch(r, sub % r->mips, &row, &rows); m[0] = (uint64_t)r->stg.contents + r->stgoff[sub]; m[1] = (uint64_t)(r->stgpitch[sub % r->mips] * rows) << 32 | r->stgpitch[sub % r->mips]; return 0; }
@@ -577,12 +618,17 @@ M(IDXGISwapChain, Present, uint32_t, obj *s, uint32_t sync, uint32_t fl) { if (s
     /* Optional pacing for games that spin without waiting on IOSurface presentation. */
     static int fps = -1;
     static _Thread_local uint64_t last;
-    if (fps < 0) fps = getenv("W64_FPS_LIMIT") ? atoi(getenv("W64_FPS_LIMIT")) : 0;
+    if (fps < 0) {
+        fps = getenv("W64_FPS_LIMIT") ? atoi(getenv("W64_FPS_LIMIT")) : 0;
+        timing = getenv("W64_FRAME_STATS") && atoi(getenv("W64_FRAME_STATS"));
+    }
+    if (timing) time_present();
     if (fps > 0) {
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         uint64_t due = last + 1000000000ull / fps;
         if (due > now) [NSThread sleepForTimeInterval:(due-now) * 1e-9];
         last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (timing && due > now) limit_ns += last - now;
     }
 #endif
 #ifdef DAISY_TOUCH_CONTROLLER
