@@ -179,3 +179,11 @@ W64(dbghelp, SymInitializeW, int, void *p, void *s, int i) { return 0; }
 W64(dbghelp, SymSetOptions, uint32_t, uint32_t o) { return o; }
 W64(winmm, timeGetDevCaps, uint32_t, uint32_t *o, uint32_t n) { o[0] = 1; o[1] = 1000000; return 0; }
 W64(winmm, midiOutGetNumDevs, uint32_t, void) { return 0; }
+
+/* We have no COM context object to hand out. Returning S_OK with a null
+   token makes callers such as IL2CPP dereference a nonexistent IUnknown. */
+W64(ole32, CoGetContextToken, uint32_t, uintptr_t *token) {
+    if (!token) return 0x80070057u; /* E_INVALIDARG */
+    *token = 0;
+    return 0x800401f0u; /* CO_E_NOTINITIALIZED */
+}

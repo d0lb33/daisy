@@ -170,6 +170,11 @@ M(ID3D11Device, CreateTexture1D, uint32_t, obj *t, const uint32_t *d, uint64_t *
 M(ID3D11Device, CreateTexture3D, uint32_t, obj *t, const uint32_t *d, uint64_t *i, obj **o) { return mktex(3, d[0], d[1], d[2], d[3], 1, d[4], 1, d[5], d[6], d[7], d[8], i, o); }
 static obj *view(int kind, const char *iface, obj *r) { obj *o = mk(kind, iface, "ID3D11DeviceChild ID3D11View"); o->res = r; c_addref(r); return o; }
 static id<MTLTexture> tview(obj *r, uint32_t fmt, MTLTextureType ty, uint32_t m, uint32_t nm, uint32_t s, uint32_t ns) {
+    /* UINT_MAX means all remaining levels or array slices in a D3D view. */
+    if (m >= r->mips || s >= r->arr) return nil;
+    if (nm == ~0u) nm = r->mips - m;
+    if (ns == ~0u) ns = r->arr - s;
+    if (!nm || nm > r->mips - m || !ns || ns > r->arr - s) return nil;
     MTLPixelFormat pf = r->bind & 0x40 ? r->tex.pixelFormat : fi(fmt, 0).pf; if (pf == MTLPixelFormatInvalid) pf = r->tex.pixelFormat;
     if (r->bind & 0x40 && (fmt == 47 || fmt == 22)) pf = MTLPixelFormatX32_Stencil8;
     if (pf == r->tex.pixelFormat && ty == r->tex.textureType && !m && nm == r->mips && !s && ns == r->arr) return [r->tex retain];
@@ -182,7 +187,7 @@ M(ID3D11Device, CreateShaderResourceView, uint32_t, obj *t, obj *r, const uint32
         if (f && !(r->misc & 0x60)) { fmtinfo q = fi(f, 0); MTLTextureDescriptor *td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:q.pf width:o->num resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead]; o->tex = [r->buf newTextureWithDescriptor:td offset:(NSUInteger)o->first * q.bpp bytesPerRow:((NSUInteger)o->num * q.bpp + 255) & ~255ul]; }
         *out = o; return 0; }
     uint32_t m = 0, nm = r->mips, s = 0, ns = r->arr; MTLTextureType ty = r->tex.textureType;
-    if (d) { m = d[2]; nm = d[3]; switch (dim) { case 2: case 4: ty = MTLTextureType2D; ns = 1; break; case 3: case 5: ty = MTLTextureType2DArray; s = d[4]; ns = d[5]; break; case 6: m = 0; nm = 1; break; case 7: m = 0; nm = 1; s = d[2]; ns = d[3]; break; case 8: ty = MTLTextureType3D; ns = 1; break; case 9: ty = MTLTextureTypeCube; ns = 6; break; case 10: ty = MTLTextureTypeCubeArray; s = d[4]; ns = d[5] * 6; break; } }
+    if (d) { m = d[2]; nm = d[3]; switch (dim) { case 2: case 4: ty = MTLTextureType2D; ns = 1; break; case 3: case 5: ty = MTLTextureType2DArray; s = d[4]; ns = d[5]; break; case 6: m = 0; nm = 1; break; case 7: m = 0; nm = 1; s = d[2]; ns = d[3]; break; case 8: ty = MTLTextureType3D; ns = 1; break; case 9: ty = MTLTextureTypeCube; ns = 6; break; case 10: ty = MTLTextureTypeCubeArray; s = d[4]; ns = d[5] == ~0u ? ~0u : d[5] * 6; break; } }
     if (nm == ~0u) nm = r->mips - m; if (ns == ~0u) ns = r->arr - s; o->vmip = m; o->vdim = dim; o->tex = tview(r, f, ty, m, nm, s, ns); if (!o->tex) return E_FAIL; *out = o; return 0; }
 M(ID3D11Device, CreateUnorderedAccessView, uint32_t, obj *t, obj *r, const uint32_t *d, obj **out) {
     if (!out) return 1; obj *o = view(K_UAV, "ID3D11UnorderedAccessView", r); uint32_t f = d && d[0] ? d[0] : r->fmt; o->vfmt = f; if (d) memcpy(o->desc, d, 20); else defdesc(o, r, f, 0);
@@ -295,7 +300,14 @@ M(ID3D11Query, GetDesc, void, obj *q, uint32_t *d) { d[0] = q->qtype; d[1] = 0; 
 /* D3D11_DEPTH_STENCIL_VIEW_DESC: format, dimension (2D = 3, 2D array = 4, 2DMS = 5), flags, then mip / first slice / count */
 M(ID3D11DepthStencilView, GetDesc, void, obj *v, uint32_t *d) { memset(d, 0, 24); d[0] = v->vfmt; int arr = v->vcount > 1; d[1] = arr ? 4 : 3; d[3] = v->vmip; if (arr) { d[4] = v->vslice; d[5] = v->vcount; } }
 M(ID3D11Device, CreatePredicate, uint32_t, obj *t, const uint32_t *d, obj **o) { if (!o) return 1; *o = mk(K_QUERY, "ID3D11Predicate", "ID3D11DeviceChild ID3D11Asynchronous ID3D11Query"); (*o)->qtype = d[0]; return 0; }
-M(ID3D11Device, CheckFormatSupport, uint32_t, obj *t, uint32_t f, uint32_t *o) { fmtinfo q = fi(f, 0); int vx = vf(f) != MTLVertexFormatInvalid; if (q.pf == MTLPixelFormatInvalid && !vx) { *o = 0; return E_FAIL; } int dep = f == 20 || f == 40 || f == 45 || f == 55; *o = (vx ? 2 : 0) | (q.pf ? 0x70 | 0x100 | 0x200 | 0x400 | 0x800 : 0) | (dep ? 0x10000 : q.blk == 1 && q.pf ? 0x4000 | 0x8000 | 0x200000 | 0x400000 | 0x1000 : 0) | (f == 57 || f == 42 ? 4 : 0) | 0x800000; return 0; }
+M(ID3D11Device, CheckFormatSupport, uint32_t, obj *t, uint32_t f, uint32_t *o) { fmtinfo q = fi(f, 0); int vx = vf(f) != MTLVertexFormatInvalid; if (q.pf == MTLPixelFormatInvalid && !vx) { *o = 0; return E_FAIL; } int dep = f == 20 || f == 40 || f == 45 || f == 55; *o = (vx ? 2 : 0) | (q.pf ? 0x70 | 0x100 | 0x200 | 0x400 | 0x800 : 0) | (dep ? 0x10000 : q.blk == 1 && q.pf ? 0x4000 | 0x8000 | 0x200000 | 0x400000 | 0x1000 : 0) | (f == 57 || f == 42 ? 4 : 0) | 0x800000;
+    /* Typed UAVs for single-channel, RGBA16 float and RGBA8 unorm textures
+       backed by shader-writable Metal formats. */
+    switch (f) {
+    case 10: case 28: case 41: case 42: case 43: case 54: case 61:
+        *o |= 0x02000000u; break;
+    }
+    return 0; }
 M(ID3D11Device, CheckMultisampleQualityLevels, uint32_t, obj *t, uint32_t f, uint32_t n, uint32_t *o) { *o = n && [g_dev supportsTextureSampleCount:n] && fi(f, 0).pf ? 1 : 0; return 0; }
 M(ID3D11Device, CheckFeatureSupport, uint32_t, obj *t, uint32_t f, void *d, uint32_t n) { memset(d, 0, n); if (f == 4) ((uint32_t *)d)[0] = 1;
     /* D3D11_OPTIONS: ConstantBufferOffsetting (field 7; *SetConstantBuffers1 keeps the offsets). Qt Quick's smoke test refuses D3D11 without it */
@@ -553,6 +565,16 @@ static void present_draw(id<MTLTexture> src, id<MTLTexture> dst) {
 M(IDXGISwapChain, Present, uint32_t, obj *s, uint32_t sync, uint32_t fl) { if (s->priv) return present12(s, sync, fl); @autoreleasepool { end_enc(); if (fl & 1) return 0;
 #if !TARGET_OS_IOS
     s->layer.displaySyncEnabled = sync != 0;
+    /* Optional pacing for games that spin without waiting on IOSurface presentation. */
+    static int fps = -1;
+    static _Thread_local uint64_t last;
+    if (fps < 0) fps = getenv("W64_FPS_LIMIT") ? atoi(getenv("W64_FPS_LIMIT")) : 0;
+    if (fps > 0) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t due = last + 1000000000ull / fps;
+        if (due > now) [NSThread sleepForTimeInterval:(due-now) * 1e-9];
+        last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    }
 #endif
 #ifdef DAISY_TOUCH_CONTROLLER
     extern void daisy_frame_shown(void); daisy_frame_shown();   /* the FPS counter */

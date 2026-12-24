@@ -128,7 +128,7 @@ U(DeferWindowPos, void *, void *d, void *h, void *a, int x, int y, int cx, int c
 U(EndDeferWindowPos, int, void *d) { free(d); return 1; }
 int w_bring(w64win *w) { return setpos(w, 0, 0, 0, 0, 0, 3); }
 U(BringWindowToTop, int, void *h) { fwin *f_ = FWL(h); if (f_) { fw_activate(f_); return 1; } return w_bring(W(h)); }
-static void showwin(w64win *o, int cmd) { if (trace()) fprintf(stderr, "win: show %p %s %d\n", o, o->cls, cmd); if (o->msgonly) return; if (o->lazy && cmd) { o->lazy = 0; mkns(o, o->lstyle, o->ex, o->lx, o->ly, o->lw, o->lh); } int was = o->parent ? (o->style & 0x10000000) != 0 : o->shown;
+static void showwin(w64win *o, int cmd) { if (trace()) fprintf(stderr, "win: show %p %s %d\n", o, o->cls, cmd); if (o->msgonly) return; if (o->lazy && cmd) { o->lazy = 0; mkns(o, o->lstyle, o->ex, o->rx, o->ry, o->rw, o->rh); } int was = o->parent ? (o->style & 0x10000000) != 0 : o->shown;
     if (o->parent) { if ((cmd != 0) == was) return; wsend(o, 0x18, cmd != 0, 0); if (cmd) { o->style |= 0x10000000; o->shown = 1; invalall(o); under(o); } else { o->style &= ~0x10000000; o->shown = 0; under(o); if (W(g_focus) && (g_focus == o)) setfocus(o->parent); } return; }
 #if TARGET_OS_IOS
     if (!cmd) { if (!was) return; wsend(o, 0x18, 0, 0); o->shown = 0; o->style &= ~0x10000000; on_main(^{ o->win.hidden = YES; }); if (W(g_focus) && top(g_focus) == o) { w64win *ow = W(o->owner); if (ow && ow->shown) activate(ow); } return; }
