@@ -165,6 +165,14 @@ For PE32+ review `tools/daisy64.py` and [the Mac 64-bit notes](MAC64.md). Its ar
 
 **Mac checkpoint** — reach a menu, load into an interactive scene, move the character or camera, play a movie, verify sound with your ears, change a preference, and check a save after a cold relaunch. Record each separately. A static scan warning alone does not prove that the game executes an unsupported block.
 
+### Render in Retina pixels on a Mac
+
+For a PE32+ game built with `tools/daisy64.py`, add `--retina` and select the desired resolution in the game. The option enables the Mac app's high-resolution mode and sets `W64_RETINA=1` in its launch environment. When repackaging, preserve both `NSHighResolutionCapable` and the `LSEnvironment` entries before signing. When testing the bare binary, set `W64_RETINA=1` yourself.
+
+The runtime takes its scale from the primary display at launch. On a 2× display a 2560 × 1440 client occupies 1280 × 720 Mac points. On a 1× display it still needs 2560 × 1440 points. Choose a smaller mode if necessary. Relaunch after changing primary displays. The existing single-display model cannot switch scales per window. Disabled by default.
+
+Check the D3D11 log for the requested swap chain, window size in points, backing dimensions and final IOSurface. Compare the same scene at both resolutions. Check menu clicks near opposite edges and after moving the window. Run `tests/w64/retina.sh` for coordinate checks and `tests/w64/context_views.sh` for a translated Windows probe and app metadata checks.
+
 ### Check the Mac pointer
 
 Use a local mouse as well as any remote desktop connection. Click one menu item, move to another, then click outside the window and switch back. A remote session can supply absolute positions even while local movement is disconnected. Press Command to release capture. A fresh click in the game can resume capture.

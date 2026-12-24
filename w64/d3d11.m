@@ -511,7 +511,11 @@ struct t12; static uint32_t present12(obj *s, uint32_t sync, uint32_t fl); stati
 static void swsize(void *hwnd, uint32_t *w, uint32_t *h) {
     if (!*w || !*h) { void *w64_native_fn(const char *, const char *); WINAPI64 int (*gcr)(void *, int32_t *) = w64_native_fn("USER32.dll", "GetClientRect"); int32_t r[4] = {0};
         if (gcr && gcr(hwnd, r)) { if (!*w) *w = r[2] - r[0]; if (!*h) *h = r[3] - r[1]; } }
-    if (!*w || !*h) { W64NativeView *v = w64_view(hwnd); __block CGSize z = {0, 0}; void (^g)(void) = ^{ z = v.bounds.size; }; if (pthread_main_np()) g(); else dispatch_sync(dispatch_get_main_queue(), g);
+    if (!*w || !*h) { W64NativeView *v = w64_view(hwnd); __block CGSize z = {0, 0}; void (^g)(void) = ^{ z = v.bounds.size;
+#if !TARGET_OS_IOS
+            z.width *= w64_backing_scale(); z.height *= w64_backing_scale();
+#endif
+        }; if (pthread_main_np()) g(); else dispatch_sync(dispatch_get_main_queue(), g);
         if (!*w) *w = z.width; if (!*h) *h = z.height; }
     if (!*w) *w = 1; if (!*h) *h = 1; }
 static obj *mkswap(const uint32_t *d) { /* DXGI_SWAP_CHAIN_DESC: w h refresh(2) fmt order scaling samples qual usage bufs pad hwnd(8) windowed effect flags */
@@ -525,12 +529,17 @@ static obj *mkswap(const uint32_t *d) { /* DXGI_SWAP_CHAIN_DESC: w h refresh(2) 
         [CATransaction commit]; [CATransaction flush]; wn = v.window;
         fprintf(stderr, "d3d11: ios swap chain layer on %s %.0fx%.0f\n", NSStringFromClass(v.class).UTF8String, v.bounds.size.width, v.bounds.size.height); };
 #else
-    s->layer.frame = v.bounds; s->layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+    s->layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
     void (^at)(void) = ^{ [CATransaction begin]; [CATransaction setDisableActions:YES];
         /* the game's layer sits on top of the window's own layer, filling it: replacing the layer of a layer-backed view is
            undone by AppKit on some Macs, which left the window showing only its background */
-        v.wantsLayer = YES; ly.frame = v.layer.bounds; ly.opaque = YES; [v.layer addSublayer:ly]; [CATransaction commit]; [CATransaction flush]; wn = v.window;
-        fprintf(stderr, "d3d11: swap chain layer on %s %.0fx%.0f (view layer %s)\n", v.className.UTF8String, v.bounds.size.width, v.bounds.size.height, v.layer.className.UTF8String); };
+        v.wantsLayer = YES; ly.frame = v.layer.bounds; ly.opaque = YES;
+        ly.contentsScale = w64_backing_scale();
+        [v.layer addSublayer:ly]; [CATransaction commit]; [CATransaction flush]; wn = v.window;
+        fprintf(stderr, "d3d11: swap chain layer on %s %.0fx%.0f points, %.0fx%.0f backing, scale %.1f (view layer %s)\n",
+                v.className.UTF8String, v.bounds.size.width, v.bounds.size.height,
+                [v convertRectToBacking:v.bounds].size.width, [v convertRectToBacking:v.bounds].size.height,
+                ly.contentsScale, v.layer.className.UTF8String); };
 #endif
     if (pthread_main_np()) at(); else dispatch_sync(dispatch_get_main_queue(), at); s->win = wn;
     uint32_t f = s->st[4] == 28 || s->st[4] == 29 ? s->st[4] : s->st[4]; mktex(2, s->st[0], s->st[1], 1, 1, 1, f, 1, 0, 0x28, 0, 0, 0, &s->back); return s; }

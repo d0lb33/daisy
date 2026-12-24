@@ -21,6 +21,9 @@ done
 lld-link /subsystem:console /nodefaultlib /entry:entry /out:"$temp/in/test.exe" "$temp/test.obj" "$temp"/*.lib
 name="ContextViews$$"
 trap 'rm -rf "$temp" "build/app_$name"' EXIT
-"${PYTHON:-$res/py/arm64/bin/python3}" -I -B tools/daisy64.py "$temp/in" test.exe "$name" --arch arm64 --offline --relocate-exe
-W64_FREE_MOUSE=1 "$DAISY_OUT/$name.app/Contents/MacOS/$name"
+"${PYTHON:-$res/py/arm64/bin/python3}" -I -B tools/daisy64.py "$temp/in" test.exe "$name" --arch arm64 --offline --relocate-exe --retina
+plist="$DAISY_OUT/$name.app/Contents/Info.plist"
+test "$(plutil -extract NSHighResolutionCapable raw -o - "$plist")" = true
+test "$(plutil -extract LSEnvironment.W64_RETINA raw -o - "$plist")" = 1
+W64_RETINA=1 W64_FREE_MOUSE=1 "$DAISY_OUT/$name.app/Contents/MacOS/$name"
 echo "PASS: cursor clip state, MMX, thread context, COM context and D3D11 typed array views"
