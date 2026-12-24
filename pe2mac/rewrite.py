@@ -888,9 +888,12 @@ class Rewriter:
             return ['mov r11d, dword ptr [esp]', 'lea esp, [esp + 4]', f'mov {self.operand(ops[0])}, r11d']
         if m in LOOPS:
             # in 64-bit mode loop counts in rcx; keep it to ecx: decrement without touching flags, then branch
-            t = self.L(ops[0].imm - self.pe.base); out = ['lea ecx, [ecx - 1]', f'jecxz {self.L(nxt)}']
+            # JECXZ has only a short displacement. Use the normal fall-through emission below
+            # even when the next guest byte is undecodable or in an overlapping stream.
+            done = self.L(rva) + '_done'
+            t = self.L(ops[0].imm - self.pe.base); out = ['lea ecx, [ecx - 1]', f'jecxz {done}']
             out.append(f'jmp {t}' if m == 'loop' else f'{"je" if m == "loope" else "jne"} {t}')
-            return out
+            return out + [f'{done}:']
         if m == 'pushal':
             return ['mov r11d, esp', 'lea esp, [esp - 32]', 'mov dword ptr [esp + 28], eax', 'mov dword ptr [esp + 24], ecx',
                     'mov dword ptr [esp + 20], edx', 'mov dword ptr [esp + 16], ebx', 'mov dword ptr [esp + 12], r11d',

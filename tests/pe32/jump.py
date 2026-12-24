@@ -1,4 +1,4 @@
-"""Check that 16- and 32-bit indirect jumps assemble with the correct target width."""
+"""Exercise indirect jump widths and short loop exits in the PE32 Intel rewriter."""
 import pathlib
 import subprocess
 import sys
@@ -26,8 +26,18 @@ for pos, (raw, expected) in enumerate([
     seq = rw.emit_insn(pos * 8, ins, pos * 8 + ins.size)
     assert seq[0] == expected, seq
     lines.extend(seq)
+# A loop to itself with no decoded fall-through must still link. The exit
+# lands just before the normal fall-through trap, never at an undefined label.
+for pos, opcode in enumerate((0xe0, 0xe1, 0xe2)):
+    rva = 0x100 + pos * 8
+    ins = next(cs.disasm(bytes([opcode, 0xfe]), rw.pe.base + rva))
+    rw.insns = {rva: ins}
+    seq = rw.emit_insn(rva, ins, rva + 2)
+    assert seq[1].startswith('jecxz ') and seq[1].split()[1] + ':' == seq[-1], seq
+    assert seq[2].split()[1] == rw.L(rva), seq
+    lines.extend([rw.L(rva) + ':', *seq, 'ud2'])
 cmd = ['clang', '-target', 'x86_64-apple-macos13', '-x', 'assembler', '-c', '-', '-o', '/dev/null']
 subprocess.run(cmd, input='\n'.join(lines) + '\n', text=True, check=True)
 bad = subprocess.run(cmd, input='.intel_syntax noprefix\nmov r11d, si\n', text=True, capture_output=True)
 assert bad.returncode and 'invalid operand' in bad.stderr, bad.stderr
-print('PASS: indirect jumps and invalid-width control')
+print('PASS: indirect jumps, loop exits and invalid-width control')
