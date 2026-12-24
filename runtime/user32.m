@@ -6,6 +6,7 @@
 #include "pe2.h"
 #include "input.h"
 #include <stdio.h>
+#include <stdatomic.h>
 
 uint8_t pe2_dik[256], pe2_vk[256], pe2_mouse_btn[8];
 int32_t pe2_mouse_dx, pe2_mouse_dy, pe2_mouse_dz;
@@ -15,13 +16,29 @@ static double g_rx, g_ry;            /* sub-pixel motion not yet reported */
 static double g_cx, g_cy;            /* cursor in client pixels while the system cursor is decoupled */
 int pe2_mouse_captured;
 
-typedef struct { uint32_t hwnd, wndproc, style, exstyle, userdata, cls; int w, h, visible, fs;
+typedef struct { uint32_t hwnd, wndproc, style, exstyle, userdata, cls; int w, h, visible, fs, game, resized;
                  NSWindow *win; NSView *view; CAMetalLayer *layer; } wnd;
 static wnd g_w[64]; static uint32_t g_nw;
 #define HWND_BASE 0x00010010u
 #define HWND_DESKTOP 0x00010000u
 static wnd *W(uint32_t h) { if (h < HWND_BASE || (h - HWND_BASE) % 4) return 0; uint32_t i = (h - HWND_BASE) / 4; return i < g_nw && g_w[i].hwnd ? &g_w[i] : 0; }
-CAMetalLayer *pe2_window_layer(uint32_t h) { wnd *w = W(h); return w ? w->layer : nil; }
+/* Only a Direct3D presentation window opts in. Leave helper windows and
+   dialogs alone. Resizing the Mac view never reallocates the guest buffer. */
+static _Atomic int g_resize_pending;
+static void enable_game_resize(wnd *w) {
+    if (w->fs || !w->game || (w->win.styleMask & NSWindowStyleMaskResizable)) return;
+    w->win.styleMask |= NSWindowStyleMaskResizable;
+    w->win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+    w->win.contentMinSize = NSMakeSize(160, 120);
+}
+CAMetalLayer *pe2_window_layer(uint32_t h) {
+    wnd *w = W(h);
+    if (!w) return nil;
+    w->game = 1;
+    if ([NSThread isMainThread]) enable_game_resize(w);
+    else atomic_store(&g_resize_pending, 1);
+    return w->layer;
+}
 /* GetDC answers one value for every window here: OpenGL draws on the newest window (runtime/gl32.m) */
 NSView *pe2_dc_view(uint32_t dc);
 NSView *pe2_hwnd_view(uint32_t h) { wnd *w = W(h); return w ? w->view : pe2_dc_view(0); }   /* DirectDraw: runtime/ddraw.m */
@@ -112,6 +129,11 @@ int pe2_dik_pop(uint8_t *scan, int *down, uint32_t *time, uint32_t *seq) {
 @property uint32_t hwnd;
 @end
 @implementation PE2Delegate
+- (void)windowDidEndLiveResize:(NSNotification *)n {
+    (void)n;
+    wnd *w = W(self.hwnd);
+    if (w) w->resized = 1;
+}
 - (BOOL)windowShouldClose:(NSWindow *)s { (void)s; post(self.hwnd, 0x10, 0, 0); return NO; }   /* WM_CLOSE */
 - (void)windowDidBecomeKey:(NSNotification *)n { (void)n; if (pe2_mouse_captured) { CGAssociateMouseAndMouseCursorPosition(false); [NSCursor hide]; } post(self.hwnd, 0x1C, 1, 0); post(self.hwnd, 6, 1, 0); post(self.hwnd, 7, 0, 0); }
 - (void)windowDidResignKey:(NSNotification *)n {
@@ -131,31 +153,52 @@ static void app_init(void) {
 }
 
 static uint32_t focus_hwnd(void) { for (uint32_t i = 0; i < g_nw; i++) if (g_w[i].hwnd && g_w[i].win.isKeyWindow) return g_w[i].hwnd; return g_nw ? g_w[0].hwnd : 0; }
-/* A fullscreen game runs in its own display mode (800x600, say) that the layer scales and letterboxes onto the screen;
-   everything the game sees must be in mode pixels. A windowed view has scale 1 and no bars. */
-static double view_scale(wnd *w) {
+/* CAMetalLayer uses ResizeAspect. Keep Windows client coordinates in game
+   pixels while AppKit changes the view in points, including in a Space. */
+static NSRect game_rect(wnd *w) {
     NSSize v = w->view.bounds.size;
     double s = fmin(v.width / w->w, v.height / w->h);
-    return s > 0 ? s : 1;
+    if (!(s > 0)) s = 1;
+    return NSMakeRect((v.width - w->w*s)/2, (v.height - w->h*s)/2, w->w*s, w->h*s);
 }
-static void view_to_client(wnd *w, double vx, double vy, double *x, double *y) {   /* vy measured from the top */
-    NSSize v = w->view.bounds.size; double s = w->fs ? view_scale(w) : 1;
-    double ox = w->fs ? (v.width - w->w * s) / 2 : 0, oy = w->fs ? (v.height - w->h * s) / 2 : 0;
-    *x = (vx - ox) / s; *y = (vy - oy) / s;
+static double view_scale(wnd *w) { return game_rect(w).size.width / w->w; }
+static void view_to_client(wnd *w, double vx, double vy, double *x, double *y) {
+    NSRect r = game_rect(w);
+    *x = (vx - r.origin.x) * w->w / r.size.width;
+    *y = (vy - r.origin.y) * w->h / r.size.height;
     if (w->fs) { *x = fmax(0, fmin(w->w - 1, *x)); *y = fmax(0, fmin(w->h - 1, *y)); }
 }
-/* the display mode a fullscreen D3D device set */
+/* Windows screen coordinates use a virtual client rectangle at the Mac
+   content origin. Only cross into AppKit coordinates at the input boundary. */
+static NSPoint client_origin(wnd *w) {
+    if (w->fs) return NSZeroPoint;
+    NSRect c = [w->win contentRectForFrameRect:w->win.frame];
+    return NSMakePoint(NSMinX(c), NSMaxY(NSScreen.screens.firstObject.frame) - NSMaxY(c));
+}
+static CGPoint client_to_desktop(wnd *w, double x, double y) {
+    NSRect c = [w->win contentRectForFrameRect:w->win.frame];
+    NSRect r = game_rect(w);
+    return CGPointMake(NSMinX(c) + r.origin.x + x * r.size.width / w->w,
+                       NSMaxY(NSScreen.screens.firstObject.frame) - NSMaxY(c) + r.origin.y + y * r.size.height / w->h);
+}
+static void size_game_window(wnd *w, int mw, int mh) {
+    if (w->fs || w->resized || (w->win.styleMask & NSWindowStyleMaskFullScreen) || w->win.inLiveResize) return;
+    NSRect area = (w->win.screen ?: NSScreen.mainScreen).visibleFrame;
+    NSRect room = [w->win contentRectForFrameRect:area];
+    double s = fmin(1, 0.92 * fmin(room.size.width / mw, room.size.height / mh));
+    [w->win setContentSize:NSMakeSize(round(mw*s), round(mh*s))];
+    [w->win center];
+}
 void pe2_set_mode(uint32_t h, int mw, int mh) {
     wnd *w = W(h);
     if (!w || mw <= 0 || mh <= 0) return;
-    /* Some games create a hidden 1x1 popup and let exclusive mode size it.
-       The windowed Mac equivalent needs a real content area to present. */
-    if (!w->fs && w->w == 1 && w->h == 1 && (w->style & 0x80000000u) && [NSThread isMainThread]) {
-        [w->win setContentSize:NSMakeSize(mw, mh)];
-        [w->win center];
-        [w->win makeKeyAndOrderFront:nil];
-        w->visible = 1;
-    } else if (!w->fs) return;
+    if (!w->fs && [NSThread isMainThread] && (mw != w->w || mh != w->h)) {
+        size_game_window(w, mw, mh);
+        if (w->w == 1 && w->h == 1 && (w->style & 0x80000000u)) {
+            [w->win makeKeyAndOrderFront:nil];
+            w->visible = 1;
+        }
+    }
     w->w = mw; w->h = mh;
 }
 static NSSize mode_size(void) {
@@ -167,7 +210,7 @@ static void mouse_moved(wnd *w, double dx, double dy) {
     int32_t ix = (int32_t)g_rx, iy = (int32_t)g_ry; g_rx -= ix; g_ry -= iy;
     pe2_mouse_dx += ix; pe2_mouse_dy += iy;
     if (w && pe2_mouse_captured) {
-        double s = w->fs ? view_scale(w) : 1;
+        double s = view_scale(w);
         g_cx = fmax(0, fmin(w->w - 1, g_cx + dx / s)); g_cy = fmax(0, fmin(w->h - 1, g_cy + dy / s));
     }
 }
@@ -196,6 +239,10 @@ void pe2_pump_events(void) {
        Leave AppKit events to the main thread's message pump. */
     if (![NSThread isMainThread] || !g_app) return;
     @autoreleasepool {
+        /* A device created on a render thread leaves AppKit work here. */
+        if (atomic_load(&g_resize_pending) && atomic_exchange(&g_resize_pending, 0))
+            for (uint32_t i = 0; i < g_nw; i++)
+                if (g_w[i].hwnd) enable_game_resize(&g_w[i]);
         NSEvent *e;
         while ((e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES])) {
             uint32_t h = focus_hwnd(); wnd *w = W(h);
@@ -223,6 +270,11 @@ void pe2_pump_events(void) {
                 int down = e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeRightMouseDown || e.type == NSEventTypeOtherMouseDown;
                 int b = e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeLeftMouseUp ? 0 :
                         e.type == NSEventTypeRightMouseDown || e.type == NSEventTypeRightMouseUp ? 1 : (int)(e.buttonNumber > 7 ? 7 : e.buttonNumber);
+                if (w && w->game && !pe2_mouse_captured && (down || !pe2_mouse_btn[b])) {
+                    NSPoint p = [w->view convertPoint:e.locationInWindow fromView:nil];
+                    /* AppKit owns title-bar controls and the letterbox bars. */
+                    if (e.window != w->win || !NSPointInRect(p, game_rect(w))) break;
+                }
                 pe2_mouse_btn[b] = down ? 0x80 : 0; if (down) pe2_mouse_press[b] = 0x80;
                 uint8_t vk = b == 0 ? 1 : b == 1 ? 2 : 4; pe2_vk[vk] = down ? 0x80 : 0; if (down) g_vk_press[vk] = 1;
                 if (w) {
@@ -323,9 +375,15 @@ NATIVE(user32, SetWindowPos, 7) {
         int nw = a[4], nh = a[5];
         if (!(w->style & 0x00C00000)) { cr.size = NSMakeSize(nw, nh); }   /* popup: size is the client size */
         else { NSRect fr = [w->win frameRectForContentRect:NSMakeRect(0, 0, 1, 1)]; cr.size = NSMakeSize(nw - (fr.size.width - 1) > 64 ? nw - (fr.size.width - 1) : nw, nh); }
-        [w->win setContentSize:cr.size];
-        w->w = cr.size.width; w->h = cr.size.height; w->layer.drawableSize = CGSizeMake(w->w, w->h);
-        [w->win center];
+        if (w->game) {
+            if (w->w != cr.size.width || w->h != cr.size.height)
+                size_game_window(w, cr.size.width, cr.size.height);
+        } else {
+            [w->win setContentSize:cr.size];
+            w->layer.drawableSize = cr.size;
+            [w->win center];
+        }
+        w->w = cr.size.width; w->h = cr.size.height;
     }
     if (a[6] & 0x40) { [w->win makeKeyAndOrderFront:nil]; w->visible = 1; }
     return 1;
@@ -335,7 +393,15 @@ NATIVE(user32, GetWindowRect, 2) {
     wnd *w = W(a[0]); int32_t *r = P(a[1]);
     if (!w) { r[0] = r[1] = 0; NSRect s = NSScreen.mainScreen.frame; r[2] = s.size.width; r[3] = s.size.height; return 1; }
     if (w->fs) { r[0] = r[1] = 0; r[2] = w->w; r[3] = w->h; return 1; }
-    NSRect f = w->win.frame, s = NSScreen.mainScreen.frame;
+    NSRect f = w->win.frame, s = NSScreen.screens.firstObject.frame;
+    if (w->game) {
+        NSPoint origin = client_origin(w);
+        NSRect client = [w->win contentRectForFrameRect:f];
+        r[0] = NSMinX(f); r[1] = NSMaxY(s) - NSMaxY(f);
+        r[2] = origin.x + w->w + NSMaxX(f) - NSMaxX(client);
+        r[3] = origin.y + w->h + NSMinY(client) - NSMinY(f);
+        return 1;
+    }
     r[0] = f.origin.x; r[1] = s.size.height - (f.origin.y + f.size.height); r[2] = r[0] + f.size.width; r[3] = r[1] + f.size.height; return 1;
 }
 NATIVE(user32, GetWindowInfo, 2) {
@@ -346,13 +412,13 @@ NATIVE(user32, GetWindowInfo, 2) {
 }
 NATIVE(user32, ClientToScreen, 2) {
     wnd *w = W(a[0]); int32_t *p = P(a[1]); if (!w || w->fs) return 1;
-    NSRect c = [w->win contentRectForFrameRect:w->win.frame], s = NSScreen.mainScreen.frame;
-    p[0] += c.origin.x; p[1] += s.size.height - (c.origin.y + c.size.height); return 1;
+    NSPoint origin = client_origin(w);
+    p[0] += (int32_t)origin.x; p[1] += (int32_t)origin.y; return 1;
 }
 NATIVE(user32, ScreenToClient, 2) {
     wnd *w = W(a[0]); int32_t *p = P(a[1]); if (!w || w->fs) return 1;
-    NSRect c = [w->win contentRectForFrameRect:w->win.frame], s = NSScreen.mainScreen.frame;
-    p[0] -= c.origin.x; p[1] -= s.size.height - (c.origin.y + c.size.height); return 1;
+    NSPoint origin = client_origin(w);
+    p[0] -= (int32_t)origin.x; p[1] -= (int32_t)origin.y; return 1;
 }
 static uint64_t n_user32_ClientToScreen(uint32_t *a);
 int pe2_autoclick_pos(int32_t *x, int32_t *y);
@@ -360,20 +426,24 @@ NATIVE(user32, GetCursorPos, 1) {
     int32_t *p = P(a[0]);
     if (pe2_autoclick_pos(&p[0], &p[1])) { uint32_t b[2] = {focus_hwnd(), a[0]}; n_user32_ClientToScreen(b); return 1; }
     wnd *fw = W(focus_hwnd());
-    if (fw && fw->fs) {
+    if (fw && (fw->fs || fw->game)) {
         double x = g_cx, y = g_cy;
-        if (!pe2_mouse_captured) { NSPoint m = NSEvent.mouseLocation; NSRect f = fw->win.frame; view_to_client(fw, m.x - f.origin.x, f.origin.y + f.size.height - m.y, &x, &y); }
-        p[0] = (int32_t)x; p[1] = (int32_t)y; return 1;
+        if (!pe2_mouse_captured) {
+            NSPoint pnt = [fw->view convertPoint:[fw->win convertPointFromScreen:NSEvent.mouseLocation] fromView:nil];
+            view_to_client(fw, pnt.x, fw->view.bounds.size.height - pnt.y, &x, &y);
+        }
+        NSPoint origin = client_origin(fw);
+        p[0] = (int32_t)origin.x + (int32_t)x; p[1] = (int32_t)origin.y + (int32_t)y; return 1;
     }
     NSPoint m = NSEvent.mouseLocation; NSRect s = NSScreen.mainScreen.frame;
     p[0] = m.x; p[1] = s.size.height - m.y; return 1;
 }
 NATIVE(user32, SetCursorPos, 2) {
     wnd *fw = W(focus_hwnd());
-    if (fw && fw->fs) {
-        g_cx = (int32_t)a[0]; g_cy = (int32_t)a[1];
-        NSSize v = fw->view.bounds.size; double s = view_scale(fw);
-        CGWarpMouseCursorPosition(CGPointMake((v.width - fw->w * s) / 2 + g_cx * s, (v.height - fw->h * s) / 2 + g_cy * s));
+    if (fw && (fw->fs || fw->game)) {
+        NSPoint origin = client_origin(fw);
+        g_cx = (int32_t)a[0] - origin.x; g_cy = (int32_t)a[1] - origin.y;
+        CGWarpMouseCursorPosition(client_to_desktop(fw, g_cx, g_cy));
         return 1;
     }
     CGWarpMouseCursorPosition(CGPointMake((int32_t)a[0], (int32_t)a[1])); return 1; }
@@ -536,11 +606,11 @@ void pe2_autoclick_frame(uint64_t f) {
     static int evmode = -1; if (evmode < 0) evmode = getenv("PE2_AUTOCLICK_EV") != 0;
     if (evmode) {
         wnd *w = W(h); if (!w) return;
-        double s = view_scale(w); NSSize v = w->view.bounds.size; if (!w->fs) s = 1;
+        double s = view_scale(w);
         for (int i = 0; i < nev; i++) {
             int64_t d = (int64_t)f - (int64_t)ev[i].at;
             if (d != 0 && d != 3 && d != 20) continue;
-            CGPoint pt = CGPointMake((v.width - w->w * s) / 2 + ev[i].x * s, (v.height - w->h * s) / 2 + ev[i].y * s);
+            CGPoint pt = client_to_desktop(w, ev[i].x, ev[i].y);
             CGEventType seq[2] = {d == 20 ? kCGEventLeftMouseDown : kCGEventMouseMoved, kCGEventLeftMouseUp};
             for (int k = 0; k < (d == 20 ? 2 : 1); k++) {
                 CGEventRef ce = CGEventCreateMouseEvent(NULL, seq[k], pt, kCGMouseButtonLeft);

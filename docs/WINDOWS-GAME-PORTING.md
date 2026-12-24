@@ -189,6 +189,12 @@ If animated models appear dark while the world renders correctly, check for `Set
 
 For a PE32 menu that draws but ignores input, use `PE2_INPUTLOG=1` during a short sandboxed test. Check device enumeration, requested data layouts and acquisition. Test a press and release and then a second menu transition. A program can use buffered DirectInput with a preview followed by a one-event read. The two calls must see the same event. Turn off input logging before ordinary play.
 
+### Resize a PE32 Direct3D game on a Mac
+
+The classic Mac window layer lets you resize a titled Direct3D window using the edges or the green button. Set `PE2_WINDOWED=1` at launch to keep a screen-sized popup in a titled window. The Metal layer centers the game image and preserves its aspect ratio. Choose the rendering resolution in the game. Dragging the window changes the size of the displayed image while the guest keeps the same pixel coordinates. Clicks in the unused margins stay outside the game.
+
+Test with `tests/pe32/resize.sh` on an ARM64 Mac with a GUI session. Check a wide window, a tall window, a display-mode reset and clicks near opposite corners.
+
 ### Render in Retina pixels on a Mac
 
 For a PE32+ game built with `tools/daisy64.py`, add `--retina` and select the desired resolution in the game. The option enables the Mac app's high-resolution mode and sets `W64_RETINA=1` in its launch environment. When repackaging, preserve both `NSHighResolutionCapable` and the `LSEnvironment` entries before signing. When testing the bare binary, set `W64_RETINA=1` yourself.
