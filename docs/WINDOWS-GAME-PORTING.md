@@ -2,7 +2,7 @@
 
 Start with one reproducible scene on the Mac. Follow it through project generation, the simulator, and a signed device build. A game that draws a title screen can still fail on its first 3D scene, save, or audio initialization.
 
-Use [the port record](PORT-RECORD.md) for each game. Keep the completed record in your private work directory. [IOS.md](IOS.md) covers the platform runtime, Steam provisioning, input and diagnostics. Check `git rev-parse HEAD` before relying on a particular fix.
+Use [the port record](PORT-RECORD.md) for each game. Keep the completed record, the game and everything built from it in `private/games/<title>`, which Git ignores. [IOS.md](IOS.md) covers the platform runtime, Steam provisioning, input and diagnostics. Check `git rev-parse HEAD` before relying on a particular fix.
 
 ## Choose the route
 
@@ -293,12 +293,13 @@ ipa="$work/$name-$number.ipa"
 | Inspect the generated project | `--sdk iphoneos` | Device Xcode project. No signing or Xcode build |
 | Fast simulator iteration | `--sdk iphonesimulator --build` | Simulator Release app only |
 | Unsigned device export | `--sdk iphoneos --ipa /new/path/Game.ipa` | Device Release app, verified archive, checksum and symbols |
-| Small IPA for repeated device installs | `--external-data --game-zip /new/path/Files.zip --ipa /new/path/Game.ipa` | IPA without game files, plus the zip it [imports once](IOS.md#keeping-game-files-out-of-the-app). Later builds omit `--game-zip` |
+| Small IPA for repeated device installs | `--external-data --game-zip /new/path/Files.zip --ipa /new/path/Game.ipa` | IPA without game files, plus the zip it [plays from or installs](IOS.md#keeping-game-files-out-of-the-app). Later builds omit `--game-zip` |
+| The same app on a Mac (PE32, new) | `--sdk maccatalyst --build --bundle-id <its own ID>` | [Mac Catalyst app](IOS.md#on-a-mac) in the sandbox, signed for this Mac only |
 | Both targets in one run | `--sdk both --build --ipa /new/path/Game.ipa` | Two Release apps and the device archive |
 
 For a **single SDK** the project lives directly in `$out`. For **both SDKs**, PE32 has independent projects at `$out/iphoneos` and `$out/iphonesimulator`. PE32+ has one project at `$out` with SDK-specific guest archives. Each product is at `<project directory>/Derived/Build/Products/Release-<sdk>/<name>.app`. The device and simulator use different Mach-O platforms even on the same ARM64 CPU. Build against the correct SDK. Relabeling device objects can conceal an ABI mismatch.
 
-Store data, profiles, generated files and DerivedData separately for each title. A new output directory avoids stale objects, helper credentials and resources. The generator rejects an output directory inside the game and a `data` link pointing at another game. Use `--shader-library /path/to/shaders.metallib` only with its matching single SDK. To rebuild a standalone library for Simulator, pass `--sdk iphonesimulator` to `tools/ios_shaderlib.py`.
+Store data, profiles, generated files and DerivedData separately for each title. After the first build, use [`tools/rebuild_ios.py`](IOS.md#building-a-game-again) on it for runtime changes. A new output directory avoids stale objects, helper credentials and resources. The generator rejects an output directory inside the game and a `data` link pointing at another game. Use `--shader-library /path/to/shaders.metallib` only with its matching single SDK. To rebuild a standalone library for Simulator, pass `--sdk iphonesimulator` to `tools/ios_shaderlib.py`.
 
 ## 5. Run an isolated simulator test
 

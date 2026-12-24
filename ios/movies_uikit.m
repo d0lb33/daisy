@@ -5,6 +5,8 @@
 #import "daisy_ios.h"
 #import <AVFoundation/AVFoundation.h>
 #include <stdatomic.h>
+#define DAISY_ZIP_PLAIN
+#include "../runtime/ZipFS.h"
 
 static AVPlayer *g_player;
 static UIView *g_movie_view;
@@ -75,6 +77,7 @@ static NSURL *resolveMovieURL(NSString *winPath) {
     }
     char *host = win2host(winPath.UTF8String);
     if (host) {
+        daisy_zip_unpack(host);
         NSString *hp = [NSString stringWithUTF8String:host];
         free(host);
         if ([NSFileManager.defaultManager isReadableFileAtPath:hp]) return [NSURL fileURLWithPath:hp];
@@ -124,6 +127,13 @@ static uint32_t mciOpen(NSString *command) {
     g_failed_observer = [nc addObserverForName:AVPlayerItemFailedToPlayToEndTimeNotification
                                         object:item queue:NSOperationQueue.mainQueue
                                     usingBlock:^(NSNotification *note) { movieEnded(8); }];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{          // iOS pauses a film when the app leaves the screen and does not start it again
+        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil
+                    usingBlock:^(NSNotification *note) { [g_player pause]; }];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
+                    usingBlock:^(NSNotification *note) { if (g_playing) [g_player play]; }];
+    });
     return 0;
 }
 

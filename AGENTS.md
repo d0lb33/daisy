@@ -10,9 +10,10 @@ A successful port should be reproducible from a clean checkout, a private game d
 
 ## Start here
 
-- Read [the porting guide](docs/WINDOWS-GAME-PORTING.md) for intake, sandboxed Mac testing, conversion, signing and troubleshooting. Copy [the port record](docs/PORT-RECORD.md) into the private workspace for each title.
+- Read [the porting guide](docs/WINDOWS-GAME-PORTING.md) for intake, sandboxed Mac testing, conversion, signing and troubleshooting. Copy [the port record](docs/PORT-RECORD.md) into `private/games/<title>/work` for each title.
 - Read [the platform notes](docs/IOS.md) for architecture, supported APIs, ownership verification, touch controls and logs.
 - Check `git status -sb` and `git remote -v`. The destination for this integration is `d0lb33/transplant`, branch `main`. In the original workspace `fork` points there, `origin` points to nullmoth and `ipad` points to orisson003. Verify the destination before publishing. Keep upstream contributions separate and only submit them when requested.
+- Look in `private/README.md` first if that folder exists. It lists the games on this machine with their files, zips, IPAs, logs and projects. See Private files below.
 - Keep this file authoritative. `CLAUDE.md` is a relative symlink to `AGENTS.md`.
 
 ## Where to change behavior
@@ -22,18 +23,23 @@ A successful port should be reproducible from a clean checkout, a private game d
 | Recommended settings per game, and what was tested | `games/`, `tests/ios/test_games.py` |
 | Intake, dependency discovery and Mac baseline | `tools/intake.py`, `tools/build.py`, `tools/daisy64.py` |
 | Guest translation, imports and memory layout | `pe2mac/`, `runtime/arm64/glue.c`, `runtime/k32_core.c`, `w64/` |
-| Xcode projects, SDK selection, build identity and export | `tools/build_ios.py`, `tools/ios_shaderlib.py`, `tools/package_ios.py` |
+| Xcode projects, SDK selection, build identity and export | `tools/build_ios.py`, `tools/rebuild_ios.py`, `tools/ios_shaderlib.py`, `tools/package_ios.py` |
 | Launch, writable data and crash evidence | `ios/AppHost.m`, `ios/AppHost64.m`, `ios/seed_data.m`, `ios/Diagnostics.m` |
 | Asset overrides, profiles and adapters | `docs/IOS-MODS.md`, `runtime/ModFS.h`, `ios/Mods.m`, `ios/ModPackage.m`, `ios/ModsUI.m`, `tests/ios/test_mods.py` |
-| Slim apps, game zip and first-launch import | `tools/game_data.py`, `ios/game_import.m`, `ios/ImportUI.m` |
+| Launcher, slim apps, game zip, and playing from it | `tools/game_data.py`, `ios/Launcher.m`, `ios/game_import.m`, `ios/GameSource.m`, `ios/zip_stream.m`, `ios/zip_blocks.c`, `tools/pack_blocks.c`, `runtime/ZipFS.h` |
 | Unity and D3D11 shaders for iOS | `tools/unity_shaders.py`, `tools/build_dx11lib.py`, `tools/convert_learned_stages.py`, `pe2mac/dxbc.py` |
 | Addresses a 64-bit game reserves | `w64/k32.c` (`VirtualAlloc`), `w64/vm_free.h`, `tools/unity_regions.py` |
 | D3D9, Metal and audio | `runtime/d3d9_device.m`, `runtime/d3d9_draw.m`, `runtime/d3d9_common.h` and `runtime/d3d9_drawstate.h` (shared with WebGL), `runtime/d3d9_shader.c`, `runtime/d3d9_ff.c`, `runtime/dsound.c` |
 | WebAssembly build for a browser (experiment) | `docs/WEB.md`, `tools/build_web.py`, `tools/serve_web.py`, `runtime/wasm/` |
+| Leaving the app, coming back, and interrupted sound | `ios/Background.m`, `runtime/Background.h`, `tests/ios/test_background.py` |
 | Performance HUD, frame logs and their report | `ios/PerfMonitor.m`, `tools/perf_report.py` |
 | Virtual pad, physical controllers and pointer input | `ios/TouchController.m`, `ios/TouchState.h`, `ios/user32_uikit.m`, `w64/xpad_state.h` |
 
 Fix shared sources or the generator. Regenerate projects in a fresh output directory to catch hidden dependencies on hand-edited projects. Preserve the Mac sandbox and the platform's existing ownership and provisioning paths. Keep game files, extracted code, recipes, profiles, credentials, logs, saves, IPAs and debug symbols out of Git.
+
+## Private files
+
+`private/` holds everything about a game that must not be published: installers, game folders, zips, IPAs with their symbols, logs, mods and port work folders. Git ignores it. Keep one folder per title, `private/games/<title>`, named like its file in `games/`, and keep the table of current builds in `private/README.md` up to date. Put new game files there and not in Downloads. Never change what is in `original/` or `source/`. Git does not back this folder up: do not run `git clean -x` here, and do not remove this checkout while the folder has files in it.
 
 ## Build and test
 
@@ -49,6 +55,7 @@ PYTHON="$py" tests/ios/ports.sh
 The SDK smoke test builds both PE formats for both SDKs, checks the device archives and rejects simulator packaging. Use `tests/ios/touch_ui.sh <booted-UDID>` for UIKit routing, simultaneous input and log recovery. For shared PE32 runtime changes run the Mac fixtures listed at the end of the porting guide. Use the bundled 64-bit Counter demo for a standalone GUI check.
 
 - Compile with the correct SDK for each target. PE32 `--sdk both` emits separate projects. PE32+ emits one dual-SDK project. `--device-family universal` controls phone and tablet support.
+- After a change in `ios/`, `runtime/` or `w64/`, use `tools/rebuild_ios.py <project folder> build` on the existing project, 32-bit or 64-bit. It takes seconds and keeps the translated game. Translate again only when the translator or a CPU header changed. The tool says so.
 - Use `--external-data` for repeated device installs of a large game. Keep the bundle ID, signing team and `--name` so the imported files survive.
 - Use `--shader-recipes` for captured PE32 D3D9 workloads. Keep on-demand compilation for unseen variants. Preserve the encoder and earlier transient allocations when a draw fills a buffer.
 - Preserve XInput player one when the overlay fades. Route touches between controls to the game. Confirm the guest reads input and changes state. Test a physical controller separately.

@@ -108,9 +108,22 @@ IOS_FRAMEWORKS = [
 DEVICE_TOP64 = 0x717f000000
 DEVICE_FLOOR64 = 0x7040000000
 SIMULATOR_BASE64 = 0x10000000000
+# What a Mac Catalyst app may do: the Mac's sandbox, the files the player picks, and a network connection a game opens.
+CATALYST_ENTITLEMENTS = {
+    "com.apple.security.app-sandbox": True,
+    "com.apple.security.files.user-selected.read-only": True,
+    "com.apple.security.files.bookmarks.app-scope": True,      # the game zip the player chose, at the next launch
+    "com.apple.security.network.client": True,
+}
+
+
+def xcrun_sdk(target):
+    """Mac Catalyst is the iOS side of the Mac's SDK."""
+    return "macosx" if target == "maccatalyst" else target
 
 
 def xcode_env(sdk_name="iphoneos"):
+    sdk_name = xcrun_sdk(sdk_name)
     env = dict(os.environ)
     r = subprocess.run(["xcrun", "--sdk", sdk_name, "--show-sdk-path"], capture_output=True, text=True, env=env)
     if r.returncode != 0 and os.path.isdir("/Applications/Xcode.app/Contents/Developer"):
@@ -195,8 +208,8 @@ os.environ.setdefault("DAISY_A64_ORDER", "light")
 
 def _ios_cc(sdk, min_ios):
     name, path = sdk
-    triple = f"arm64-apple-ios{min_ios}" + ("-simulator" if name == "iphonesimulator" else "")
-    return ["xcrun", "--sdk", name, "clang", "-target", triple, "-isysroot", path]
+    triple = f"arm64-apple-ios{min_ios}" + {"iphonesimulator": "-simulator", "maccatalyst": "-macabi"}.get(name, "")
+    return ["xcrun", "--sdk", xcrun_sdk(name), "clang", "-target", triple, "-isysroot", path]
 
 
 def _lift32(job):
@@ -330,7 +343,7 @@ def write_manifest(outdir, app_name, bundle_id, exe_name, regs, jobs, steam_appi
 
 
 def write_info_plist(outdir, app_name, bundle_id, steam_appid, display_name=None, build_number=1,
-                     app_version="1.0", touch_input="xinput", menu_escape=False):
+                     app_version="1.0", touch_input="xinput", menu_escape=False, catalyst=False):
     plist = {
         "CFBundleDevelopmentRegion": "$(DEVELOPMENT_LANGUAGE)",
         "CFBundleDisplayName": display_name or app_name,
@@ -381,6 +394,8 @@ def write_info_plist(outdir, app_name, bundle_id, steam_appid, display_name=None
         "UTTypeConformsTo": ["public.zip-archive"],
         "UTTypeTagSpecification": {"public.filename-extension": ["daisymod"]},
     }]
+    if catalyst:
+        del plist["LSRequiresIPhoneOS"]
     if menu_escape:
         plist["DaisyMenuEscape"] = True
     if touch_input != "xinput":
@@ -392,6 +407,14 @@ def write_info_plist(outdir, app_name, bundle_id, steam_appid, display_name=None
     with open(path, "wb") as f:
         plistlib.dump(plist, f, fmt=plistlib.FMT_XML)
     return path
+
+
+HOST_DEFINES = ["DAISY_TOUCH_CONTROLLER=1", "DAISY_MODS=1", "DAISY_ZIP=1", "DAISY_IOS_DIAGNOSTICS=1"]
+# ios/ files of a 64-bit app and their flags. tools/rebuild_ios.py brings an older project up to this list.
+HOST64 = [("AppHost64.m", ""), ("TouchController.m", ""), ("Diagnostics.m", ""), ("Background.m", ""), ("PerfMonitor.m", "-O2"),
+          ("seed_data.m", ""), ("game_import.m", "-O2"), ("Mods.m", "-O2"), ("ModPackage.m", "-O2"),
+          ("ModsUI.m", "-O2"), ("zip_stream.m", "-O2"), ("zip_blocks.c", "-O2"),
+          ("GameSource.m", ""), ("Launcher.m", "")]
 
 
 def _uid(seed):
@@ -474,6 +497,7 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
     rt_a64_rel = os.path.relpath(os.path.join(runtime_dir, "arm64"), outdir)
     ios_rel = os.path.relpath(ios_dir, outdir)
     dev_fam = "2" if device_family == "ipad" else "1,2"
+    catalyst = supported_platforms == "maccatalyst"
 
     def render_settings(d):
         lines = []
@@ -498,7 +522,7 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
         "CODE_SIGN_STYLE": "Automatic",
         "CURRENT_PROJECT_VERSION": str(build_number),
         "ENABLE_DEBUG_DYLIB": "NO",
-        "GCC_PREPROCESSOR_DEFINITIONS": ["$(inherited)", "DAISY_TOUCH_CONTROLLER=1", "DAISY_MODS=1", "DAISY_IOS_DIAGNOSTICS=1"] + list(
+        "GCC_PREPROCESSOR_DEFINITIONS": ["$(inherited)"] + HOST_DEFINES + list(
             preproc_defs if preproc_defs is not None else ["PE2_IOS_GDI=1", "DAISY_EXTERNAL_GUEST_WINDOW=1"]
         ),
         "HEADER_SEARCH_PATHS": hdr_paths,
@@ -516,6 +540,16 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
         "SUPPORTED_PLATFORMS": supported_platforms,
         "TARGETED_DEVICE_FAMILY": dev_fam,
     }
+    if catalyst:
+        # 6 is the Mac's own scale. An iPad app on a Mac is drawn at 77 percent, which softens a game's picture.
+        common_target.update({
+            "SDKROOT": "iphoneos", "SUPPORTED_PLATFORMS": "iphoneos", "SUPPORTS_MACCATALYST": "YES",
+            "SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD": "NO", "DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER": "NO",
+            "TARGETED_DEVICE_FAMILY": "2,6", "ARCHS": "arm64", "CODE_SIGN_ENTITLEMENTS": "Mac.entitlements",
+        })
+        sdkroot = "iphoneos"
+        with open(os.path.join(outdir, "Mac.entitlements"), "wb") as f:
+            plistlib.dump(CATALYST_ENTITLEMENTS, f)
     if "iphonesimulator" in supported_platforms:
         common_target["ARCHS[sdk=iphonesimulator*]"] = "arm64"
         common_target["EXCLUDED_ARCHS[sdk=iphonesimulator*]"] = "x86_64"
@@ -1019,7 +1053,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
     write_info_plist(outdir, app_name, bundle_id, 0, args.display_name, args.build_number, args.app_version)
 
     resources = game_resources(args, gamedir, outdir, app_name, [os.path.relpath(files[f], gamedir) for f in order])
-    resources += extra_resources(None, args.asset_catalog)
+    resources += extra_resources(None, args.asset_catalog) + launcher_art(args.launcher_art, outdir)
     resources += d3d11
 
     rt_dir = os.path.join(HERE, "runtime")
@@ -1027,17 +1061,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
     sources = [
         (cfg_c, ""),
         (os.path.join(w64_dir, "a64glue.c"), "-O2 -w"),
-        (os.path.join(ios_dir, "AppHost64.m"), ""),
-        (os.path.join(ios_dir, "TouchController.m"), ""),
-        (os.path.join(ios_dir, "Diagnostics.m"), ""),
-        (os.path.join(ios_dir, "PerfMonitor.m"), "-O2"),
-        (os.path.join(ios_dir, "seed_data.m"), ""),
-        (os.path.join(ios_dir, "game_import.m"), "-O2"),
-        (os.path.join(ios_dir, "Mods.m"), "-O2"),
-        (os.path.join(ios_dir, "ModPackage.m"), "-O2"),
-        (os.path.join(ios_dir, "ModsUI.m"), "-O2"),
-        (os.path.join(ios_dir, "ImportUI.m"), ""),
-    ]
+    ] + [(os.path.join(ios_dir, name), flags) for name, flags in HOST64]
     for p in thk_outputs:
         flags = "-fno-objc-arc -w" if p.endswith(".m") else "-w"
         sources.append((p, flags))
@@ -1064,6 +1088,30 @@ def uses_guest_api(steam_appid, regs):
     return not steam_appid and any(name.lower() == "steam_api.dll" for name, *_ in regs)
 
 
+def host32(guest_api):
+    """(path, flags) of the runtime/ and ios/ files of a 32-bit app. tools/rebuild_ios.py brings an older project up to it.
+
+    guest_api: the game's own steam_api.dll is translated. A native DLL takes precedence over a translated one in the
+    loader, so the inactive bridge must not be registered over it."""
+    rt_dir, ios_dir, sources = os.path.join(HERE, "runtime"), os.path.join(HERE, "ios"), []
+    for f in sorted(os.listdir(rt_dir)):
+        if not f.endswith((".c", ".m")) or f in RUNTIME_SKIP:
+            continue
+        flags = "-O2 -fno-objc-arc -w" if f in MRC_FILES else "-O2 -w"
+        if f in ("d3d9_device.m", "d3d9_draw.m", "d3d9_shader.c", "d3d9_ff.c"):
+            flags += " -DDAISY_IOS_D3D9"
+        sources.append((os.path.join(rt_dir, f), flags))
+    sources.append((os.path.join(rt_dir, "arm64", "glue.c"), "-O2 -w"))
+    for f in sorted(os.listdir(ios_dir)):
+        if not f.endswith((".c", ".m")) or f in IOS32_SKIP or (guest_api and f == "steam_ios.m"):
+            continue
+        flags = "-O2" if f in ("gdi_uikit.m", "game_import.m", "zip_stream.m", "zip_blocks.c", "PerfMonitor.m", "Mods.m", "ModPackage.m") else ""
+        if guest_api and f == "AppHost.m":
+            flags = "-DDAISY_GUEST_STEAM_API=1"
+        sources.append((os.path.join(ios_dir, f), flags))
+    return sources
+
+
 def extra_resources(shader_library, asset_catalog):
     """Xcode must copy shaders.metallib verbatim and compile an optional asset catalog."""
     resources = []
@@ -1081,6 +1129,18 @@ def extra_resources(shader_library, asset_catalog):
             raise SystemExit("--asset-catalog requires an .xcassets directory with Contents.json")
         resources.append((str(catalog), False))
     return resources
+
+
+def launcher_art(image, outdir):
+    """The cover the launcher shows, under the name ios/Launcher.m looks for. A local image: covers stay out of Git."""
+    if not image:
+        return []
+    kind = Path(image).suffix.lower()
+    if kind not in (".jpg", ".jpeg", ".png", ".heic") or not Path(image).is_file():
+        raise SystemExit("--launcher-art requires a jpg, png or heic image")
+    dest = Path(outdir) / ("LauncherArt" + {".jpeg": ".jpg"}.get(kind, kind))
+    shutil.copyfile(image, dest)
+    return [(str(dest), False)]
 
 
 def d3d11_resources(folder, sdk):
@@ -1163,14 +1223,16 @@ def main():
     p.add_argument("--d3d11-shaders", metavar="DIR",
                    help="64-bit only: shaders.metallib, shaders.json and sc/ made for this SDK (docs/IOS.md)")
     p.add_argument("--asset-catalog", help="Optional .xcassets folder containing AppIcon")
+    p.add_argument("--launcher-art", metavar="IMAGE", help="Cover image for the launcher (jpg, png, heic); default: the app icon")
     p.add_argument("--external-data", action="store_true",
                    help="Leave the game files out of the app; it imports them once from a zip or folder")
     p.add_argument("--game-zip", type=Path, help="Also write the zip that an --external-data app imports")
     p.add_argument("--movies-dir", help="Optional folder of pre-transcoded MP4 cutscenes to bundle")
     p.add_argument("--min-ios", default="18.0", help="Minimum iOS / iPadOS deployment target (default: 18.0)")
     p.add_argument("--device-family", choices=["ipad", "universal"], default="ipad")
-    p.add_argument("--sdk", choices=["iphoneos", "iphonesimulator", "both"], default="iphoneos",
-                   help="Target SDK. PE32 both creates separate iphoneos/ and iphonesimulator/ projects")
+    p.add_argument("--sdk", choices=["iphoneos", "iphonesimulator", "maccatalyst", "both"], default="iphoneos",
+                   help="Target SDK. PE32 both creates separate iphoneos/ and iphonesimulator/ projects. "
+                        "maccatalyst makes the same app for a Mac (PE32)")
     p.add_argument("--display-name", help="Home screen label, independent of the target name")
     p.add_argument("--app-version", default="1.0", help="User-facing app version, e.g. 1.2.3")
     p.add_argument("--build-number", type=int, default=1, help="Positive CFBundleVersion for matching crash reports")
@@ -1199,7 +1261,7 @@ def main():
     if args.ipa:
         if sys.version_info < (3, 11):
             p.error("--ipa requires Python 3.11 or newer")
-        if args.sdk == "iphonesimulator":
+        if args.sdk not in ("iphoneos", "both"):
             p.error("--ipa needs iphoneos or both")
         if args.ipa.resolve().is_relative_to(Path(gamedir).resolve()) or args.ipa.suffix != ".ipa":
             p.error("Choose a new .ipa outside the game directory")
@@ -1222,6 +1284,8 @@ def main():
             p.error("--d3d8to9 requires a PE32 executable and --auto")
         daisy_build.stage_d3d8to9(gamedir, args.d3d8to9)
     if is_pe64(exe_path):
+        if args.sdk == "maccatalyst":
+            p.error("--sdk maccatalyst supports PE32 only. Use tools/daisy64.py for a 64-bit program on a Mac")
         if args.touch_input != "xinput" or args.touch_menu_escape:
             p.error("DirectInput and keyboard touch modes require a PE32 executable")
         link_data(outdir, gamedir)
@@ -1253,17 +1317,23 @@ def main():
 
 def build_product(args, outdir, name, gamedir, target, env):
     package = args.ipa if target == "iphoneos" else None
-    if not args.build and not package:
-        return
+    if args.build or package:
+        run_xcode(outdir, name, gamedir, target, env, args.external_data, package)
+
+
+def run_xcode(outdir, name, gamedir, target, env, external_data, package=None, quiet=False):
     project = Path(outdir) / (name + ".xcodeproj")
     derived = Path(outdir) / "Derived"
-    platform = "iOS Simulator" if target == "iphonesimulator" else "iOS"
+    platform = {"iphonesimulator": "generic/platform=iOS Simulator",
+                "maccatalyst": "generic/platform=macOS,variant=Mac Catalyst"}.get(target, "generic/platform=iOS")
+    # A Mac runs nothing unsigned, and the sandbox comes from the signature. "-" signs for this Mac only.
+    sign = ["CODE_SIGN_STYLE=Manual", "CODE_SIGN_IDENTITY=-"] if target == "maccatalyst" else ["CODE_SIGNING_ALLOWED=NO"]
+    sdk = [] if target == "maccatalyst" else ["-sdk", target]
     app = derived / "Build" / "Products" / ("Release-" + target) / (name + ".app")
-    if app.exists() and (app / "data").exists() == args.external_data:
+    if app.exists() and (app / "data").exists() == external_data:
         shutil.rmtree(app)   # an incremental build would keep the other mode's resources
-    subprocess.run(["xcodebuild", "-project", project, "-scheme", name, "-configuration", "Release",
-                    "-sdk", target, "-destination", "generic/platform=" + platform,
-                    "-derivedDataPath", derived, "ARCHS=arm64", "CODE_SIGNING_ALLOWED=NO", "build"],
+    subprocess.run(["xcodebuild", *(["-quiet"] if quiet else []), "-project", project, "-scheme", name, "-configuration", "Release",
+                    *sdk, "-destination", platform, "-derivedDataPath", derived, "ARCHS=arm64", *sign, "build"],
                    check=True, env=env)
     print(f"Built {app}", flush=True)
     if package:
@@ -1326,7 +1396,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
     guest_lib = os.path.join(outdir, f"lib{file_stem(app_name)}Guest.a")
     if os.path.exists(guest_lib):
         os.remove(guest_lib)
-    subprocess.run(["xcrun", "--sdk", target, "libtool", "-static", "-o", guest_lib] + [j[3] + ".ios.o" for j in jobs],
+    subprocess.run(["xcrun", "--sdk", xcrun_sdk(target), "libtool", "-static", "-o", guest_lib] + [j[3] + ".ios.o" for j in jobs],
                    check=True, env=env)
     print(f"Archived guest code: {guest_lib}")
 
@@ -1350,7 +1420,8 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
     movies_dir_name = os.path.basename(os.path.abspath(args.movies_dir)) if args.movies_dir else "Films"
     manifest_c = write_manifest(outdir, app_name, bundle_id, exe_basename, regs, jobs, steam_appid, movies_dir_name)
     write_info_plist(outdir, app_name, bundle_id, steam_appid, args.display_name, args.build_number, args.app_version,
-                     touch_input=args.touch_input, menu_escape=args.touch_menu_escape)
+                     touch_input=args.touch_input, menu_escape=args.touch_menu_escape,
+                     catalyst=target == "maccatalyst")
 
     resources = game_resources(args, gamedir, outdir, app_name, [r[3] for r in regs])
     library = args.shader_library
@@ -1359,7 +1430,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
         subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "tools", "ios_shaderlib.py"),
                         args.shader_recipes, library, "--sdk", target, "--min-ios", args.min_ios],
                        check=True, env=env)
-    resources += extra_resources(library, args.asset_catalog)
+    resources += extra_resources(library, args.asset_catalog) + launcher_art(args.launcher_art, outdir)
     if args.movies_dir and os.path.isdir(args.movies_dir):
         movies_link = os.path.join(outdir, movies_dir_name)
         if os.path.islink(movies_link):
@@ -1373,29 +1444,8 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
         if os.path.isfile(pfile):
             resources.append((pfile, False))
 
-    rt_dir = os.path.join(HERE, "runtime")
-    ios_dir = os.path.join(HERE, "ios")
-    sources = [(manifest_c, "")]
-    for f in sorted(os.listdir(rt_dir)):
-        if not f.endswith((".c", ".m")) or f in RUNTIME_SKIP:
-            continue
-        flags = "-O2 -fno-objc-arc -w" if f in MRC_FILES else "-O2 -w"
-        if f in ("d3d9_device.m", "d3d9_draw.m", "d3d9_shader.c", "d3d9_ff.c"):
-            flags += " -DDAISY_IOS_D3D9"
-        sources.append((os.path.join(rt_dir, f), flags))
-    sources.append((os.path.join(rt_dir, "arm64", "glue.c"), "-O2 -w"))
-    # A native DLL takes precedence over a lifted one in the loader. Avoid
-    # registering the inactive bridge over an explicitly supplied guest DLL.
-    guest_api = uses_guest_api(steam_appid, regs)
-    for f in sorted(os.listdir(ios_dir)):
-        if guest_api and f == "steam_ios.m":
-            continue
-        if f.endswith((".c", ".m")) and f not in IOS32_SKIP:
-            flags = "-O2" if f in ("gdi_uikit.m", "game_import.m", "PerfMonitor.m", "Mods.m", "ModPackage.m") else ""
-            if guest_api and f == "AppHost.m":
-                flags = "-DDAISY_GUEST_STEAM_API=1"
-            sources.append((os.path.join(ios_dir, f), flags))
-
+    rt_dir, ios_dir = os.path.join(HERE, "runtime"), os.path.join(HERE, "ios")
+    sources = [(manifest_c, "")] + host32(uses_guest_api(steam_appid, regs))
     proj_dir = write_xcodeproj(
         outdir, app_name, bundle_id, args.min_ios, args.device_family, args.team_id,
         sources, resources, guest_lib, rt_dir, ios_dir,

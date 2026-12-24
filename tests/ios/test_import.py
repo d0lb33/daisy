@@ -12,8 +12,9 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import game_data
+from test_zip_stream import lifelike
 
-BIG = game_data.STORE_ABOVE + 12345
+BIG = 3 * game_data.STREAM_ABOVE + 12345
 
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("clang"), "needs clang on macOS")
@@ -22,8 +23,8 @@ class ImportTest(unittest.TestCase):
     def setUpClass(cls):
         cls.build = tempfile.TemporaryDirectory()
         cls.exe = Path(cls.build.name) / "import"
-        subprocess.run(["clang", "-fobjc-arc", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                        ROOT / "ios/game_import.m", ROOT / "tests/ios/game_import_main.m",
+        subprocess.run(["clang", "-fobjc-arc", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-implicit-fallthrough", "-fsanitize=address,undefined",
+                        ROOT / "ios/game_import.m", ROOT / "ios/zip_stream.m", ROOT / "ios/zip_blocks.c", ROOT / "tests/ios/game_import_main.m",
                         "-framework", "Foundation", "-lz", "-o", cls.exe], check=True)
 
     @classmethod
@@ -38,7 +39,7 @@ class ImportTest(unittest.TestCase):
         self.root = self.tmp / "Root"
         self.data = self.root / "data"
         for rel, body in {"Game.exe": b"MZ code", "bin/Audio.dll": b"MZ dll", "Data/Maps/one.txt": b"map " * 9999,
-                          "Data/big.pak": os.urandom(BIG), "Data/Café.txt": b"name", "settings.ini": b"q=1", "none.bin": b""}.items():
+                          "Data/big.pak": os.urandom(BIG), "Data/sound.bank": lifelike(BIG), "Data/Café.txt": b"name", "settings.ini": b"q=1", "none.bin": b""}.items():
             p = self.game / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(body)
@@ -76,7 +77,7 @@ class ImportTest(unittest.TestCase):
             for i in src.infolist():
                 pair = change(i.filename, src.read(i))
                 if pair:
-                    dst.writestr(*pair)
+                    dst.writestr(*pair, zipfile.ZIP_STORED if pair[0].lower().endswith(game_data.BLOCKS) else None)
             for name, body in extra:
                 dst.writestr(name, body)
         return out
@@ -88,7 +89,11 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(int((self.data / "Game.exe").stat().st_mtime), int((self.game / "Game.exe").stat().st_mtime))
 
     def test_folder_and_parent_folder(self):
-        for source in (self.game, self.tmp):
+        loose = self.tmp / "Extracted"
+        with zipfile.ZipFile(self.zip) as z:
+            z.extractall(loose)
+        self.assertTrue((loose / ("Data/sound.bank" + game_data.BLOCKS)).exists())
+        for source in (self.game, loose, self.tmp):
             shutil.rmtree(self.root, ignore_errors=True)
             self.assertEqual(self.run_import(source), (0, ""))
             self.assert_installed()
@@ -132,6 +137,12 @@ class ImportTest(unittest.TestCase):
         code, out = self.run_import(bad)
         self.assertEqual(code, 1)
         self.assertEqual(self.missing(), {"Data/big.pak"}, out)
+        with zipfile.ZipFile(self.zip) as z, zipfile.ZipFile(bad, "w", zipfile.ZIP_DEFLATED) as twice:
+            for n in z.namelist():
+                twice.writestr(n, z.read(n))
+        shutil.rmtree(self.root)
+        self.assertIn("sound.bank was zipped again", self.run_import(bad)[1])
+        shutil.rmtree(self.root)
         self.assertIn("compression method", self.run_import(self.rezip(method=zipfile.ZIP_LZMA))[1])
         with zipfile.ZipFile(bad, "w") as z:
             z.writestr("holiday.jpg", b"x")
@@ -141,11 +152,17 @@ class ImportTest(unittest.TestCase):
         import random
         rng = random.Random(7)
         with zipfile.ZipFile(self.tmp / "small.zip", "w", zipfile.ZIP_DEFLATED) as z:
-            for rel in self.all - {"Data/big.pak"}:
+            for rel in self.all - {"Data/big.pak", "Data/sound.bank"}:
                 z.write(self.game / rel, rel)
+            with zipfile.ZipFile(self.zip) as whole:
+                name = "Data/sound.bank" + game_data.BLOCKS
+                z.writestr(name, whole.read(name), zipfile.ZIP_STORED)
         body = (self.tmp / "small.zip").read_bytes()
+        start = body.index(b"DAISYZ1")
         for i in range(150):
             b = bytearray(body)
+            for _ in range(rng.randint(0, 2)):         # the header and table of the file in blocks
+                b[start + rng.randrange(230)] = rng.randrange(256)
             for _ in range(rng.randint(1, 6)):
                 b[rng.randrange(len(b))] = rng.randrange(256)
             (self.tmp / "fuzz.zip").write_bytes(b)
@@ -202,7 +219,10 @@ class ImportTest(unittest.TestCase):
         (self.game / "zz-after.txt").write_bytes(b"beyond 4 GB")
         self.describe()
         big = self.tmp / "big.zip"
-        game_data.write_zip(self.game, big)
+        with zipfile.ZipFile(big, "w") as z:            # stored, or it would all fit below 4 GB
+            for p in sorted(self.game.rglob("*")):
+                if p.is_file() and p.name != ".DS_Store":
+                    z.write(p, p.relative_to(self.game))
         self.assertEqual(self.run_import(big), (0, ""))
         self.assertEqual(self.missing(), set())
         self.assertEqual((self.data / "zz-after.txt").read_bytes(), b"beyond 4 GB")

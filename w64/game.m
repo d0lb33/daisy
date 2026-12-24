@@ -8,6 +8,7 @@
 #import <AppKit/AppKit.h>   /* the Dock tile (taskbar progress) */
 #endif
 #include <AudioToolbox/AudioToolbox.h>
+#include "../runtime/Background.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>

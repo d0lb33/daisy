@@ -6,6 +6,7 @@
  *                           may be refreshed; anything else belongs to the program (a save, a settings file) and stays. */
 #import "seed_data.h"
 #include <copyfile.h>
+#import "zip_stream.h"
 #include <errno.h>
 #include <fts.h>
 #include <stdio.h>
@@ -132,7 +133,7 @@ NSURL *daisy_seed_writable_data(NSURL *root, BOOL requireBundleData, void (^stat
         if (!key) continue;
         NSArray *srcAttrs = fileAttrs(e->fts_statp);
         struct stat ds;
-        BOOL exists = lstat(dst, &ds) == 0;
+        BOOL exists = lstat(dst, &ds) == 0 && !daisy_zip_placeholder(dst, NULL);   /* the file itself was in a zip */
         NSArray *dstAttrs = exists ? fileAttrs(&ds) : nil;
 
         if (exists && [dstAttrs isEqualToArray:srcAttrs]) {   /* already this version (a clone keeps size and mtime) */

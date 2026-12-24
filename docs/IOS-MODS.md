@@ -8,14 +8,14 @@ Generate the project again with `tools/build_ios.py` to add Mods to an older por
 2. In the game open the gear, then **Manage Mods → Import Mod**. Select one ZIP or `.daisymod` file. Imported mods start disabled.
 3. Turn on the mods you want. Tap a name to move it up or down. The first enabled mod wins a collision. The list shows conflict counts and an example path. Removal deletes the package from every profile.
 4. **Profile → New Profile** copies the current order. Select a profile to change the next launch.
-5. Save progress. Close the app in the app switcher and reopen it. **Play** applies the selected profile. **Play Without Mods** skips it for one launch. **Manage Mods** lets you recover even if a mod prevents the game from starting.
+5. Save progress. Close the app in the app switcher and reopen it. **Play** on the launcher applies the selected profile. **Play without mods** skips it for one launch. **Mods** lets you recover even if a mod prevents the game from starting.
 
-Changing the catalog while playing leaves the running guest untouched. iOS needs a fresh app process to reset the guest and mounted assets. The game starts directly when no mods are enabled and no local packages await import.
+Changing the catalog while playing leaves the running guest untouched. iOS needs a fresh app process to reset the guest and mounted assets. The launcher shows how many mods are on and how many local packages await import.
 
 ### Import without a Files picker
 
 1. In the game's own data container, copy a supported ZIP or `.daisymod` directly into `Documents/Mods/`. An existing lowercase `Documents/mods/` also works. In LiveContainer, use the data container for the individual game. Keep the game ZIP in `Documents/` if you need first-launch game import.
-2. Open the game. After game data verification the launch screen reports any pending archives. Choose **Manage Mods** and tap the filename under **Documents/Mods**. This reads the local file directly. The **Import Mod** button still opens the system picker.
+2. Open the game. The launcher reports any pending archives. Choose **Mods** and tap the filename under **Documents/Mods**. This reads the local file directly. The **Import Mod** button still opens the system picker.
 3. Enable the installed mod and tap **Done → Play**. If already playing, open **Settings → Manage Mods** and pull down to refresh. The list also refreshes when the app becomes active. Changes made during gameplay take effect on the next cold launch.
 
 DAISY creates the folder if needed. Scans only list visible, nonempty, regular archive files in that folder. Subfolders, links and unpacked files are ignored. The usual ZIP checks run on import. The original archive remains in place and can be deleted after successful installation. An unchanged archive is hidden from the pending list while its installation exists. Replacing the archive makes the new copy available for a separate import. Removing an installation makes a retained archive available again.

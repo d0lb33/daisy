@@ -50,11 +50,16 @@ static inline int finger_begin(FingerMouse *f, double x, double y, int relative,
     f->x0 = f->x = x; f->y0 = f->y = y; f->began = f->since = now; f->frame = frames;
     if (!relative) finger_step(f, FingerPlace, x, y);
     return 1; }
+/* The other finger is on the on-screen controls (on), or turned out to be no part of a tap (off). 1: it is a right click now. */
+static inline int finger_second(FingerMouse *f, int on, double now) {
+    if (!on) { if (f->second == 2) f->second = 0; return 0; }
+    if (f->phase != FingerAim || f->lifted || f->dragging || f->second || now - f->began > .15) return 0;
+    f->second = 2; return 1; }
 static inline void finger_move(FingerMouse *f, double x, double y) {
-    if (!f->phase || f->lifted || f->second) return;
+    if (!f->phase || f->lifted || f->second == 1) return;
     if (!f->dragging) {
         if (hypot(x - f->x0, y - f->y0) < FINGER_SLOP) return;   /* a tap is never quite still */
-        f->dragging = 1; if (f->relative) { f->x = x; f->y = y; return; } }
+        f->dragging = 1; f->second = 0; if (f->relative) { f->x = x; f->y = y; return; } }
     double dx = x - f->x, dy = y - f->y; f->x = x; f->y = y;
     if (f->relative) finger_step(f, FingerTurn, dx, dy);
     else if (f->phase == FingerHeld) finger_step(f, FingerDrag, x, y); }

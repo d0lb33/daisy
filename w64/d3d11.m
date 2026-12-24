@@ -20,6 +20,7 @@ typedef NSWindow W64NativeWindow;
 #include "d3d11_vtbl.h"
 #ifdef DAISY_TOUCH_CONTROLLER
 #import "PerfMonitor.h"      /* what the HUD and the log are made from */
+#include "../runtime/Background.h"
 #endif
 void *w64_proc_or_missing(const char *dll, const char *name);
 #define E_INVALIDARG 0x80070057u
@@ -159,11 +160,13 @@ static void time_present(void) {
 }
 #ifdef DAISY_TOUCH_CONTROLLER
 #define NEXT_DRAWABLE(l) daisy_next_drawable(l)
+#define WAIT_FRONT() daisy_wait_front()
 #define FRAME_SHOWN() daisy_frame_shown()
 #define SHOW(c, d) daisy_show(c, d)
 #define GPU_TIME(c) [c addCompletedHandler:^(id<MTLCommandBuffer> done) { daisy_gpu_ran(done.GPUStartTime, done.GPUEndTime); }]
 #else
 #define NEXT_DRAWABLE(l) [l nextDrawable]
+#define WAIT_FRONT() (void)0
 #define FRAME_SHOWN() (void)0
 #define SHOW(c, d) [c presentDrawable:d]
 #define GPU_TIME(c) (void)0
@@ -720,7 +723,7 @@ static void present_draw(id<MTLTexture> src, id<MTLTexture> dst) {
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor]; rp.colorAttachments[0].texture = dst; rp.colorAttachments[0].loadAction = MTLLoadActionDontCare; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> r = [(g_pcb ? g_pcb : cb()) renderCommandEncoderWithDescriptor:rp]; if (pe2_present_fence) [r waitForFence:pe2_present_fence beforeStages:MTLRenderStageFragment]; [r setRenderPipelineState:g_blitp]; [r setFragmentTexture:src atIndex:0]; [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [r endEncoding];
 }
-M(IDXGISwapChain, Present, uint32_t, obj *s, uint32_t sync, uint32_t fl) { if (s->priv) return present12(s, sync, fl); @autoreleasepool { end_enc(); if (fl & 1) return 0;
+M(IDXGISwapChain, Present, uint32_t, obj *s, uint32_t sync, uint32_t fl) { WAIT_FRONT(); if (s->priv) return present12(s, sync, fl); @autoreleasepool { end_enc(); if (fl & 1) return 0;
 #if !TARGET_OS_IOS
     s->layer.displaySyncEnabled = sync != 0;
     /* Optional pacing for games that spin without waiting on IOSurface presentation. */

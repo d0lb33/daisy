@@ -16,6 +16,7 @@
 #include <sys/time.h>
 #include <sys/sysctl.h>
 #include <mach/mach_time.h>
+#include "../runtime/ZipFS.h"
 #include <malloc/malloc.h>
 extern const w64_mod *w64_main;
 void *w64_module(const char *), *w64_proc(void *, const char *);
@@ -381,7 +382,7 @@ K(SetFilePointer, uint32_t, uint64_t h, int32_t lo, int32_t *hi, uint32_t m) { i
 K(SetFilePointerEx, int, uint64_t h, int64_t o, int64_t *n, uint32_t m) { off_t r = lseek(FD(h), o, m); if (r < 0) { err(131); return 0; } if (n) *n = r; return 1; }
 K(DeleteFileW, int, const uint16_t *n) { char b[1024], p[1024]; if (!wide(n, b, 1024) || !hpath(b, p, 1024)) { if (getenv("W64_FTRACE")) fprintf(stderr, "w64: DeleteFileW(%s) bad path\n", n ? b : "(null)"); return 0; } int r = unlink(p); if (getenv("W64_FTRACE")) fprintf(stderr, "w64: DeleteFileW(%s -> %s) = %d errno %d\n", b, p, r, r ? errno : 0); if (r) { herr(); return 0; } return 1; }
 typedef struct { int kind, fd; uint64_t size; uint32_t prot; } mapobj;
-static uint64_t cmap(uint64_t h, uint32_t p, uint64_t n) { mapobj *o = calloc(1, sizeof *o); o->kind = 5; o->prot = p & 0xff; if (h == ~0ull) { char t[200]; snprintf(t, sizeof t, "%sw64mapXXXXXX", w64_tmpdir()); o->fd = mkstemp(t); unlink(t); if (ftruncate(o->fd, n)) { close(o->fd); free(o); err(8); return 0; } } else { struct stat s; o->fd = dup(FD(h)); fstat(o->fd, &s); if (!n) n = s.st_size; else if (n > (uint64_t)s.st_size && p == 4 && ftruncate(o->fd, n)) { herr(); return 0; } if (!n) { close(o->fd); free(o); err(1006); return 0; } } o->size = n; err(0); return (uint64_t)o; }
+static uint64_t cmap(uint64_t h, uint32_t p, uint64_t n) { mapobj *o = calloc(1, sizeof *o); o->kind = 5; o->prot = p & 0xff; if (h == ~0ull) { char t[200]; snprintf(t, sizeof t, "%sw64mapXXXXXX", w64_tmpdir()); o->fd = mkstemp(t); unlink(t); if (ftruncate(o->fd, n)) { close(o->fd); free(o); err(8); return 0; } } else { struct stat s; o->fd = daisy_zip_map(FD(h)); if (o->fd < 0) { herr(); free(o); return 0; } fstat(o->fd, &s); if (!n) n = s.st_size; else if (n > (uint64_t)s.st_size && p == 4 && ftruncate(o->fd, n)) { herr(); return 0; } if (!n) { close(o->fd); free(o); err(1006); return 0; } } o->size = n; err(0); return (uint64_t)o; }
 K(CreateFileMappingA, uint64_t, uint64_t h, void *sa, uint32_t p, uint32_t hi, uint32_t lo, const void *n) { return cmap(h, p, (uint64_t)hi << 32 | lo); }
 K(CreateFileMappingW, uint64_t, uint64_t h, void *sa, uint32_t p, uint32_t hi, uint32_t lo, const void *n) { return cmap(h, p, (uint64_t)hi << 32 | lo); }
 static struct { void *p; uint64_t n; } g_mv[1024]; static pthread_mutex_t g_mvm = PTHREAD_MUTEX_INITIALIZER;

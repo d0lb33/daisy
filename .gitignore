@@ -7,3 +7,6 @@ w64/steam_tables.commit
 __pycache__/
 .scratch/
 tests/m32smoke/work/
+
+# Game files, zips, IPAs, logs and port work folders. See AGENTS.md, "Private files".
+/private/

@@ -7,6 +7,7 @@
 #import <Cocoa/Cocoa.h>
 #endif
 #import <AudioToolbox/AudioToolbox.h>
+#include "../runtime/Background.h"
 #import <QuartzCore/QuartzCore.h>
 #include <stdio.h>
 #include <stdlib.h>

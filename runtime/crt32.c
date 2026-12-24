@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include <utime.h>
 #include <wctype.h>
+#include "ZipFS.h"
 
 typedef uint16_t wc;
 /* a native under a name that is not a C identifier (C++ names, data) */

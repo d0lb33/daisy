@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "ZipFS.h"
 
 enum { mmioBase = 0x61000, chunkNotFound = 265, badRead = 258, badSeek = 260 };
 enum { findChunk = 0x10, findRiff = 0x20, findList = 0x40 };

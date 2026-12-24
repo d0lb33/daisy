@@ -6,18 +6,37 @@
 /* Bytes done of total for the current step. Return NO to cancel. Called on the working thread. */
 typedef BOOL (^DaisyProgress)(NSString *step, unsigned long long done, unsigned long long total);
 
+/* Files above this size can stay in the zip when they are stored there, as they are or in blocks (ios/zip_blocks.h).
+ * tools/game_data.py stores the same ones. */
+enum { DAISY_STREAM_ABOVE = 1 << 20 };
+
 @interface DaisyGameFiles : NSObject
 /* nil when the manifest is missing or unreadable. */
 - (instancetype)initWithManifest:(NSURL *)manifest root:(NSURL *)root;
 @property(nonatomic, readonly) NSUInteger fileCount;
 @property(nonatomic, readonly) unsigned long long totalBytes;
 
+/* Large files stay in the zip and are read from there (ios/zip_stream.m), so the game exists once. Set it before the calls
+ * below. A game installed this way needs mount: before each launch, and missing: counts those files as missing without it. */
+@property(nonatomic) BOOL streaming;
+/* Opens the zip for reading while the game runs. NO with *error when it is not this game's. */
+- (BOOL)mount:(NSURL *)zip error:(NSError **)error;
+- (void)unmount;
+/* The mounted zip again, after its drive was away. NO for any other file. */
+- (BOOL)reconnect:(NSURL *)zip;
+/* What the mounted zip keeps to itself. */
+@property(nonatomic, readonly) unsigned long long streamedBytes;
+/* Whether any installed file is only a placeholder. */
+- (BOOL)usesZip;
+
 /* Paths not yet installed in the version this app needs, or nil with *error. Files an earlier build left in data/ are
  * hashed once and adopted. A file the program has changed since it was installed counts as installed. */
 - (NSArray<NSString *> *)missing:(DaisyProgress)progress error:(NSError **)error;
 
 /* Installs whatever is missing from a zip or folder. An extra top folder, other files and a zip holding only the missing
- * files are all fine. Only paths in the manifest are ever written, and only after their hash matches. Returns NO with
+ * files are all fine. Only paths in the manifest are ever written, and only after their hash matches. When
+ * streaming, files that can stay in the zip are matched by size, and by hash if they are in blocks, and installed copies the program has not changed
+ * give up their space. Returns NO with
  * *error when files are still missing afterwards; the good ones are kept, so another attempt continues from there. */
 - (BOOL)importFrom:(NSURL *)source progress:(DaisyProgress)progress error:(NSError **)error;
 @end

@@ -64,6 +64,24 @@ If you want to test the AOT memory layout, PE loader, and GUI/touch/storage pipe
 - **64-bit VA & signal probe (`DaisyProbe64`):** [Build and run `DaisyProbe64`](../tests/ipados64/README.md#build--run) in Xcode on **iPad Simulator** (no signing required) or a physical **iPad** (for real iPadOS virtual-address measurements). It surveys fixed 64-bit VA bases (`5 GiB`–`1024 GiB`), runs a lifted 2 KB `PE32+` fixture with `a64thunks` and `a64_cb()`, and tests `SIGSEGV`/`SIGBUS` PC redirection on demand.
 - **64-bit GUI tap-counter demo (`Counter64`):** Convert the bundled 6 KB self-authored 64-bit Windows GUI program ([`tests/ipados64/demo/`](../tests/ipados64/demo/README.md)) directly through Quick Start (`python3 tools/build_ios.py tests/ipados64/demo/data build/Counter64 counter64.exe --auto --name Counter64 --sdk both`) to test window creation, GDI/CoreText rendering, touch tap counting, and persistent `counter.txt` save/restore across relaunches on iPad Simulator or a physical iPad.
 
+## On a Mac
+
+`--sdk maccatalyst --build` makes the iPhone and iPad app into a Mac app, with Mac Catalyst. It is new and takes PE32 only. The game code, the settings, the mods, the logs and the launcher are the ones of the iOS app, and everything is native ARM64: no Rosetta. The Mac app from `tools/build.py` stays the compatibility check, because it can run the game's x86 code as it is.
+
+```bash
+python3 tools/build_ios.py /path/to/Game work/mac @games/simpsons-hit-and-run.args \
+  --sdk maccatalyst --bundle-id local.daisy.MyGameMac --shader-recipes work/recipes --build
+open work/mac/Derived/Build/Products/Release-maccatalyst/SimpsonsHitAndRun.app
+```
+
+- Give it a bundle ID of its own, so its files and saves are apart from other builds. They are in `~/Library/Containers/<bundle ID>/Data`: the game under `Library/Application Support`, the logs in `Documents/DAISY Logs`.
+- The app runs in the Mac's sandbox and is signed for the Mac that built it. Another Mac needs a build signed with a Developer ID.
+- Shader libraries are per platform. `--shader-recipes` compiles them for Catalyst, and an iOS `shaders.metallib` does not load.
+- The on-screen controls start hidden. The gear shows them.
+- UIKit on a Mac cancels a key press that no view takes. `pe2_ios_handle_presses` therefore keeps the presses the game uses to itself.
+
+The Simpsons: Hit & Run has run this way in a scripted test on a Mac with its screen locked: key events took it through the menus, on foot into level 1, to a saved game and back to it after a relaunch, at 60 fps. The pictures checked were the frames the game drew. Not done yet: watching it on a lit screen, holding the mouse pointer for a game that turns its camera with it, a check with a controller, full screen, and 64-bit programs, which need their Direct3D 11 shaders built for Catalyst.
+
 ## 64-bit Windows (`PE32+` / `w64`) on iPadOS & iPad Simulator
 
 All 28 `w64/` runtime modules now compile and link natively against both `iphoneos` and `iphonesimulator` SDKs alongside `ios/AppHost64.m`:
@@ -104,18 +122,19 @@ What the program reserves while it runs has to fit there too. A 64-bit Unity pla
 
 List every DLL the program loads by name, with its path inside the game folder if it is not beside the program. The build tool names each 64-bit DLL it was not asked to translate.
 
-### Building a 64-bit game again
+### Building a game again
 
-Translating and compiling a large game takes most of the build, and a fix in the runtime does not change that code. Keep the output folder and use what is in it:
+Translating and compiling a large game takes most of the build, and a fix in the runtime does not change that code. Keep the output folder and use what is in it. This works for 32-bit and 64-bit games:
 
 ```sh
-python3 tools/rebuild_ios64.py build/MyGame record                                    # once, after the first build
-python3 tools/rebuild_ios64.py build/MyGame build --build-number 2 --ipa MyGame-2.ipa  # after a change in w64/, ios/ or runtime/
-python3 tools/rebuild_ios64.py build/MyGame module Some.dll new/Some.dll /path/to/game --build-number 3 --ipa MyGame-3.ipa
-python3 tools/rebuild_ios64.py build/MyGame add /path/to/game/Plugins/Other.dll /path/to/game --build-number 4 --ipa MyGame-4.ipa
+python3 tools/rebuild_ios.py build/MyGame build --build-number 2 --ipa MyGame-2.ipa  # after a change in ios/, runtime/ or w64/
+python3 tools/rebuild_ios.py build/MyGame module Some.dll new/Some.dll /path/to/game --build-number 3 --ipa MyGame-3.ipa
+python3 tools/rebuild_ios.py build/MyGame add /path/to/game/Plugins/Other.dll /path/to/game --build-number 4 --ipa MyGame-4.ipa
 ```
 
-`src64`, `obj64_<sdk>`, `w64_thk`, `Derived` and the guest archive are its inputs. `module` translates one DLL at the address it already has, relinks it with the other modules' objects and lists the game's files again. `add` does the same for a DLL the first build left out: it takes a free address and a place in the load order after the DLLs it needs, and moves nothing else. A full build is still needed when `runtime/arm64/x86cpu.h` changes, a file is added to `w64/`, a DLL outgrows its place, or a fix in the translator itself has to reach every module. `tests/ios/rebuild64.sh` checks this on the Counter demo.
+Give it the folder with the `.xcodeproj`. For a 32-bit build made with `--sdk both` that is the folder of one SDK. `build` also brings the project's list of runtime files up to date, so an older project gets new features such as the launcher. `module` translates one DLL at the address it already has, relinks it with the other modules' objects and lists the game's files again. `add` does the same for a DLL the first build left out and moves nothing else. In a 64-bit app it also finds a place in the load order after the DLLs it needs. A 32-bit app finds modules by name while it runs.
+
+Its inputs are the guest archive, `Derived`, and `src64`, `obj64_<sdk>` and `w64_thk` for a 64-bit game or the `m_*` files and `ios_manifest.c` for a 32-bit one. The first rebuild notes which CPU headers the objects were made with (`record` does only that). A full build is still needed when `runtime/arm64/x86cpu.h` or `pinned.h` changes, `runtime/pe2.h` changes for a 32-bit game, a file is added to `w64/`, a DLL outgrows its place, or a fix in the translator itself has to reach every module. `tests/ios/rebuild.sh` checks this on a small program of each kind.
 
 ### Direct3D 11 shaders
 
@@ -145,7 +164,7 @@ There is no Steam client on iOS and no provisioning for 64-bit programs yet. `w6
 ### Keeping game files out of the app
 
 Large games are slow to sign and install on every rebuild. `--external-data` leaves the game folder out of the app, for PE32
-and PE32+ alike, and `--game-zip` writes the zip the app imports once.
+and PE32+ alike, and `--game-zip` writes the zip the app takes them from.
 
 ```bash
 # First build: the slim IPA and the game zip.
@@ -156,13 +175,64 @@ python3 tools/build_ios.py /path/to/game build/MyGame-2 MyGame.exe --auto --name
   --external-data --build-number 2 --ipa build/MyGame-2.ipa
 ```
 
-Install the IPA, then copy the zip into the app's folder with Finder (select the device, open **Files**, drop the zip on the
-app) or the Files app. The first launch offers to import it. **Choose zip** and **Choose folder** open anything else Files can
-reach, such as a USB drive. After importing a zip from its own folder the app offers to delete it. Until then the device needs
-room for both the zip and the installed files.
+The app opens on its launcher, which asks for the game's files. It accepts a zip copied into the app's folder with Finder
+(select the device, open **Files**, drop the zip on the app) or the Files app, and **Choose zip** opens anything else Files
+can reach, such as a USB drive. **Choose folder** installs from an unpacked game folder.
+
+**Play from the zip** on the launcher decides where the large files stay:
+
+- **On** (the default for a new install): files over 1 MB stay in the zip, and the game reads them from there. Only the rest is
+  unpacked. Nothing exists twice, but the zip must stay where it is, on the device or on its drive. This needs a zip from
+  `--game-zip` or `tools/game_data.py`. One made by Finder compresses its files as a whole, so they are unpacked.
+- **Off**: everything is installed and the zip is no longer needed. The app offers to delete one in its own folder. Until then
+  the device needs room for both.
+
+| Game | Installed | Zip | Unpacked beside it | Space used with the zip |
+|---|---|---|---|---|
+| L.A. Noire | 14.40 GB | 14.07 GB | 0.05 GB | 14.12 GB |
+| Lawn Mowing Simulator | 19.00 GB | 11.31 GB | 0.60 GB | 11.91 GB |
+| Hit & Run | 1.98 GB | 1.38 GB | 0.18 GB | 1.56 GB |
+
+How much a zip saves depends on the game. L.A. Noire's archives are already compressed, so there is little left to gain. With the
+zip on a drive, the device holds only the unpacked part.
+
+The switch can be changed later. Turning it off copies the large files out of the zip and
+checks them, and turning it on removes the installed copies. Files the game has changed are kept both ways.
+
+With the zip on a drive, the launcher waits for the drive and names it. If the drive is unplugged during play, the game waits at
+its next read under a **Reconnect** screen and goes on when the drive is back. In LiveContainer, where the system picker may
+not work, put the zip in the game's own `Documents` folder.
+
+#### Compression
+
+`--game-zip` and `tools/game_data.py zip` compress each large file in blocks of 256 KB that can be read on their own, so the game
+can jump around in a file and only the blocks it touches are unpacked. Nothing is lost: every block is unpacked again and
+compared with the file as the zip is written.
+
+It works the same for any game. Each block is tried with 24 reversible ways of arranging its bytes, for things like sound samples,
+vertices, textures and tables, and keeps the one that LZFSE packs smallest. A block or file that does not shrink is stored as it
+is. The format is in `ios/zip_blocks.h`, and it needs only Apple's own `libcompression`.
+
+A compressed file is a stored entry named `<file>.daisyz`. Apps built before this format cannot read those, but newer apps
+still take older zips. `tools/game_data.py unzip <game.zip> <newdir>` turns such a zip back into the game folder. Do not
+unzip and zip it again with another tool.
+
+On a Mac with 18 cores it packs about 140 MB of game files per second. One core unpacks 870 to 2000 MB/s, at most 0.4 ms for a
+block. Hit & Run's first level loads in about 11 seconds on that Mac, from a compressed or an uncompressed zip. Speed and heat on
+an iPhone are not measured yet.
+
+#### How it works
+
+`ios/game_import.m` leaves an empty placeholder with the right size and date for each file that stays, so
+listings, sizes, renaming and deleting work as usual. `runtime/ZipFS.h` sends the runtime's opens and reads to
+`ios/zip_stream.m`, which reads from the zip, unpacks blocks and asks the system to read ahead. A file the game opens for writing, maps into
+memory, or hands to the system as a movie, font or picture is unpacked first, once. The log says so with `DAISY Zip:`.
+
+`--launcher-art cover.jpg` puts a cover on the launcher, and the screen takes its color from it. Without one it shows the app
+icon. Keep covers out of Git.
 
 - `GameFiles.plist` in the app lists every path, size and SHA-256. Only listed files are installed, each after its hash
-  matches. An extra top folder and unrelated files are ignored. Zips may be stored or deflated, with ZIP64.
+  matches. An extra top folder and unrelated files are ignored. Zips may be stored, deflated or in blocks, with ZIP64.
 - Translated code matches one exact EXE and DLL set. A different version is named and refused, and the port has to be rebuilt
   from it.
 - Files live in `Application Support/<name>/data`. They survive updates that keep the bundle ID, signing team and `--name`.
@@ -262,17 +332,37 @@ regenerate the project. In gamepad modes the overlay appears when the game first
 Games that switch prompts based on
 the last input may need a first D-pad or stick movement.
 
-- Drag either stick to move or look. Double-tap a stick for L3 or R3 and hold
-  the second tap to keep it pressed. LT and RT apply full trigger pressure.
+- A stick starts wherever a thumb lands on its side of the screen, below the shoulder
+  buttons, and follows a thumb that drifts away. It returns to its place on release.
+  The middle and the top of the screen stay with the game. Turn off **Floating Sticks**
+  to use only the drawn sticks. In keyboard mode the right stick never floats, because
+  a drag there turns the view.
+- Double-tap a stick for L3 or R3 and hold the second tap to keep it pressed. LT and RT
+  apply full trigger pressure.
+- A near miss counts for the nearest button. A thumb can roll between A, B, X and Y
+  without leaving the screen.
 - The two overlapping rectangles and the three lines are View and Menu.
-- Tap the gear for the settings sheet. Auto-Hide waits ten seconds
-  after the last release. Touches between controls go straight to the game,
-  including the first tap that wakes the pad. Turn off **Show Controls** to
-  use the entire canvas for pointer input. The gear remains accessible.
+- Tap the gear for the settings sheet. **Show** has four choices. *Always* keeps the
+  controls up. *Auto*, the default, fades them ten seconds after the last release, or
+  when a controller connects. A floating stick still answers while they are faded; the
+  buttons need a first touch, which goes to the game. *Minimal* keeps
+  the D-pad and A, B, X and Y, and draws the rest while it is pressed; every control
+  works. *Off* gives the entire canvas to pointer input.
+  The gear always remains accessible.
+- **Opacity** goes down to 5%. The gear and keyboard buttons follow it down to 20%.
+  A pressed button stays at least half visible. A stick that
+  floats onto the D-pad or A, B, X and Y is drawn under them, and they still take taps.
+- **Edit Layout** covers the game and lets each control be dragged, resized or hidden.
+  A, B, X and Y move together. A control snaps back near its own place, and Reset
+  restores them all. Wide and narrow screens have separate layouts, kept as parts of the
+  safe area. The game is not paused, so open its own pause menu first.
 - A tap on the game moves the mouse there, waits until the game has had a frame to
   see it, then clicks. A drag holds the left button. A two-finger tap is a right
-  click and a two-finger drag scrolls. A short, still tap on a stick goes to the
-  game too, because sticks often cover menu items. Buttons and the D-pad keep theirs.
+  click and a two-finger drag scrolls. A short, still tap where a stick is or floats
+  goes to the game too, because menu items are often there. Buttons and the D-pad keep theirs.
+  Two fingers that land together are the game's too, on either stick's side or one on
+  each: a tap is a right click, and in 64-bit games a drag on one side scrolls. A mouse
+  or trackpad always goes to the game there.
 - While a game holds the pointer (hidden, and clipped to a point or put back to one
   place every frame), a drag turns the view and a tap clicks without moving the
   pointer. `w64/pointer_state.h` decides this for both runtimes. In 64-bit games an
@@ -285,7 +375,7 @@ the last input may need a first D-pad or stick movement.
   `RichEdit` field in a 64-bit program opens the keyboard by itself. Fields a game
   draws itself, such as Unity's, need the button. The picture may slide up but
   keeps its size and resolution.
-- **Haptics** taps when a button goes down.
+- **Haptics** taps when a button, L3 or R3 goes down.
 - In gamepad modes, **Input Log** shows the player-one read count, packet number, recent
   buttons and stick axes. Changes read by the game also go to stderr in the
   session log when diagnostics are enabled. Input logging is off by default.
@@ -300,6 +390,18 @@ With an arm64 simulator booted, run `tests/ios/touch_ui.sh <UDID>`
 to exercise UIKit hit testing, control tracking and simultaneous inputs. The
 standalone probe dispatches the registered actions itself because it runs
 without UIApplication. Also test a real game to verify system event delivery.
+
+### Leaving the app and coming back
+
+`ios/Background.m` handles this for every program. When the app leaves the
+screen, the program waits at its next frame and all its sound is paused, so iOS
+can suspend it and other apps can play. Both go on when it is back. Sound that a
+call or another app interrupted starts again when the interruption ends, or when
+the app is next in front. The log has a `sound:` line for each of these.
+
+A new sound output has to include `runtime/Background.h`, which stands in for the
+Audio Queue calls. A new renderer has to call `daisy_wait_front` before it
+presents. `tests/ios/test_background.py` checks both kinds of return.
 
 ### Collecting iOS diagnostics
 

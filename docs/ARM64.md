@@ -146,7 +146,7 @@ with SSE and then published by an ordinary integer store, and read behind an ord
 order. Two cases do not: a flag that is itself written or read with a vector instruction, and a reader that checks an
 integer counter again *after* it read vector data (a seqlock). Nor does data that one thread leaves in its own stack
 frame and another reads through a pointer, outside a waiting loop. A game that shows damaged data now and then on a phone
-should be tried with `DAISY_A64_ORDER=tso`, which `tools/build_ios.py` and `tools/rebuild_ios64.py` honour.
+should be tried with `DAISY_A64_ORDER=tso`, which `tools/build_ios.py` and `tools/rebuild_ios.py` honour.
 
 `nostack` is cheaper and almost always right, but not always: a thread that waits on a flag in its own stack frame,
 set through a pointer by another thread, and then reads the data published with it, reads both through rsp, and

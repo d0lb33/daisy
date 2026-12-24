@@ -14,4 +14,9 @@ void daisy_key(int vk, int down, int ch) {
     if (vk) n += snprintf(typed_keys+n, sizeof typed_keys-n, "%c%x ", down ? '+' : '-', vk);
     if (ch) snprintf(typed_keys+n, sizeof typed_keys-n, "'%x ", ch);
 }
-int daisy_tap(void *window) { (void)window; return ++passed_taps; }
+int right_taps, game_finger, seconds;
+double scrolled;
+typedef struct { double x, y; } Point;
+int daisy_tap(void *window, Point p, int right) { (void)window; (void)p; right_taps += right; return ++passed_taps; }
+int daisy_second(int on) { if (!on) { seconds--; return 0; } seconds += game_finger; return game_finger; }
+int daisy_scroll(void *window, Point p, double by) { (void)window; (void)p; scrolled += by; return 1; }

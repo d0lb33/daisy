@@ -62,6 +62,18 @@ int main(void) {
     for (int i = 0; i < f.n; i++) downs += f.out[i].what == FingerDown;
     assert(downs == 2 && f.phase == FingerIdle); f.n = 0;
 
+    // The other finger is on the controls: a right click where the first one is, unless either finger moves
+    m = (Mouse){0};
+    finger_begin(&f, 50, 60, 0, 0, 5.4, 0); assert(finger_second(&f, 1, 5.42)); apply(&f, &m);
+    finger_tick(&f, 5.5, 0); assert(!f.n); finger_end(&f, 5.5);
+    finger_tick(&f, 5.51, 0); apply(&f, &m); assert(m.right && !m.left && m.x == 50);
+    finger_tick(&f, 5.6, 0); apply(&f, &m); assert(!m.right && f.phase == FingerIdle);
+    finger_begin(&f, 50, 60, 0, 0, 5.7, 0); assert(finger_second(&f, 1, 5.71)); finger_move(&f, 80, 60);
+    finger_tick(&f, 5.75, 0); apply(&f, &m); assert(m.left && m.x == 80); finger_end(&f, 5.8); finger_tick(&f, 5.9, 0); apply(&f, &m); assert(!m.left && !m.right);
+    finger_begin(&f, 50, 60, 0, 0, 5.91, 0); assert(finger_second(&f, 1, 5.92)); finger_second(&f, 0, 5.93); finger_end(&f, 5.94);
+    finger_tick(&f, 5.95, 0); apply(&f, &m); assert(m.left && !m.right); finger_tick(&f, 5.99, 0); finger_tick(&f, 6.1, 0); apply(&f, &m);
+    finger_begin(&f, 50, 60, 1, 0, 5, 0); assert(!finger_second(&f, 1, 5.3)); finger_cancel(&f); f.n = 0;     // it came later
+
     // The game holds the pointer: a drag is movement alone, a tap clicks where the pointer is
     m = (Mouse){400, 300, 0, 0};
     finger_begin(&f, 900, 50, 1, 0, 6, 0); apply(&f, &m); assert(m.x == 400);

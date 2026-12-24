@@ -29,6 +29,8 @@
 #include <string.h>
 #include <pthread.h>
 #include "w64.h"
+#define DAISY_ZIP_PLAIN
+#include "../runtime/ZipFS.h"
 
 typedef int32_t HR;
 typedef struct { uint32_t a; uint16_t b, c; uint8_t d[8]; } dguid;
@@ -420,6 +422,7 @@ static WINAPI64 HR st_time(dstream *t, uint64_t *n) { if (!n) return E_INVALIDAR
 static void *st_vt[] = {st_qi, m_addref, st_release, st_read, st_unread, st_size, st_time};
 /* the local loader's key is the font's Mac path in UTF-16, terminator included */
 static CFDataRef read_path(const char *p) {
+    (void)daisy_zip_unpack(p);
     CFURLRef u = CFURLCreateFromFileSystemRepresentation(0, (const uint8_t *)p, (CFIndex)strlen(p), 0);
     CFReadStreamRef rs = u ? CFReadStreamCreateWithFile(0, u) : 0; CFMutableDataRef d = 0;
     if (rs && CFReadStreamOpen(rs)) { d = CFDataCreateMutable(0, 0); uint8_t b[65536]; CFIndex k; while ((k = CFReadStreamRead(rs, b, sizeof b)) > 0) CFDataAppendBytes(d, b, k); CFReadStreamClose(rs); }

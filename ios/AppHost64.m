@@ -3,7 +3,7 @@
  * Lifecycle:
  *  1. Starts UIKit on the main thread (UIApplicationMain) with a full-screen container view.
  *  2. Brings Application Support/<AppName>/data up to date with the bundled `data/` (ios/seed_data.m), or, for an app
- *     built with --external-data, asks once for a zip or folder of game files (ios/ImportUI.m).
+ *     built with --external-data, has it from the game zip or folder the player chose. ios/Launcher.m comes first.
  *  3. Sets W64_ROOT (and optional W64_SUB / W64_ARGS) and launches the 64-bit guest thread (8 MiB stack).
  *  4. Calls w64_init(), w64_prepare(), w64_load() for every bundled DLL, and w64_run() for the main EXE.
  *  5. Forwards hardware keyboard presses and provides the root view/VC for w64/user32.m UIKit windows & alerts.
@@ -16,13 +16,13 @@
 #ifdef DAISY_TOUCH_CONTROLLER
 #import "TouchController.h"
 #endif
-#import <AVFoundation/AVFoundation.h>
+#include "../runtime/Background.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include "w64/w64.h"
 #import "seed_data.h"
-#import "ImportUI.h"
+#import "Launcher.h"
 
 extern const w64_mod *const app_mods[];
 extern void w64_prepare(const w64_mod *, int, char **);
@@ -229,7 +229,7 @@ static void *guest64ThreadMain(void *arg) {
     }];
 
     static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{ daisy_with_game_files(self.rootVC, gameRoot(), ^{
+    dispatch_once(&onceToken, ^{ daisy_launch(self.rootVC, gameRoot(), ^{
         pthread_t t;
         pthread_attr_t at;
         pthread_attr_init(&at);
@@ -248,8 +248,7 @@ static void *guest64ThreadMain(void *arg) {
 @implementation Daisy64AppDelegate
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     (void)application; (void)launchOptions;
-    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:nil];
-    [[AVAudioSession sharedInstance] setActive:YES error:nil];
+    daisy_background_start();
     return YES;
 }
 

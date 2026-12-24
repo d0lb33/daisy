@@ -18,6 +18,7 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <utime.h>
+#include "../runtime/ZipFS.h"
 typedef __builtin_ms_va_list mva;
 extern int w64_argc; extern char **w64_argv;
 int w64_hpath(const char *w, char *o, int n);
