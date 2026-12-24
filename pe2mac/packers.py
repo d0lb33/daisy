@@ -96,7 +96,11 @@ def identify(path, data=None):
     if isinstance(p, str): return [] if p == 'not a Windows program' else [('unreadable', '', p)]
     secs, entry = p; found = {}
     for nm, *_ in secs:
-        hit = SECTIONS.get(nm.lower())
+        key = nm.lower()
+        # Debug a false positive from the section name alone. Still run the remaining signatures and fallback checks.
+        if key == '.arch' and os.environ.get('DAISY_FFLAG_DEBUG_IGNORE_ARCH_NAME') == '1':
+            continue
+        hit = SECTIONS.get(key)
         if hit: found.setdefault(hit, f'section {nm}')
     eb = entry_bytes(b, secs, entry)
     for n, k, rx in ENTRY:
@@ -162,6 +166,20 @@ def selftest():
         kinds(pe([('.text', CODE, plain), ('.themida', WX, rnd)])) == [('protector', 'Themida')], kinds(pe([('.text', CODE, plain), ('.themida', WX, rnd)])))
     arm('SteamStub (.bind) is protection, and wins over a packer seen in the same file',
         kinds(pe([('UPX0', WX, rnd), ('.bind', WX, plain)]))[0] == ('protector', 'SteamStub'), kinds(pe([('UPX0', WX, rnd), ('.bind', WX, plain)])))
+    arch = pe([('.text', CODE, plain), ('.ARCH', DATA, plain)], is64=True)
+    flag = 'DAISY_FFLAG_DEBUG_IGNORE_ARCH_NAME'
+    previous = os.environ.pop(flag, None)
+    try:
+        arm('the .arch name stops conversion by default', 'Denuvo' in (stop_message('x.exe', data=arch) or ''))
+        os.environ[flag] = '0'
+        arm('flag 0 keeps the .arch check', kinds(arch) == [('protector', 'Denuvo')])
+        os.environ[flag] = '1'
+        arm('debug ignores the .arch name alone', stop_message('x.exe', data=arch) is None)
+        arm('debug still reports other signatures', kinds(pe([('.arch', DATA, plain), ('.bind', WX, plain)])) == [('protector', 'SteamStub')])
+        arm('debug still checks entry section entropy', kinds(pe([('.arch', WX, rnd)])) == [('unknown', 'unknown packer')])
+    finally:
+        if previous is None: os.environ.pop(flag, None)
+        else: os.environ[flag] = previous
     m = stop_message('Game.exe', None, pe([('.vmp0', WX, rnd)]))
     arm('the stop message names the program and the protector, and says protection is never removed',
         m is not None and 'Game.exe' in m and 'VMProtect' in m and 'never removes' in m, m)

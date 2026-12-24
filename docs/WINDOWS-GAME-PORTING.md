@@ -129,6 +129,19 @@ find "$game" -type f \( -iname '*.exe' -o -iname '*.dll' \) -exec file {} + \
   >"$work/Logs/modules.txt"
 ```
 
+### Debug a false Denuvo report
+
+Transplant treats a PE section named `.arch` as a sign of Denuvo. If an unprotected build uses that name for ordinary data, compare the two checks below. The debug flag `DAISY_FFLAG_DEBUG_IGNORE_ARCH_NAME` is off by default. Only `1` turns it on, and the inline setting applies to one command.
+
+```bash
+DAISY_FFLAG_DEBUG_IGNORE_ARCH_NAME=0 "$py" -I -B "$repo/tools/intake.py" --packer-stop "$game" "$exe"
+DAISY_FFLAG_DEBUG_IGNORE_ARCH_NAME=1 "$py" -I -B "$repo/tools/intake.py" --packer-stop "$game" "$exe"
+```
+
+Both commands scan the EXE and adjacent DLLs. If the first reports Denuvo and the second prints nothing, the section name alone stopped this scan. Other signatures and checks still apply. An empty result does not guarantee that compilation or launch will succeed.
+
+The flag affects only Transplant's scan. It leaves the game files, licensing requirements and DRM intact. It cannot make encrypted code translatable. An installed converter needs a build that includes this change to recognize the flag.
+
 ### Sandboxed conversion
 
 The installed DAISY app and the development checkout have separate code. Drag the folder into DAISY, select the game EXE, keep the sandbox enabled and check the output name. For a separate test location, the installed 1.3 converter also supports the following variables. Confirm the final `DONE` path, sandbox note and `daisy-root` pointer. Keep the first failure log before modifying anything.
