@@ -325,6 +325,9 @@ class Gen:
             mips = '1u' if ro.type == UAV or t['dim'] in (4, 9) else f'{t["n"]}.get_num_mip_levels()'; h = (h + ['0u'] * 3)[:3] + [mips]; e = [h[ro.swz[k]] for k in c]; idx = [ro.swz[k] for k in c]
             if mode == 2: g.put(o[0], f'{ty("uint", len(c))}({", ".join(e)})', 'uint')
             else: g.put(o[0], f'{ty("float", len(c))}({", ".join(("1.0f / float(" if mode == 1 and i < 3 else "float(") + q + ")" for i, q in zip(idx, e))})', 'float')
+        elif nm == 'sampleinfo':   # x is the sample count of a texture or of the target being drawn to, the rest is zero
+            n_ = f'{g.res(o[1])["n"]}.get_num_samples()' if o[1].type == RES else 'get_num_samples()'; k_ = 'uint' if x.tok >> 11 & 1 else 'float'
+            g.put(o[0], f'{ty(k_, len(c))}({", ".join(f"{k_}({n_})" if o[1].swz[k] == 0 else "0" for k in c)})', k_)
         elif nm == 'lod':
             t = g.res(o[2]); u = g.src(o[1], list(range(TEX[t['dim']][1])), 'float'); sm = f's{o[3].idx[0][0]}'; h = [f'{t["n"]}.calculate_clamped_lod({sm}, {u})', f'{t["n"]}.calculate_unclamped_lod({sm}, {u})', '0.0f', '0.0f']
             g.put(o[0], f'{ty("float", len(c))}({", ".join(h[o[2].swz[k]] for k in c)})', 'float')

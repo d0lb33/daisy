@@ -71,12 +71,48 @@ python3 tools/build_ios.py tests/ipados64/demo/data build/Counter64 counter64.ex
   --name Counter64 --sdk both
 ```
 
-For standalone VA-ceiling and signal PC-redirect testing without your own 64-bit executable, see [tests/ipados64/README.md](../tests/ipados64/README.md) (`DaisyProbe64.xcodeproj`). *(Note: generated 64-bit apps define `DAISY_EXTERNAL_W64_IMAGES=1` so any fixed-VA mapping failure is shown directly on screen in `ios/AppHost64.m` rather than exiting silently before UIKit launches; use `--base64 0x...` in `build_ios.py` if a physical iPad's VA ceiling requires a lower relocated DLL base than the default `0x10000000000`.)*
+For standalone VA-ceiling and signal PC-redirect testing without your own 64-bit executable, see [tests/ipados64/README.md](../tests/ipados64/README.md) (`DaisyProbe64.xcodeproj`). *(Note: generated 64-bit apps define `DAISY_EXTERNAL_W64_IMAGES=1` so any fixed-VA mapping failure is shown directly on screen in `ios/AppHost64.m` rather than exiting silently before UIKit launches; use `--base64 0x...` in `build_ios.py` to put the modules elsewhere)*
+
+### Where 64-bit modules go
+
+On the iPhone this was measured on (iOS 27.3, the app loaded by another app), addresses end at `0x7180000000`, about 5 GB below that is free, and almost everything lower is taken. A device build puts the modules just under the top; a simulator build, which is a Mac process, puts them at 1 TB. If a device has no room there, the app says which ranges it does have free, on screen and in the log: build again with `--base64` in one of them. The program itself moves too when it has a relocation table, because its usual `0x140000000` is where a large app's own image lies. The addresses are part of the translated code, so `--sdk both` translates twice. The app takes these ranges before it does anything else.
+
+List every DLL the program loads by name, with its path inside the game folder if it is not beside the program. The build tool names each 64-bit DLL it was not asked to translate.
+
+### Building a 64-bit game again
+
+Translating and compiling a large game takes most of the build, and a fix in the runtime does not change that code. Keep the output folder and use what is in it:
+
+```sh
+python3 tools/rebuild_ios64.py build/MyGame record                                    # once, after the first build
+python3 tools/rebuild_ios64.py build/MyGame build --build-number 2 --ipa MyGame-2.ipa  # after a change in w64/, ios/ or runtime/
+python3 tools/rebuild_ios64.py build/MyGame module Some.dll new/Some.dll /path/to/game --build-number 3 --ipa MyGame-3.ipa
+python3 tools/rebuild_ios64.py build/MyGame add /path/to/game/Plugins/Other.dll /path/to/game --build-number 4 --ipa MyGame-4.ipa
+```
+
+`src64`, `obj64_<sdk>`, `w64_thk`, `Derived` and the guest archive are its inputs. `module` translates one DLL at the address it already has, relinks it with the other modules' objects and lists the game's files again. `add` does the same for a DLL the first build left out: it takes a free address and a place in the load order after the DLLs it needs, and moves nothing else. A full build is still needed when `runtime/arm64/x86cpu.h` changes, a file is added to `w64/`, a DLL outgrows its place, or a fix in the translator itself has to reach every module. `tests/ios/rebuild64.sh` checks this on the Counter demo.
+
+### Direct3D 11 shaders
+
+A Mac app rewrites a shader it lacks while the game runs. An iOS app cannot, so it must carry every shader, and one that is missing draws nothing and is named in the log. For a Unity game, take them from the game's files:
+
+```sh
+python3 tools/unity_shaders.py "/path/to/game/Game_Data" work/dxbc
+python3 tools/build_dx11lib.py work/dxbc work/shaders --sdk iphoneos --jobs 8
+python3 tools/convert_learned_stages.py /path/to/mac/learn work/shaders/sc --sdk iphoneos --stages work/dxbc
+python3 tools/build_ios.py ... --sdk iphoneos --d3d11-shaders work/shaders
+```
+
+The third step is for geometry and tessellation stages, which are merged into one vertex shader. That needs the vertex layout of the draw, which only a Mac run records in its `learn` folder. With `--stages`, every combination of a recorded shader's programs is made, not only those the run drew with. Skip the step when `stages.json` is an empty list. For another engine, use the `.dxbc` files of a Mac run's `learn` folder in place of the first step. Metal libraries are for one system only: make them again with `--sdk iphonesimulator` for the simulator.
+
+### Steam in 64-bit programs
+
+There is no Steam client on iOS and no provisioning for 64-bit programs yet. `w64/steam_none.c` answers for `steam_api64.dll`: starting Steam fails, nobody is signed in and nothing is owned. The game's own copy is not translated. A game that continues without Steam runs; one that requires it stops.
 
 ## Scope & License
 
 - **32-bit Windows (`x86` → `arm64`):** Supported end-to-end via `pe2mac/lift_a64.py`, `ios/`, and `tools/build_ios.py` (including Keychain-backed `--provision-steam` and `--prepare-wifi`).
-- **64-bit Windows (`PE32+` / `w64` → `arm64`):** Supported end-to-end in `tools/build_ios.py` (`--sdk iphoneos | iphonesimulator | both`) via `pe2mac/lift_a64.py`, `tools/a64thunks.py`, iOS-ported `w64/`, and `ios/AppHost64.m` (D3D9/D3D11/D3D12, GDI/GDI+, WASAPI/WinMM, XInput). Desktop OpenGL (WGL) and 64-bit Steam provisioning are not supported yet, and physical iPad VA-ceiling verification via `DaisyProbe64` is still pending.
+- **64-bit Windows (`PE32+` / `w64` → `arm64`):** Supported end-to-end in `tools/build_ios.py` (`--sdk iphoneos | iphonesimulator | both`) via `pe2mac/lift_a64.py`, `tools/a64thunks.py`, iOS-ported `w64/`, and `ios/AppHost64.m` (D3D9/D3D11/D3D12, GDI/GDI+, WASAPI/WinMM, XInput). Desktop OpenGL (WGL) and 64-bit Steam provisioning are not supported yet, and the module addresses have not been confirmed on a physical device.
 - **License:** Inherited from upstream DAISY (**PolyForm Noncommercial 1.0.0**). Personal/non-commercial use only; never redistribute game assets or bypass copy protection/DRM.
 
 ### Keeping game files out of the app

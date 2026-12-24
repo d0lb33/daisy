@@ -155,15 +155,15 @@ static void *guest64ThreadMain(void *arg) {
             return NULL;
         }
 
-        char mapErr[256] = {0};
+        char mapErr[2048] = {0};
         if (w64_map_images(mapErr, sizeof mapErr) != 0) {
             const w64_mod *mainMod = app_mods[last];
             size_t mlen = mainMod ? strlen(mainMod->name) : 0;
             BOOL isMainExe = mlen > 0 && strncmp(mapErr, mainMod->name, mlen) == 0 && mapErr[mlen] == ':'
                              && mainMod->base >= 0x100000000ULL;
             NSString *hint = isMainExe
-                ? @"This is the main executable's preferred ImageBase, which --base64 does not move. Run DaisyProbe64 on this device to check available 64-bit virtual address ranges."
-                : @"Try rebuilding with a different --base64 address (run DaisyProbe64 on this device to check available 64-bit virtual address ranges).";
+                ? @"This is the main executable's own address, which --base64 does not move."
+                : @"Rebuild with --base64 set to the start of a free range. The log has the details.";
             reportStatus([NSString stringWithFormat:@"Memory mapping failed:\n%s\n\n%@",
                           mapErr[0] ? mapErr : "unable to map 64-bit Windows image", hint]);
             free(copy);

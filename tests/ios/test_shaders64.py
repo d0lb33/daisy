@@ -1,0 +1,121 @@
+"""64-bit builds: module addresses, Unity's shaders out of its files, stage combinations, Direct3D 11 resources."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(HERE / "tools"))
+import build_ios  # noqa: E402
+import convert_learned_stages  # noqa: E402
+import unity_shaders  # noqa: E402
+
+VS, PS, CS = 1, 0, 5
+
+
+def program(kind, body):
+    code = struct.pack("<II", kind << 16 | 0x50, 2 + len(body)) + struct.pack(f"<{len(body)}I", *body)
+    size = 36 + 8 + len(code)
+    return b"DXBC" + bytes(16) + struct.pack("<IIII", 1, size, 1, 36) + b"SHEX" + struct.pack("<I", len(code)) + code
+
+
+def lz4_literal(b):
+    n, head = len(b) - 15, b"\xf0"
+    while n >= 255:
+        head, n = head + b"\xff", n - 255
+    return head + bytes([n]) + b
+
+
+def ints(*v):
+    return struct.pack(f"<{len(v) + 1}I", len(v), *v)
+
+
+def shader(other, d3d11):
+    """The end of a Shader object: another platform's block, then Direct3D 11's."""
+    a, b = lz4_literal(other), lz4_literal(d3d11)
+    one = struct.pack("<I", 1)
+    return b"some parsed form\0\0\0\0" + ints(18, 4) + struct.pack("<I", 2) + ints(0) + ints(len(a)) \
+        + struct.pack("<I", 2) + ints(len(a)) + ints(len(b)) + struct.pack("<I", 2) + ints(len(other)) + ints(len(d3d11)) \
+        + struct.pack("<I", len(a) + len(b)) + a + b + bytes(-(len(a) + len(b)) % 4) + one
+
+
+def serialized(objects):
+    meta = b"2021.1.23f1\0" + struct.pack("<iBi", 19, 0, len(objects))
+    for cls, _ in objects:
+        meta += struct.pack("<iBh", cls, 0, -1) + bytes(16)
+    meta += struct.pack("<i", len(objects))
+    at, data = 0, b""
+    for i, (_, body) in enumerate(objects):
+        meta += bytes(-(48 + len(meta)) % 4)
+        meta += struct.pack("<qqIi", i + 1, at, len(body), i)
+        data += body + bytes(-len(body) % 8)
+        at = len(data)
+    start = (48 + len(meta) + 15) & ~15
+    head = struct.pack(">IIII", 0, 0, 22, 0) + bytes(4) + struct.pack(">Iqqq", len(meta), start + len(data), start, 0)
+    return (head + meta).ljust(start, b"\0") + data
+
+
+def asset_bundle(name, content):
+    info = bytes(16) + struct.pack(">I", 1) + struct.pack(">IIH", len(content), len(content), 0) \
+        + struct.pack(">I", 1) + struct.pack(">qqI", 0, len(content), 4) + name + b"\0"
+    head = b"UnityFS\0" + struct.pack(">I", 7) + b"5.x.x\0" + b"2021.1.23f1\0"
+    size = ((len(head) + 20 + 15) & ~15) + len(info) + len(content)
+    head += struct.pack(">qIII", size, len(info), len(info), 0x40)
+    return head.ljust((len(head) + 15) & ~15, b"\0") + info + content
+
+
+class Addresses(unittest.TestCase):
+    def test_a_device_gets_what_an_ios_app_has(self):
+        sizes = [0x80000, 0x220F000, 0x1BB1000, 0xA5000]
+        for sdk, low, high in (("iphoneos", 0x7040000000, 0x7180000000), ("iphonesimulator", 1 << 40, 1 << 41)):
+            at = build_ios.bases64(sizes, sdk)
+            self.assertTrue(all(low <= a and a + n <= high for a, n in zip(at, sizes)), [hex(a) for a in at])
+            self.assertTrue(all(a + n <= b for a, n, b in zip(at, sizes, at[1:])))
+        self.assertEqual(build_ios.bases64([1, 1], "iphoneos", 0x900000000), [0x900000000, 0x903000000])
+        with self.assertRaises(SystemExit):
+            build_ios.bases64([6 << 30], "iphoneos")
+
+
+class Unity(unittest.TestCase):
+    def test_every_program_is_found(self):
+        vs, ps, late, cs, other = (program(k, [n] * 40) for k, n in ((VS, 1), (PS, 2), (PS, 3), (CS, 4), (PS, 5)))
+        with tempfile.TemporaryDirectory() as tmp:
+            data, out = Path(tmp) / "X_Data", Path(tmp) / "out"
+            data.mkdir()
+            (data / "a.assets").write_bytes(serialized([(1, b"not a shader DXBC"), (48, shader(other, b"head" + vs + ps)),
+                                                        (72, b"compute" + cs)]))
+            (data / "b.bundle").write_bytes(asset_bundle(b"CAB-1", serialized([(48, shader(other, late))])))
+            (data / "a.resS").write_bytes(b"\0" * 100)
+            r = subprocess.run([sys.executable, "-I", "-B", HERE / "tools/unity_shaders.py", data, out],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("4 Direct3D 11 programs from 3 shaders in 2 files, 0 unreadable", r.stdout)
+            self.assertEqual({p.name: p.read_bytes() for p in out.glob("*.dxbc")},
+                             {f"{k}_{unity_shaders.fnv(c):016x}.dxbc": c for k, c in (("vs", vs), ("ps", ps), ("ps", late), ("cs", cs))})
+            self.assertEqual(json.loads((out / "stages.json").read_text()), [])
+
+
+class Resources(unittest.TestCase):
+    def test_a_library_for_another_system_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(SystemExit):
+                build_ios.d3d11_resources(root, "iphoneos")
+            (root / "shaders.metallib").write_bytes(b"MTLB\x01\x00\x02\x00\x08\x00\x00\x82")
+            (root / "shaders.json").write_text("{}")
+            self.assertEqual([os.path.basename(p) for p, _ in build_ios.d3d11_resources(root, "iphoneos")],
+                             ["shaders.metallib", "shaders.json"])
+            with self.assertRaises(SystemExit):
+                build_ios.d3d11_resources(root, "iphonesimulator")
+            (root / "sc").mkdir()
+            (root / "sc" / "vx_1_2.metallib").write_bytes(b"MTLB..air64-apple-macosx14.0.0")
+            with self.assertRaises(SystemExit):
+                build_ios.d3d11_resources(root, "iphoneos")
+
+
+if __name__ == "__main__":
+    unittest.main()

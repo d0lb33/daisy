@@ -93,12 +93,21 @@ RUNTIME_SKIP = {
 }
 IOS32_SKIP = {"AppHost64.m"}
 W64_SKIP = {"seh.s", "steam64.m"}
+# DLLs of a game folder that are not translated: the runtime has its own. Steam has no client on iOS, and
+# w64/steam_none.c answers for it.
+NATIVE64 = ("api-ms-", "ext-ms-", "ucrtbase", "msvcrt.", "dbghelp", "d3dcompiler", "xinput", "steamclient64.dll")
+STEAM64 = {"steam_api64.dll", "steamclient64.dll", "steamclient.dll"}
 MRC_FILES = {"d3d9_api.m", "d3d9_device.m", "d3d9_draw.m", "d3dx9.m", "ddraw.m", "wic.m", "wininet32.m"}
 IOS_FRAMEWORKS = [
     "UIKit", "Foundation", "Metal", "QuartzCore", "CoreGraphics",
     "CoreText", "ImageIO", "AVFoundation", "AudioToolbox", "Security", "GameController", "UniformTypeIdentifiers",
 ]
-DEFAULT_BASE64 = "0x10000000000"
+# Where 64-bit modules go. Measured on an iPhone with iOS 27.3 (w64/vm_free.h reports it when a module has no room):
+# addresses end at 0x7180000000, and from 0x7030f80000 up nothing is there. Lower down almost everything is taken, some of
+# it by reservations. The simulator is a Mac process, in which 1 TB is free.
+DEVICE_TOP64 = 0x717f000000
+DEVICE_FLOOR64 = 0x7040000000
+SIMULATOR_BASE64 = 0x10000000000
 
 
 def xcode_env(sdk_name="iphoneos"):
@@ -718,6 +727,44 @@ def _gen_thunk64(job):
     return src, out, r.returncode, r.stdout.strip(), r.stderr.strip()
 
 
+def bases64(sizes, sdk, base=None):
+    """One base address for each module, in order."""
+    room = [(n + 0x2ffffff) & ~0xffffff for n in sizes]
+    if base is None:
+        base = SIMULATOR_BASE64 if sdk == "iphonesimulator" else (DEVICE_TOP64 - sum(room)) & ~0xffffff
+        if sdk != "iphonesimulator" and base < DEVICE_FLOOR64:
+            raise SystemExit(f"The modules need {sum(room):#x} bytes of addresses, more than an iOS app has free")
+    return [base + sum(room[:i]) for i in range(len(room))]
+
+
+def unbuilt64(gamedir, built):
+    """64-bit DLLs of the game that are not translated: the program cannot load them on iOS."""
+    left = []
+    for root, _, names in os.walk(gamedir):
+        for n in sorted(names):
+            path = os.path.join(root, n)
+            if n.lower().endswith(".dll") and n.lower() not in built:
+                try:
+                    if is_pe64(path):
+                        left.append(os.path.relpath(path, gamedir))
+                except (OSError, ValueError, struct.error):
+                    pass
+    return left
+
+
+def mods_source(regs, standins=()):
+    """mods.c: the modules in the order the app loads them. The program is last."""
+    return "".join([
+        '#include "w64/w64.h"\n',
+        "const char *const app_standins[] = {" + "".join(f"{c_str(x)}, " for x in standins) + "0};\n",
+        *(f"extern const w64_mod {r}_mod;\n" for r in regs),
+        "const w64_mod *const app_mods[] = {" + ", ".join(f"&{r}_mod" for r in regs) + ", 0};\n",
+        "const void *const app_late[] = {0};\n",
+        "typedef struct { const w64_mod *m; const void *code; const uint8_t *img; } a64_reg;\n",
+        *(f"extern const char {r}a_mod[]; extern const uint8_t {r}_img[];\n" for r in regs),
+        "const a64_reg app_a64[] = {" + ", ".join(f"{{&{r}_mod, {r}a_mod, {r}_img}}" for r in regs) + ", {0}};\n"])
+
+
 def _lift64(job):
     """Lift one 64-bit module; write its image and the assembly that embeds it. Runs in a worker process."""
     from pe2mac import lift_a64
@@ -749,10 +796,11 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
     from anticheat import AC
 
     print("Detected 64-bit Windows executable (PE32+ / w64).")
+    d3d11 = d3d11_resources(args.d3d11_shaders, args.sdk)   # before the long part
     exe_dir = os.path.dirname(exe_path)
     exe_base = os.path.basename(exe_path).lower()
 
-    NATIVE = ("api-ms-", "ext-ms-", "ucrtbase", "msvcrt.", "dbghelp", "d3dcompiler", "xinput", "steamclient64.dll")
+    NATIVE = NATIVE64
     CEF = ("libcef.dll", "chrome_elf.dll")
 
     files = {}
@@ -762,10 +810,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
             files[f.lower()] = fp
     files[exe_base] = exe_path
 
-    if "steam_api64.dll" in files:
-        warn("this program ships steam_api64.dll; Steam is not supported for 64-bit programs yet, so a program that "
-             "requires Steam will not get past its Steam check.")
-    skip = {"steamclient64.dll", "steamclient.dll"}
+    skip = set(STEAM64)
     skip |= {f for f in files if AC.search(f)}
     order, seen, cef_out = [], set(), []
 
@@ -801,54 +846,51 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         for d in args.dlls:
             dp = find_exe(exe_dir, d) if os.path.exists(os.path.join(exe_dir, d)) else find_exe(gamedir, d)
             dn = os.path.basename(dp).lower()
+            if dn in skip:
+                raise SystemExit(f"{d} is not translated: w64/steam_none.c answers for Steam on iOS. Leave it out of the list")
             files[dn] = dp
             visit(dn)
         visit(exe_base)
 
     order = [f for f in order if f != exe_base] + [exe_base]
     print("64-bit modules:", " ".join(order))
+    left = unbuilt64(gamedir, set(order))
+    if left:
+        warn(f"not translated, so the program cannot load them: {', '.join(left)}")
 
     src_dir = os.path.join(outdir, "src64")
     thk_dir = os.path.join(outdir, "w64_thk")
     os.makedirs(src_dir, exist_ok=True)
     os.makedirs(thk_dir, exist_ok=True)
 
-    base = int(args.base64, 0)
-    regs = []
-    lifted_cs = []
-    asm_files = []
+    # The program itself moves too, when it can: its usual 0x140000000 is where a big app's own image lies.
+    parsed = [pe64.PE64(files[f]) for f in order]
+    moves = [f != exe_base or p.base < 0x100000000 or p.dirs[5][1] > 0 for f, p in zip(order, parsed)]
+    sdk_modes = ["iphoneos", "iphonesimulator"] if args.sdk == "both" else [args.sdk]
+    places = {}
+    for sdk_name in sdk_modes:
+        at = iter(bases64([p.size for p, m in zip(parsed, moves) if m], sdk_name, int(args.base64, 0) if args.base64 else None))
+        places[sdk_name] = tuple(next(at) if m else None for m in moves)
 
-    lift_jobs = []
-    for i, f in enumerate(order):
-        path = files[f]
-        p = pe64.PE64(path)
-        b = None
-        if f != exe_base or p.base < 0x100000000:
-            b = base
-            base += (p.size + 0x2ffffff) & ~0xffffff
-        lift_jobs.append((path, f"m{i}", b, src_dir))
-
-    # Modules lift independently: in parallel, capped by memory (a big DLL's lift takes gigabytes).
-    workers = build_jobs(len(lift_jobs))
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        for pfx, msg, cs, asm_path in ex.map(_lift64, lift_jobs):
-            print(msg, flush=True)
-            lifted_cs += cs
-            asm_files.append(asm_path)
-            regs.append(pfx)
+    # Modules lift independently: in parallel, capped by memory (a big DLL's lift takes gigabytes). The addresses are
+    # in the code, so two SDKs with different ones need two lifts.
+    regs = [f"m{i}" for i in range(len(order))]
+    lifted = {}
+    for n, place in enumerate(dict.fromkeys(places.values())):
+        d = src_dir if not n else os.path.join(src_dir, f"at{n}")
+        os.makedirs(d, exist_ok=True)
+        jobs = [(files[f], pfx, b, d) for f, pfx, b in zip(order, regs, place)]
+        lifted_cs, asm_files = [], []
+        with ProcessPoolExecutor(max_workers=build_jobs(len(jobs))) as ex:
+            for pfx, msg, cs, asm_path in ex.map(_lift64, jobs):
+                print(msg, flush=True)
+                lifted_cs += cs
+                asm_files.append(asm_path)
+        lifted[place] = (lifted_cs, asm_files, d)
 
     mods_c = os.path.join(src_dir, "mods.c")
     with open(mods_c, "w") as f:
-        f.write('#include "w64/w64.h"\n')
-        f.write("const char *const app_standins[] = {" + "".join(f'{c_str(x)}, ' for x in cef_out if x.lower() not in CEF) + "0};\n")
-        for r in regs:
-            f.write(f"extern const w64_mod {r}_mod;\n")
-        f.write("const w64_mod *const app_mods[] = {" + ", ".join(f"&{r}_mod" for r in regs) + ", 0};\n")
-        f.write("const void *const app_late[] = {0};\n")
-        f.write("typedef struct { const w64_mod *m; const void *code; const uint8_t *img; } a64_reg;\n")
-        for r in regs:
-            f.write(f"extern const char {r}a_mod[]; extern const uint8_t {r}_img[];\n")
-        f.write("const a64_reg app_a64[] = {" + ", ".join(f"{{&{r}_mod, {r}a_mod, {r}_img}}" for r in regs) + ", {0}};\n")
+        f.write(mods_source(regs, [x for x in cef_out if x.lower() not in CEF]))
 
     mark_a = os.path.join(src_dir, "mark_a.c")
     mark_z = os.path.join(src_dir, "mark_z.c")
@@ -886,9 +928,9 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
     print(f"Generated iOS Arm64 thunks for {len(thk_outputs)} w64 runtime files.", flush=True)
 
     # Compile lifted guest code + image embeds into static archive(s) per selected SDK.
-    sdk_modes = ["iphoneos", "iphonesimulator"] if args.sdk == "both" else [args.sdk]
     sdk_guest_libs = {}
     for sdk_name in sdk_modes:
+        lifted_cs, asm_files, lift_dir = lifted[places[sdk_name]]
         s_env, s_path = xcode_env(sdk_name)
         triple = f"arm64-apple-ios{args.min_ios}" + ("-simulator" if sdk_name == "iphonesimulator" else "")
         obj_dir = os.path.join(outdir, f"obj64_{sdk_name}")
@@ -904,7 +946,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         extra_objs = []
         for s in asm_files:
             obj = os.path.join(obj_dir, os.path.basename(s) + ".o")
-            compile_jobs.append((s, obj, sdk_name, s_path, triple, dev_dir, [f"-Wa,-I{src_dir}"]))
+            compile_jobs.append((s, obj, sdk_name, s_path, triple, dev_dir, [f"-Wa,-I{lift_dir}"]))
             extra_objs.append(obj)
         mods_o = os.path.join(obj_dir, "mods.o")
         compile_jobs.append((mods_c, mods_o, sdk_name, s_path, triple, dev_dir, ["-O1"] + c_inc))
@@ -938,6 +980,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
 
     resources = game_resources(args, gamedir, outdir, app_name, [os.path.relpath(files[f], gamedir) for f in order])
     resources += extra_resources(None, args.asset_catalog)
+    resources += d3d11
 
     rt_dir = os.path.join(HERE, "runtime")
     ios_dir = os.path.join(HERE, "ios")
@@ -997,6 +1040,35 @@ def extra_resources(shader_library, asset_catalog):
     return resources
 
 
+def d3d11_resources(folder, sdk):
+    """shaders.metallib and shaders.json from tools/build_dx11lib.py, and sc/ from tools/convert_learned_stages.py.
+    A program cannot rewrite its shaders on iOS: one that is missing here draws nothing."""
+    if not folder:
+        return []
+    root = Path(folder).absolute()
+    out = []
+    lib, names, stages = root / "shaders.metallib", root / "shaders.json", root / "sc"
+    if lib.is_file() != names.is_file():
+        raise SystemExit("--d3d11-shaders needs both shaders.metallib and shaders.json")
+    if lib.is_file():
+        with lib.open("rb") as f:
+            head = f.read(12)
+        want = {"iphoneos": 0x82, "iphonesimulator": 0x87}[sdk]
+        if head[:4] != b"MTLB" or head[11] != want:
+            raise SystemExit(f"{lib} was not built for {sdk} (tools/build_dx11lib.py --sdk {sdk})")
+        out += [(str(lib), False), (str(names), False)]
+    if stages.is_dir():
+        simulator = sdk == "iphonesimulator"
+        for f in sorted(stages.glob("*.metallib")):
+            b = f.read_bytes()
+            if b"air64-apple-ios" not in b or (b"-simulator" in b) != simulator:
+                raise SystemExit(f"{f} was not built for {sdk} (tools/convert_learned_stages.py --sdk {sdk})")
+        out.append((str(stages), True))
+    if not out:
+        raise SystemExit(f"No Direct3D 11 shaders in {root}")
+    return out
+
+
 def game_resources(args, gamedir, outdir, app_name, code):
     """The game folder itself, or with --external-data only the list of files the app asks for on first launch.
 
@@ -1041,6 +1113,8 @@ def main():
     shader = p.add_mutually_exclusive_group()
     shader.add_argument("--shader-recipes", help="Compile a PE32 D3D9 recipe directory for each selected SDK")
     shader.add_argument("--shader-library", help="iOS shaders.metallib built from D3D9 recipes (32-bit only)")
+    p.add_argument("--d3d11-shaders", metavar="DIR",
+                   help="64-bit only: shaders.metallib, shaders.json and sc/ made for this SDK (docs/IOS.md)")
     p.add_argument("--asset-catalog", help="Optional .xcassets folder containing AppIcon")
     p.add_argument("--external-data", action="store_true",
                    help="Leave the game files out of the app; it imports them once from a zip or folder")
@@ -1055,7 +1129,7 @@ def main():
     p.add_argument("--build-number", type=int, default=1, help="Positive CFBundleVersion for matching crash reports")
     p.add_argument("--build", action="store_true", help="Build unsigned Release products for the chosen SDKs")
     p.add_argument("--ipa", type=Path, help="Build and verify an unsigned device IPA, checksum and symbols")
-    p.add_argument("--base64", default=DEFAULT_BASE64, help="Base virtual address for relocated 64-bit modules (default: 0x10000000000)")
+    p.add_argument("--base64", help="Base virtual address for 64-bit modules (default: near the top of the addresses an iPhone has)")
     p.add_argument("--args", default="", help="Optional comma-separated command-line arguments for 64-bit programs")
     p.add_argument("--offline", action="store_true", help="Disable outbound network access for 64-bit programs")
     args = p.parse_args()
@@ -1086,6 +1160,8 @@ def main():
             p.error("Archive or sidecar already exists. Choose a new --ipa name")
     if args.sdk == "both" and args.shader_library:
         p.error("Use --shader-recipes for both SDKs or supply one library per invocation")
+    if args.sdk == "both" and args.d3d11_shaders:
+        p.error("--d3d11-shaders holds one SDK's libraries. Build each SDK on its own")
     os.makedirs(outdir, exist_ok=True)
     app_name = check_name(args.name) if args.name is not None else (
         re.sub(r"[^A-Za-z0-9]", "", os.path.splitext(os.path.basename(args.exe))[0]) or "DaisyGame")
@@ -1146,7 +1222,8 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
     dev_dir = env.get("DEVELOPER_DIR", "")
     target, _ = sdk
     ignored = [flag for flag, used in (
-        ("--base64", args.base64 != DEFAULT_BASE64), ("--args", bool(args.args)), ("--offline", args.offline),
+        ("--base64", bool(args.base64)), ("--args", bool(args.args)), ("--offline", args.offline),
+        ("--d3d11-shaders", bool(args.d3d11_shaders)),
     ) if used]
     if ignored:
         warn(f"{', '.join(ignored)} only apply to 64-bit programs and will be ignored.")

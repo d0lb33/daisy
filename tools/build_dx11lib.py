@@ -1,36 +1,90 @@
-# build_dx11lib.py <dir of .dxbc> <outdir>: rewrite every D3D11 shader to Metal, one metallib + shaders.json (names = kind_hash of bytecode)
+#!/usr/bin/env python3
+"""Rewrite Direct3D 11 shaders as Metal: one shaders.metallib and shaders.json, names = <kind>_<hash of the bytecode>.
+
+  build_dx11lib.py <folder of .dxbc> <output folder> [--sdk macosx|iphoneos|iphonesimulator] [--min-ios 18.0]"""
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
-import sys, os, glob, json, subprocess, tempfile
+import argparse
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+import glob
+import json
+import os
+import subprocess
+import tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pe2mac')); import dxbc
-from concurrent.futures import ThreadPoolExecutor
-src, out = sys.argv[1:3]; os.makedirs(out, exist_ok=True); tmp = tempfile.mkdtemp(); B, bad, jobs, gss = {}, [], [], []
+
+
 def fnv(b):
     h = 0xcbf29ce484222325
     for x in b: h = (h ^ x) * 0x100000001b3 & 2**64 - 1
     return h
-for f in sorted(glob.glob(src + '/*.dxbc')):
-    b = open(f, 'rb').read()
+
+
+def rewrite(job):
+    """(name, bindings, problem, geometry shader that only names a slice)"""
+    f, tmp = job
+    b = open(f, 'rb').read(); n = os.path.basename(f)
     try:
-        k = dxbc.Shader(b).kind; n = f'{k}_{fnv(b):016x}'; t, bind = dxbc.rewrite(b, n); open(f'{tmp}/{n}.metal', 'w').write(t); B[n] = bind; jobs.append(n)
+        k = dxbc.Shader(b).kind; n = f'{k}_{fnv(b):016x}'; t, bind = dxbc.rewrite(b, n)
+        open(f'{tmp}/{n}.metal', 'w').write(t); return n, bind, None, None
     except dxbc.Bad as e:
         r = dxbc.slice_gs(dxbc.Shader(b)) if str(e) == 'geometry shader' else None
-        if r: gss.append((n, r))
-        else: bad.append((os.path.basename(f), str(e)))
-for gn, (want, reg, comp) in gss:
-    B[gn] = {'pass': 1}
-    for f in sorted(glob.glob(src + '/vs_*.dxbc')):
-        b = open(f, 'rb').read(); s = dxbc.Shader(b)
-        if not all(any(e['name'] == w['name'] and e['idx'] == w['idx'] and e['reg'] == w['reg'] for e in s.osgn) for w in want): continue
-        n = f'vs_{fnv(b):016x}__{gn}'
-        try: t, bind = dxbc.rewrite(b, n, layer=(reg, comp)); open(f'{tmp}/{n}.metal', 'w').write(t); B[n] = bind; jobs.append(n)
-        except dxbc.Bad as e: bad.append((n, str(e)))
-def one(n): return n, subprocess.run(['xcrun', 'metal', '-target', 'air64-apple-macos14.0', '-fno-fast-math', '-w', '-c', f'{tmp}/{n}.metal', '-o', f'{tmp}/{n}.air'], capture_output=True, text=True)
-with ThreadPoolExecutor(4) as ex:
-    for n, r in ex.map(one, jobs):
-        if r.returncode: bad.append((n, next((l for l in r.stderr.split('\n') if 'error' in l), '')[-160:])); del B[n]
-airs = [f'{tmp}/{n}.air' for n in jobs if n in B]
-# thousands of shaders overflow one command line: gather them in an archive 500 at a time, then link the archive
-ar = f'{tmp}/all.metalar'
-for i in range(0, len(airs), 500): subprocess.run(['xcrun', 'metal-ar', 'q', ar] + airs[i:i + 500], check=True)
-subprocess.run(['xcrun', 'metallib', '-o', f'{out}/shaders.metallib', ar], check=True); json.dump(B, open(f'{out}/shaders.json', 'w'))
-print(f'{len(B)} shaders built, {len(bad)} not:', bad[:10])
+        return (n, None, None, r) if r else (n, None, str(e), None)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('src'); p.add_argument('out')
+    p.add_argument('--sdk', choices=['macosx', 'iphoneos', 'iphonesimulator'], default='macosx')
+    p.add_argument('--min-ios', default='18.0')
+    p.add_argument('--jobs', type=int, default=4)
+    a = p.parse_args()
+    target = 'air64-apple-macos14.0' if a.sdk == 'macosx' else \
+        f'air64-apple-ios{a.min_ios}' + ('-simulator' if a.sdk == 'iphonesimulator' else '')
+    os.makedirs(a.out, exist_ok=True)
+    B, bad, jobs, gss = {}, [], [], []
+    with tempfile.TemporaryDirectory() as tmp:
+        with ProcessPoolExecutor(a.jobs) as ex:
+            files = sorted(glob.glob(glob.escape(a.src) + '/*.dxbc'))
+            for n, bind, why, slices in ex.map(rewrite, [(f, tmp) for f in files], chunksize=8):
+                if slices: gss.append((n, slices))
+                elif why: bad.append((n, why))
+                else: B[n] = bind; jobs.append(n)
+        for gn, (want, reg, comp) in gss:
+            B[gn] = {'pass': 1}
+            for f in sorted(glob.glob(glob.escape(a.src) + '/vs_*.dxbc')):
+                b = open(f, 'rb').read(); s = dxbc.Shader(b)
+                if not all(any(e['name'] == w['name'] and e['idx'] == w['idx'] and e['reg'] == w['reg'] for e in s.osgn) for w in want): continue
+                n = f'vs_{fnv(b):016x}__{gn}'
+                try: t, bind = dxbc.rewrite(b, n, layer=(reg, comp)); open(f'{tmp}/{n}.metal', 'w').write(t); B[n] = bind; jobs.append(n)
+                except dxbc.Bad as e: bad.append((n, str(e)))
+
+        # One process start per compile is most of the cost: find the compiler once, then hand it several files.
+        metal = subprocess.run(['xcrun', '-sdk', a.sdk, '--find', 'metal'], capture_output=True, text=True, check=True).stdout.strip()
+        sdk = subprocess.run(['xcrun', '-sdk', a.sdk, '--show-sdk-path'], capture_output=True, text=True, check=True).stdout.strip()
+        def compile_(names):
+            return subprocess.run([metal, '-target', target, '-isysroot', sdk, '-fno-fast-math', '-w', '-c'] + [n + '.metal' for n in names],
+                                  cwd=tmp, capture_output=True, text=True)
+        def batch(names):
+            if not compile_(names).returncode: return []
+            out = []
+            for n in names:
+                r = compile_([n])
+                if r.returncode: out.append((n, next((l for l in r.stderr.split('\n') if 'error' in l), '')[-160:]))
+            return out
+        done = 0
+        with ThreadPoolExecutor(a.jobs) as ex:
+            groups = [jobs[i:i + 16] for i in range(0, len(jobs), 16)]
+            for g, failed in zip(groups, ex.map(batch, groups)):
+                for n, why in failed: bad.append((n, why)); del B[n]
+                done += len(g)
+                if done // 2000 != (done - len(g)) // 2000: print(f'{done}/{len(jobs)} compiled', flush=True)
+        airs = [f'{n}.air' for n in jobs if n in B]
+        # thousands of shaders overflow one command line: gather them in an archive 500 at a time, then link the archive
+        for i in range(0, len(airs), 500): subprocess.run(['xcrun', '-sdk', a.sdk, 'metal-ar', 'q', 'all.metalar'] + airs[i:i + 500], check=True, cwd=tmp)
+        out = os.path.abspath(a.out)
+        subprocess.run(['xcrun', '-sdk', a.sdk, 'metallib', '-o', f'{out}/shaders.metallib', 'all.metalar'], check=True, cwd=tmp)
+        with open(f'{out}/shaders.json', 'w') as f: json.dump(B, f, separators=(',', ':'))
+    print(f'{len(B)} shaders built, {len(bad)} not:', bad[:10])
+
+
+if __name__ == '__main__': main()

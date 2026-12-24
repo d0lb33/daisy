@@ -19,7 +19,7 @@ DAISY translates the Windows executable and selected DLLs to native code ahead o
 | Managed executable, embedded runtime, engine bootstrapper | Identify the actual game binary first | Determine whether that runtime supports an iOS target | Read [Managed](MANAGED.md) and [Unity](UNITY.md) before assuming a native PE route |
 | Launcher, installer, updater or service | Find the installed payload | Use its executable and required data | Record launch arguments, working directory, dependencies, accounts and services |
 
-The PE32+ generator rejects `--shader-library` and ignores the PE32 movie and Steam provisioning options. PE32 ignores the PE32+ `--args`, `--base64` and `--offline` options. `--device-family universal` means iPhone and iPad. It does not produce a combined device and simulator IPA. A game requiring a Windows driver, unsupported online service or unsupported protection may have no usable route. Keep its requirements in the record.
+The PE32+ generator rejects `--shader-library` and ignores the PE32 movie and Steam provisioning options. PE32 ignores the PE32+ `--args`, `--base64`, `--offline` and `--d3d11-shaders` options. `--device-family universal` means iPhone and iPad. It does not produce a combined device and simulator IPA. A game requiring a Windows driver, unsupported online service or unsupported protection may have no usable route. Keep its requirements in the record.
 
 ## 1. Make an isolated working copy
 

@@ -56,16 +56,47 @@ extern const a64_reg app_a64[] __attribute__((weak));   /* tools/daisy64.py writ
 __thread char *a64_va;
 
 /* ---------------------------------------------------------------- images */
+#if TARGET_OS_IOS
+/* An iOS process has about 17 GB of addresses, and memory lands anywhere in them. The images' places are taken before
+   the app does anything else; a place already gone is reported by w64_map_images. */
+#include "vm_free.h"
+#define FREE_FROM 0x100000000ull
+static uint8_t g_taken[256];
+static vmf_map g_free0;   /* what was free when the app was loaded */
+__attribute__((constructor(101))) static void take_images(void) {
+    if (!app_a64) return;
+    vmf_scan(&g_free0, FREE_FROM, 32 << 20, 0);
+    for (int i = 0; app_a64[i].m && i < 256; i++) {
+        vm_address_t dst = (vm_address_t)app_a64[i].m->base;
+        /* VM_FLAGS_FIXED without VM_FLAGS_OVERWRITE fails cleanly if anything already occupies the range. */
+        g_taken[i] = vm_allocate(mach_task_self(), &dst, (vm_size_t)((app_a64[i].m->size + 0x3fff) & ~0x3fffull), VM_FLAGS_FIXED) == KERN_SUCCESS;
+    }
+}
+/* After a failure: which modules had no room, and what is free, to the log and as text for the screen. */
+static void free_report(char *err, size_t cap) {
+    static vmf_map now, both; static char t[4096]; uint64_t need = 0;
+    for (int i = 0; app_a64[i].m && i < 256; i++) {
+        uint64_t n = (app_a64[i].m->size + 0x3fff) & ~0x3fffull; need += (n + 0x2ffffff) & ~0xffffffull;
+        fprintf(stderr, "vm: %s %#llx+%#llx %s\n", app_a64[i].m->name, (unsigned long long)app_a64[i].m->base, n, g_taken[i] ? "free" : "TAKEN");
+        if (g_taken[i]) vm_deallocate(mach_task_self(), (vm_address_t)app_a64[i].m->base, (vm_size_t)n);   /* the program will not run */
+    }
+    vmf_scan(&now, FREE_FROM, 32 << 20, stderr); vmf_both(&both, &g_free0, &now, need);
+    vmf_text(t, sizeof t, &g_free0, "\n"); fprintf(stderr, "vm: addresses end at %#llx; the modules need %llu MB\nvm: free at load:\n%s", now.top, need >> 20, t);
+    vmf_text(t, sizeof t, &now, "\n"); fprintf(stderr, "vm: free now:\n%s", t);
+    size_t k = strlen(err); if (k < cap) k += (size_t)snprintf(err + k, cap - k, "\n\nAddresses end at %#llx. Free for all modules (%llu MB):\n", now.top, need >> 20);
+    if (k < cap) vmf_text(err + k, cap - k, &both, "\n");
+}
+#endif
 int w64_map_images(char *err, size_t errcap) {
     if (!app_a64) return 0;
     for (const a64_reg *r = app_a64; r->m; r++) {
         uint64_t n = (r->m->size + 0x3fff) & ~0x3fffull;
 #if TARGET_OS_IOS
-        /* VM_FLAGS_FIXED without VM_FLAGS_OVERWRITE fails cleanly if anything already occupies the range. */
         vm_address_t dst = (vm_address_t)r->m->base;
-        kern_return_t kr = vm_allocate(mach_task_self(), &dst, (vm_size_t)n, VM_FLAGS_FIXED);
+        kern_return_t kr = r - app_a64 < 256 && g_taken[r - app_a64] ? KERN_SUCCESS : vm_allocate(mach_task_self(), &dst, (vm_size_t)n, VM_FLAGS_FIXED);
         if (kr != KERN_SUCCESS || dst != (vm_address_t)r->m->base) {
             if (err && errcap) snprintf(err, errcap, "%s: address %#llx unavailable (%s)", r->m->name, (unsigned long long)r->m->base, mach_error_string(kr));
+            if (err && errcap) free_report(err, errcap);
             return -1;
         }
         memcpy((void *)dst, r->img, r->m->size);
