@@ -682,6 +682,39 @@ def selftest():
         arm('an upper-case GAME.EXE is seen (glob matched .exe case-sensitively)', 'Rift', 'RIFT.EXE', new=True)
         # the whole program: candidates in the JSON, DAISY_EXE, --list, --check-exe
         me = os.path.abspath(__file__)
+        compat = os.path.join(T, 'Compat')
+        def check_packers(value, ignore_arch='0'):
+            env = dict(os.environ, DAISY_FFLAG_DEBUG_COMPATIBILITY=value, DAISY_FFLAG_DEBUG_IGNORE_ARCH_NAME=ignore_arch)
+            return subprocess.run([sys.executable, '-I', '-B', me, '--packer-stop', compat, 'game.exe'],
+                                  capture_output=True, text=True, env=env, timeout=60, check=True)
+        def dll(name, bits, section):
+            path = os.path.join(compat, name)
+            _fake_pe(path, bits=bits, info={'ProductName': 'Fixture'})
+            with open(path, 'r+b') as f:
+                f.seek(0x40 + 24 + (240 if bits == 64 else 224))
+                f.write(section.ljust(8, b'\0'))
+        mk('Compat/game.exe')
+        dll('legacy.dll', 32, b'.mpress1')
+        p = check_packers('0')
+        say('MPRESS' in p.stdout and not p.stderr, 'normal conversion stops on a compressed DLL', p.stdout[:50])
+        p = check_packers('1')
+        say(not p.stdout and 'NOTE ' in p.stderr and 'legacy.dll' in p.stderr, 'opposite-bitness DLL warning stays off stdout', p.stderr)
+        mk('Compat/game.exe', imports=['LEGACY.dll'])
+        p = check_packers('1')
+        say('MPRESS' in p.stdout, 'a DLL named in the import table still blocks', p.stdout[:50])
+        mk('Compat/game.exe')
+        dll('metadata.dll', 32, b'.arch')
+        p = check_packers('1')
+        say('Denuvo' in p.stdout, 'compatibility mode alone preserves section-name detection', p.stdout[:50])
+        p = check_packers('0', '1')
+        say('MPRESS' in p.stdout, 'the name diagnostic alone keeps the DLL check', p.stdout[:50])
+        p = check_packers('1', '1')
+        say(not p.stdout and 'legacy.dll' in p.stderr, 'both diagnostics work together', p.stderr)
+        dll('same.dll', 64, b'.mpress1')
+        dll('protected.dll', 32, b'.bind')
+        p = check_packers('1', '1')
+        say('SteamStub' in p.stdout and 'same.dll' in p.stderr and p.stderr.count('BLOCKED ') == 2,
+            'both diagnostics preserve unrelated blockers', p.stdout[:50])
         def run(args, exe=None):
             env = {k: v for k, v in os.environ.items() if k != 'DAISY_EXE'}
             if exe is not None: env['DAISY_EXE'] = exe
@@ -823,12 +856,37 @@ if sys.argv[1:2] == ['--packer-stop']:   # <folder> <exe>: why the program (or a
     ex = sys.argv[3] if os.path.isabs(sys.argv[3]) else os.path.join(sys.argv[2], sys.argv[3])
     if not os.path.isfile(ex): sys.exit(0)   # a name in another case: the rewrite finds it and says so itself
     d = os.path.dirname(ex); fs = [ex] + sorted(os.path.join(d, n) for n in os.listdir(d) if n.lower().endswith('.dll')) if os.path.isdir(d) else [ex]
+    experimental = os.environ.get('DAISY_FFLAG_DEBUG_COMPATIBILITY') == '1'
+    if experimental:
+        bits, required = pe(ex), set(imports(ex))
+    blockers = []
     for x in fs:
-        r = packers.identify(x)
-        if any(k == 'unpack' for k, _, _ in r):
-            print(f'{os.path.basename(x)} is still packed with UPX: upx -d could not unpack it (see upx.log)'); sys.exit(0)
-        m = packers.stop_message(x)
-        if m: print(m); sys.exit(0)
+        hits = packers.identify(x)
+        if not hits: continue
+        label = os.path.basename(x)
+        if not experimental and any(k == 'unpack' for k, _, _ in hits):
+            print(f'{label} is still packed with UPX: upx -d could not unpack it (see upx.log)'); sys.exit(0)
+        if experimental:
+            # A neighbouring tool can ship a compressed DLL that cannot load into this process.
+            # Never relax the EXE, a named import, an unknown format or a protection signature.
+            other = pe(x)
+            if (x != ex and bits and other and bits != other and label.lower() not in required
+                    and all(k in ('packer', 'unpack') for k, _, _ in hits)):
+                names = ', '.join(n for _, n, _ in hits)
+                print(f'NOTE Experimental compatibility mode allowed {label!r} ({names}). '
+                      f'This {other}-bit DLL cannot load in the {bits}-bit program.', file=sys.stderr)
+                continue
+        for kind, name, why in hits:
+            if kind == 'unpack':
+                message = f'{label} is still packed with UPX: upx -d could not unpack it (see upx.log)'
+            else:
+                message = packers.MESSAGE[kind].format(f=label, n=name, why=why)
+            if not experimental:
+                print(message); sys.exit(0)
+            blockers.append(' '.join(message.splitlines()))
+    if blockers:
+        for message in blockers: print('BLOCKED ' + message, file=sys.stderr)
+        print(blockers[0] + (f' ({len(blockers)} findings in the conversion log)' if len(blockers) > 1 else ''))
     sys.exit(0)
 if sys.argv[1:2] == ['--packed']:   # the programs and libraries UPX packed (convert.sh unpacks them in a clone with upx -d)
     import packers

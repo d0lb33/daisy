@@ -64,6 +64,7 @@ install_app() {   # install_app <title> <work folder>: the .app in $1.app moves 
     [ -e "$2/full-access" ] && full=1
     [ -n "$FLAGGED_ALLOWED" ] && full=""   # a program the malware check flagged is never given full access
     case "$SRC_PATH" in */steamapps/common/*) [ -z "$FLAGGED_ALLOWED" ] && full=1;; esac
+    [ "$experimental" = 1 ] && full=""
     # the program's own files only: the app also holds DAISY's layers, which name every network library
     # (its data folder on the Windows routes, the package in the app on the Linux route; build leftovers beside them
     # hold DAISY's own layers too)
@@ -131,7 +132,7 @@ with open(sys.argv[1], "wb") as f:
                 && codesign -s - -f --entitlements "$ent" "$APPS/$1.app" \
                 || { echo "FAILED: could not sign the sandboxed shader helper and $1"; exit 1; }
         fi
-        if [ -n "$FLAGGED_ALLOWED" ]; then echo "NOTE It runs in a sandbox: its own files${net:+ and the network}, and files you choose."
+        if [ -n "$FLAGGED_ALLOWED" ] || [ "$experimental" = 1 ]; then echo "NOTE It runs in a sandbox: its own files${net:+ and the network}, and files you choose."
         else echo "NOTE It runs in a sandbox: its own files${net:+ and the network}, and files you choose. If it needs more, mark it for full access in DAISY."; fi
     else
         local se; se=$(codesign -s - -f --deep "$APPS/$1.app" 2>&1) || se=$(codesign -s - -f "$APPS/$1.app" 2>&1) \
@@ -159,6 +160,16 @@ check() {
 [ "$1" = --send-logs ] && { "$PY" -I -B "$R/kit/tools/sendlogs.py" "$2" "$3" "$4"; exit $?; }   # the Send logs button: <version> <notes> <contact>
 [ -e "$1" ] || { echo "FAILED: nothing at $1"; exit 1; }
 check >/dev/null || { echo "FAILED: Apple's developer tools are not installed yet"; exit 1; }
+
+experimental=0
+if [ "$DAISY_FFLAG_DEBUG_COMPATIBILITY" = 1 ]; then
+    experimental=1
+    echo "WARNING Experimental compatibility mode may cause build failures, crashes, graphics errors or damaged saves. Back up your saves first."
+    export DAISY_FULL_ACCESS=0
+fi
+if [ "$DAISY_FFLAG_DEBUG_IGNORE_ARCH_NAME" = 1 ]; then
+    echo "NOTE The scanner will ignore the .arch section name. Other signatures and memory checks still apply."
+fi
 
 echo "STAGE Preparing"; echo "PROGRESS 0"
 # the shared kit copy is brought up to date by one conversion at a time (two at once rsync --delete'd each other's
@@ -739,7 +750,8 @@ if [ -n "$packed" ]; then
 fi
 # other packers and copy protection, named (pe2mac/packers.py): a program DAISY cannot unpack without running it, or
 # one protected against copying, stops here with the tool's name rather than deep in the rewrite with none
-why=$("$PY" -I -B "$K/kit/tools/intake.py" --packer-stop "$f" "$exe" 2>&1)
+# Only stdout is a stop reason. Compatibility notes go to the conversion log on stderr.
+why=$("$PY" -I -B "$K/kit/tools/intake.py" --packer-stop "$f" "$exe") || { echo "FAILED: could not check the program and its libraries"; exit 1; }
 [ -z "$why" ] || { echo "FAILED: $why"; exit 1; }
 echo "PROGRESS 12"
 
@@ -903,18 +915,26 @@ if [ "$bits" = 64 ] && grep -qail 'd3d11\.dll' "$f"/*.[eE][xX][eE] "$f"/*.[dD][l
     printf '#!/bin/sh\nPATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH\nd="${0%%/*}/../Resources/dx"\nPYTHONDONTWRITEBYTECODE=1 exec "$d/py/bin/python3" -I -B "$d/tools/dxone.py" "$@"\n' > "$H11/dxshader"; chmod 755 "$H11/dxshader"    # a program that compiles HLSL while it runs (D3DCompile; OBS builds every effect this way) gets the vkd3d-shader
     # compiler (LGPL-2.1, from the Wine project, unmodified; its licence goes with it)
     if grep -qail 'd3dcompiler' "$f"/*.[eE][xX][eE] "$f"/*.[dD][lL][lL] 2>/dev/null; then
-        cp "$R/bin/hlslc" "$H11/hlslc" && chmod 755 "$H11/hlslc" && cp "$R/bin/hlslc-LICENSE.txt" "$X11/hlslc-LICENSE.txt" \
-            || { echo "FAILED: could not add the HLSL compiler"; exit 1; }
+        if [ "$experimental" = 1 ] && [ ! -f "$R/bin/hlslc" ]; then
+            echo "NOTE Experimental compatibility mode skipped the missing HLSL compiler. Runtime shader compilation may fail."
+        else
+            cp "$R/bin/hlslc" "$H11/hlslc" && chmod 755 "$H11/hlslc" && cp "$R/bin/hlslc-LICENSE.txt" "$X11/hlslc-LICENSE.txt" \
+                || { echo "FAILED: could not add the HLSL compiler"; exit 1; }
+        fi
     fi
 fi
 # Direct3D 12: the app carries Apple's shader converter (conv12 and its library), so a shader the program creates for the
 # first time is converted then (w64/d3d12.h conv12_now) instead of after a learning run and a second conversion
 if [ "$bits" = 64 ] && grep -qail 'd3d12\.dll' "$f"/*.[eE][xX][eE] "$f"/*.[dD][lL][lL] 2>/dev/null; then
     H12="$B/$n.app/Contents/Helpers"; F12="$B/$n.app/Contents/Frameworks"; mkdir -p "$H12" "$F12"
-    cp "$K/kit/sc/bin/conv12" "$H12/conv12" && cp "$K/kit/sc/lib/libmetalirconverter.dylib" "$F12/" \
-        && install_name_tool -add_rpath @executable_path/../Frameworks "$H12/conv12" 2>/dev/null \
-        && codesign -s - -f "$H12/conv12" >/dev/null 2>&1 && codesign -s - -f "$F12/libmetalirconverter.dylib" >/dev/null 2>&1 \
-        || { echo "FAILED: could not add the Direct3D 12 shader converter"; exit 1; }
+    if [ "$experimental" = 1 ] && { [ ! -f "$K/kit/sc/bin/conv12" ] || [ ! -f "$K/kit/sc/lib/libmetalirconverter.dylib" ]; }; then
+        echo "NOTE Experimental compatibility mode skipped the missing Direct3D 12 shader converter. New shaders may fail to render."
+    else
+        cp "$K/kit/sc/bin/conv12" "$H12/conv12" && cp "$K/kit/sc/lib/libmetalirconverter.dylib" "$F12/" \
+            && install_name_tool -add_rpath @executable_path/../Frameworks "$H12/conv12" 2>/dev/null \
+            && codesign -s - -f "$H12/conv12" >/dev/null 2>&1 && codesign -s - -f "$F12/libmetalirconverter.dylib" >/dev/null 2>&1 \
+            || { echo "FAILED: could not add the Direct3D 12 shader converter"; exit 1; }
+    fi
 fi
 # the program's own icon, from the .exe's resources, read now: an archive's or installer's unpacked copy ($W) is
 # removed below, and reading it after that gave every such app DAISY's icon
