@@ -232,7 +232,25 @@ void w64_main_loop(void) { for (;;) @autoreleasepool { CFRunLoopRunInMode(kCFRun
 @implementation W64Del
 - (BOOL)windowShouldClose:(id)s { post(w, 0x10, 0, 0); return NO; }
 - (void)windowDidBecomeKey:(id)n { void w64_bar(w64win *); w64_bar(w); post(w, 0x7fe0, 0, 0); }
-- (void)quitw:(id)s { post(w, 0x10, 0, 0); }
+- (void)quitw:(id)s {
+    if (getenv("PE2_INPUTLOG")) fprintf(stderr, "w64: Mac Quit requested, sending WM_CLOSE\n");
+    post(w, 0x10, 0, 0);
+    /* Explicitly opted-in games may deadlock during engine teardown. Only
+       arm this for the user's Mac Quit action, never a window close or an
+       embedded host. No deadline by default (a save prompt may be open). */
+    const char *value = getenv("W64_QUIT_GRACE_MS");
+    long ms = value ? strtol(value, NULL, 10) : 0;
+    if (w64_plugin_mode || ms < 1000 || ms > 60000 || w->menu || w->owner) return;
+    static int pending;
+    if (pending) return;
+    pending = 1;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        pending = 0;
+        if (NSApp.modalWindow || NSApp.keyWindow.attachedSheet) return;
+        fprintf(stderr, "w64: Mac Quit grace period expired, asking AppKit to terminate\n");
+        [NSApp terminate:nil];
+    });
+}
 - (void)windowDidResignKey:(id)n { memset(g_key, 0, 256); post(w, 6, 0, 0); if (![NSApp isActive]) post(w, 0x1c, 0, 0); }
 - (void)moved {
     NSRect c = [w->win contentRectForFrameRect:w->win.frame];

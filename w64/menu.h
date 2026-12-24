@@ -134,7 +134,37 @@ static NSString *mtitle(const uint16_t *s, NSString **key, NSUInteger *mods) { *
 static NSImage *mimg(gobj *b) { if ((uint64_t)b < 0x10000 || b->kind != 1) return nil; int w = b->w, h = abs(b->h); NSBitmapImageRep *r = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:0 pixelsWide:w pixelsHigh:h bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:w * 4 bitsPerPixel:32]; uint8_t *d = r.bitmapData; for (int i = 0; i < w * h; i++) { uint32_t v = w64_pixel(b, i % w, i / w); d[4*i] = v >> 16; d[4*i+1] = v >> 8; d[4*i+2] = v; d[4*i+3] = v >> 24; } NSImage *im = [[NSImage alloc] initWithSize:NSMakeSize(w, h)]; [im addRepresentation:r]; return im; }
 static void mbuild(W64Menu *n, hm *m, w64win *w, W64Pick *pk) { [n removeAllItems]; for (int k = 0; k < m->n; k++) { hmi *x = &m->i[k]; if (x->ty & 0x800) { [n addItem:[NSMenuItem separatorItem]]; continue; } NSString *key; NSUInteger md; uint16_t tmp[256]; NSString *t = mtitle(x->s, &key, &md); NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:t action:x->sub ? nil : @selector(choose:) keyEquivalent:key]; it.keyEquivalentModifierMask = md; it.target = n; it.tag = x->id; it.enabled = !(x->st & 3); it.state = x->st & 8 ? NSControlStateValueOn : NSControlStateValueOff; if (x->bm) it.image = mimg(x->bm); if (x->sub) { W64Menu *s = [[W64Menu alloc] initWithTitle:t]; s.autoenablesItems = NO; s->m = x->sub; s->w = w; s->pk = pk; s->ix = k; s.delegate = s; it.submenu = s; } [n addItem:it]; } }
 static w64win *g_barw;
-static void showbar(w64win *w) { if (!W(w)) return; while (W(w->owner) && !w->menu) w = w->owner; if (!M(w->menu)) return; g_barw = w; W64Menu *bar = [[W64Menu alloc] initWithTitle:@""]; bar.autoenablesItems = NO; bar->m = w->menu; bar->w = w; bar->pk = 0; mbuild(bar, w->menu, w, 0); NSMenuItem *app = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""]; NSMenu *am = [[NSMenu alloc] initWithTitle:@""]; [am addItemWithTitle:@"Hide" action:@selector(hide:) keyEquivalent:@"h"]; [am addItem:[NSMenuItem separatorItem]]; NSMenuItem *q = [am addItemWithTitle:@"Quit" action:@selector(quitw:) keyEquivalent:@"q"]; q.target = w->win.delegate; app.submenu = am; [bar insertItem:app atIndex:0]; [NSApp setMainMenu:bar]; }
+/* Games often have no HMENU. The Mac app menu still owns Command-Q and
+   Command-H. Never replace an embedding application's menu for a plug-in. */
+static void showbar(w64win *w) {
+    if (!W(w)) return;
+    while (W(w->owner) && !w->menu) w = w->owner;
+    hm *menu = M(w->menu);
+    if (!menu && w64_plugin_mode) return;
+    g_barw = menu ? w : NULL;
+    NSMenu *bar;
+    if (menu) {
+        W64Menu *items = [[W64Menu alloc] initWithTitle:@""];
+        items.autoenablesItems = NO;
+        items->m = menu; items->w = w; items->pk = 0;
+        mbuild(items, menu, w, 0);
+        bar = items;
+    } else {
+        bar = [[NSMenu alloc] initWithTitle:@""];
+    }
+    NSMenuItem *app = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
+    NSMenu *am = [[NSMenu alloc] initWithTitle:@""];
+    [am addItemWithTitle:@"Hide" action:@selector(hide:) keyEquivalent:@"h"];
+    [am addItem:[NSMenuItem separatorItem]];
+    NSString *name = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?:
+                     [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: NSProcessInfo.processInfo.processName;
+    NSMenuItem *q = [am addItemWithTitle:[@"Quit " stringByAppendingString:name] action:@selector(quitw:) keyEquivalent:@"q"];
+    q.target = w->win.delegate;
+    app.submenu = am;
+    [bar insertItem:app atIndex:0];
+    [NSApp setMainMenu:bar];
+    [am release]; [app release]; [bar release];
+}
 static int g_mdirty; static void mdirty(void) { g_mdirty = 1; }
 void w64_menu_idle(void) { if (g_mdirty && W(g_barw)) { g_mdirty = 0; w64win *w = g_barw; dispatch_async(dispatch_get_main_queue(), ^{ if (W(w) && w->menu && [NSApp mainMenu]) { NSMenu *b = [NSApp mainMenu]; hm *m = w->menu; if (b.numberOfItems - 1 != m->n) showbar(w); else for (int k = 0; k < m->n; k++) { NSString *key; NSUInteger md; NSString *t = mtitle(m->i[k].s, &key, &md); NSMenuItem *it = [b itemAtIndex:k + 1]; it.enabled = !(m->i[k].st & 3); if (![it.title isEqual:t]) { it.title = t; it.submenu.title = t; } if (it.submenu) ((W64Menu *)it.submenu)->m = m->i[k].sub; } } }); } }
 static void setmenu(w64win *w, hm *m) { w->menu = m; if (m) m->w = w; on_main(^{ if (w->win && w->win.isKeyWindow) showbar(w); }); }

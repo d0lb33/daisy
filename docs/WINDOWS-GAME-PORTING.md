@@ -193,6 +193,12 @@ Press Command or switch apps to release. Click in the game to resume. With `PE2_
 
 For a Mac game using the w64 WASAPI output layer, quit the app and launch with `open --env W64_AUDIO_STATS=1 "$app"`. Compare startup against a steady scene. The log records buffer capacity and period in frames, then reports every 100 output callbacks for the first 30 seconds of submitted audio and every 500 callbacks thereafter. An underrun counts a callback where DAISY had to insert silence. The longest callback gap can include a deliberate pause. The guest counters report whole silent writes and adjacent identical non-silent writes of the same length, measured before DAISY applies volume. A repeated checksum can also reflect intentional repetition. Short glitches within a write and repeats that span multiple writes may go undetected. Compare the counters against the time of the symptom. This option logs counts and timing only, never audio, and leaves playback settings unchanged.
 
+### Test quitting a Mac game
+
+In a standalone w64 game, press Command-Q and check that the process exits. Even games without a Windows menu have a Mac application menu. With `PE2_INPUTLOG=1`, look for `Mac Quit requested` to confirm the runtime sent `WM_CLOSE`.
+
+If the game consistently hangs during shutdown, back up saves first. For games without a Windows menu or owner window, set `W64_QUIT_GRACE_MS=5000` to ask AppKit to terminate after five seconds. The optional timeout accepts 1000 to 60000 milliseconds and is disabled by default. It applies only to the Mac Quit command. The red close button still requests a normal window close. Native modal dialogs and sheets can prevent the fallback. Save before quitting because the timeout can interrupt an in-game prompt or save.
+
 ## 3. Freeze the module list and capture shaders
 
 Start with automatic discovery on a disposable copy. Compare actual loader messages against the static import list. Libraries loaded by name later, including codecs, audio middleware and older DirectX helpers, can be missed. Use same-architecture redistributables from the title or their supported installer. Recursively check their imports. Keep data files and DLLs together. Decide which modules DAISY provides natively.
