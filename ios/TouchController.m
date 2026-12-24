@@ -1321,7 +1321,10 @@ static const CGFloat smallest = .6, largest = 1.6;
 }
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *target = [super hitTest:point withEvent:event];
-    if (_editing) return !_shade || _shade.hidden ? nil : [target isDescendantOfView:_editor] ? target : self;
+    if (_editing) {                  // the panel lies under the controls, which are dragged over it, but its buttons come first
+        if (!_shade || _shade.hidden) return nil;
+        return [_editor hitTest:[self convertPoint:point toView:_editor] withEvent:event] ?: self;
+    }
     if (!self.userInteractionEnabled || self.hidden) return nil;
     BOOL ours = target == self || [target isDescendantOfView:_controls];
     if (target && !ours) return target;

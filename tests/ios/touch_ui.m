@@ -58,6 +58,22 @@ static void end(DaisyTouchPad *hud, DaisyKey *key, SamplePoint *touch) {
 }
 #define near(a,b) (hypot((a).x-(b).x,(a).y-(b).y) < 1)
 
+// The editor's button with this title, found where a finger would touch it.
+static void press(DaisyTouchPad *hud, NSString *title) {
+    UIView *panel = [hud valueForKey:@"_editor"];
+    [panel layoutIfNeeded];
+    UIButton *hit = nil;
+    for (CGFloat y=2; y<panel.bounds.size.height; y+=6) for (CGFloat x=2; x<panel.bounds.size.width; x+=6) {
+        UIButton *b = (UIButton *)[hud hitTest:[panel convertPoint:CGPointMake(x,y) toView:hud] withEvent:nil];
+        if ([b isKindOfClass:UIButton.class] && [b.configuration.title isEqual:title]) hit = b;
+    }
+    assert(hit && hit.enabled);
+    NSArray *actions = [hit actionsForTarget:hud forControlEvent:UIControlEventTouchUpInside];
+    assert(actions.count == 1);
+    SEL action = NSSelectorFromString(actions.firstObject);
+    ((void (*)(id,SEL))[hud methodForSelector:action])(hud,action);
+}
+
 // Floating sticks, forgiving buttons, the mode that shows only what is pressed, and the layout editor. 951 x 669.
 static void checkPad(DaisyTouchPad *hud) {
     NSArray<DaisyKey *> *keys = [[hud valueForKey:@"_controls"] subviews];
@@ -136,11 +152,16 @@ static void checkPad(DaisyTouchPad *hud) {
     }
     [hud drag:CGPointMake(5000,5000)];
     for (int i=AKey; i<=YKey; i++) assert(CGRectContainsRect(hud.bounds,keys[i].frame));
+    // Its buttons take taps, though the controls are drawn above it
+    for (UIControl *part in @[[hud valueForKey:@"_editorSize"],[hud valueForKey:@"_editorHide"]]) {
+        [[hud valueForKey:@"_editor"] layoutIfNeeded];
+        assert([[hud hitTest:[part convertPoint:CGPointMake(CGRectGetMidX(part.bounds),CGRectGetMidY(part.bounds)) toView:hud] withEvent:nil] isDescendantOfView:part]);
+    }
     // The panel leaves a control that was dropped behind it, which could not be picked up again
     UIView *panel = [hud valueForKey:@"_editor"];
     [hud grab:left.center]; [hud drag:panel.center]; [hud dropped];
     assert(!CGRectIntersectsRect(panel.frame,left.frame) && CGRectContainsRect(hud.bounds,panel.frame));
-    [hud cancelEditing];
+    press(hud,@"Cancel");
     assert(!daisy_covered());
     for (int i=0; i<Count; i++) assert(near(keys[i].center,was[i]));
     // Done keeps it: a moved and larger stick, a hidden button, in a new pad too
@@ -149,9 +170,9 @@ static void checkPad(DaisyTouchPad *hud) {
     UISlider *size = [hud valueForKey:@"_editorSize"];
     CGFloat width = left.bounds.size.width;
     size.value = 1.5; [hud resized];
-    [hud grab:keys[Back].center]; [hud hidePiece];
+    [hud grab:keys[Back].center]; press(hud,@"Hide");
     assert(!keys[Back].hidden && keys[Back].alpha < .5);                // still there to bring back
-    [hud finishEditing];
+    press(hud,@"Done");
     DaisyTouchPad *again = [[DaisyTouchPad alloc] initWithFrame:hud.bounds];
     [again activate]; [again layoutIfNeeded];
     for (DaisyTouchPad *pad in @[hud,again]) {
@@ -162,7 +183,7 @@ static void checkPad(DaisyTouchPad *hud) {
     // A narrow screen has a layout of its own
     again.frame = CGRectMake(0,0,390,844); [again layoutIfNeeded];
     assert(![[[again valueForKey:@"_controls"] subviews][Back] isHidden]);
-    [hud startEditing]; [hud resetLayout]; [hud finishEditing];
+    [hud startEditing]; press(hud,@"Reset"); press(hud,@"Done");
     for (int i=0; i<Count; i++) assert(near(keys[i].center,was[i]) && !keys[i].hidden);
     assert(![NSUserDefaults.standardUserDefaults objectForKey:@"DaisyPadLayout"]);
 }
