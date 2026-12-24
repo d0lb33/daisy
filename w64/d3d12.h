@@ -137,11 +137,31 @@ M(ID3D12Device, CreateSharedHandle, uint32_t, t12 *t, void *o, void *a, uint32_t
 M(ID3D12Device, OpenSharedHandle, uint32_t, t12 *t, void *h, const void *iid, void **o) { *o = 0; return E_FAIL; }
 M(ID3D12Device, CheckFeatureSupport, uint32_t, t12 *t, uint32_t f, uint32_t *d, uint32_t n) {
     if (g12trace) fprintf(stderr, "d3d12: feature %u (%u bytes)\n", f, n);
+    /* Win64 sizeof(D3D12_FEATURE_DATA_*) by D3D12_FEATURE. A zero is unsupported.
+       In particular, FEATURE_LEVELS has an aligned pointer and trailing padding. */
+    static const uint8_t sizes[] = {
+        [0]=60, [1]=16, [2]=24, [3]=12, [4]=16, [5]=8, [6]=8, [7]=4, [8]=24,
+        [12]=4, [16]=20, [18]=8, [19]=4, [20]=12, [21]=20, [22]=4, [23]=12,
+        [24]=8, [25]=8, [27]=12, [28]=8, [30]=20, [32]=8, [36]=4, [37]=24,
+        [39]=8, [40]=4, [41]=12, [42]=24, [43]=12, [44]=8, [45]=8, [46]=8,
+        [47]=4, [48]=40, [49]=8, [50]=4, [51]=32, [52]=4, [53]=16, [54]=4,
+        [55]=24, [56]=4, [57]=4, [59]=16
+    };
+    if (!d || f >= sizeof sizes || !sizes[f] || n != sizes[f]) return E_INVALIDARG;
     switch (f) {
-    case 0: { uint32_t v[15] = {0, 1, 0, 0, 3, 1, 1, 0, 0, 40, 0, 0, 0, 1, 2}; memcpy(d, v, n < 60 ? n : 60); return 0; }
+    case 0: { uint32_t v[15] = {0, 1, 0, 0, 3, 1, 1, 0, 0, 40, 0, 0, 0, 1, 2}; memcpy(d, v, sizeof v); return 0; }
     case 1: d[1] = 0; d[2] = 0; d[3] = 0; return 0;
-    case 16: d[1] = 0; d[2] = 0; d[3] = 0; if (n >= 20) d[4] = 0; return 0;
-    case 2: { uint32_t c = d[0], m = 0; const uint32_t *l = *(uint32_t **)(d + 2); for (uint32_t i = 0; i < c; i++) if (l[i] <= 0xc100 && l[i] > m) m = l[i]; d[4] = m; return m ? 0 : E_INVALIDARG; }
+    case 16: d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; return 0;
+    case 2: {
+        const uint32_t *levels;
+        memcpy(&levels, d + 2, sizeof levels);
+        if (!d[0] || !levels) return E_INVALIDARG;
+        uint32_t best = 0;
+        for (uint32_t i = 0; i < d[0]; i++)
+            if (levels[i] <= 0xc100 && levels[i] > best) best = levels[i];
+        d[4] = best;
+        return best ? 0 : E_INVALIDARG;
+    }
     case 3: { fmtinfo q = fi(d[0], 0), z = fi(d[0], 1); if (q.pf == MTLPixelFormatInvalid && z.pf == MTLPixelFormatInvalid && d[0] != 0) { d[1] = d[2] = 0; return E_FAIL; } d[1] = q.blk == 4 ? 0x00c3c7f0 & 0x7f0 : 0xfffff7ff; d[2] = q.blk == 4 ? 0 : 0x3ff; if (z.pf == q.pf || !z.pf) ; if (d[0] == 0) d[1] = 1; return 0; }
     case 4: d[3] = [g_dev supportsTextureSampleCount:d[1]] ? 1 : 0; return 0;
     case 5: ((uint8_t *)d)[4] = d[0] == 44 || d[0] == 45 || d[0] == 19 || d[0] == 20 ? 2 : 1; return 0;
@@ -152,8 +172,11 @@ M(ID3D12Device, CheckFeatureSupport, uint32_t, t12 *t, uint32_t f, uint32_t *d, 
     case 19: d[0] = 0; return 0;
     case 20: d[2] = 1; return 0;
     case 37: memset(d, 0, n); d[2] = 1; d[3] = 1; return 0; /* options 9: 64-bit atomics */
-    case 31: case 10: case 33: case 34: case 35: memset(d, 0, n); return E_INVALIDARG;
-    default: if (f < 60) { memset(d, 0, n); return 0; } return E_INVALIDARG; } }
+    /* Keep the input fields intact when reporting no optional capabilities. */
+    case 24: d[1] = 0; return 0; /* serialization */
+    case 51: d[7] = 0; return 0; /* placed resource support */
+    case 55: case 59: memset(d + 2, 0, n - 8); return 0; /* texture layout, fence barriers */
+    default: memset(d, 0, n); return 0; } }
 /* ---- resources */
 #define RD32(d, o) (*(const uint32_t *)((const uint8_t *)(d) + (o)))
 #define RD64(d, o) (*(const uint64_t *)((const uint8_t *)(d) + (o)))
