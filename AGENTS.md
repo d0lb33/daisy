@@ -10,7 +10,7 @@ A successful port should be reproducible from a clean checkout, a private game d
 
 - Read [the porting guide](docs/WINDOWS-GAME-PORTING.md) for intake, sandboxed Mac testing, conversion, signing and troubleshooting. Copy [the port record](docs/PORT-RECORD.md) into the private workspace for each title.
 - Read [the platform notes](docs/IOS.md) for architecture, supported APIs, ownership verification, touch controls and logs.
-- Check `git status -sb` and `git remote -v`. The destination for this integration is `d0lb33/daisy`, branch `ipados`. In the original workspace `fork` points there, `origin` points to nullmoth and `ipad` points to orisson003. Verify the destination before publishing. Keep upstream contributions separate and only submit them when requested.
+- Check `git status -sb` and `git remote -v`. The destination for this integration is `d0lb33/daisy`, branch `main`. In the original workspace `fork` points there, `origin` points to nullmoth and `ipad` points to orisson003. Verify the destination before publishing. Keep upstream contributions separate and only submit them when requested.
 - Keep this file authoritative. `CLAUDE.md` is a relative symlink to `AGENTS.md`.
 
 ## Where to change behavior

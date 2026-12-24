@@ -1,0 +1,11 @@
+Simpsons.exe
+--auto
+--name
+SimpsonsHitAndRun
+--display-name
+Hit & Run
+--device-family
+universal
+--external-data
+--touch-input
+dinput

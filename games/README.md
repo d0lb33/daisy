@@ -1,11 +1,19 @@
 # Games
 
-Recommended settings for games that have run on an iPhone or iPad with this fork. There are no game files here: bring your own copy, installed on Windows or in Wine, and build on a Mac with Xcode.
+Build presets and test results for this fork. Each entry identifies where it ran. Bring your own installed game files and build on a Mac with Xcode.
 
 | Game | Settings | On a device | Known limits |
 |---|---|---|---|
 | L.A. Noire (32-bit, Direct3D 9) | [la-noire.args](la-noire.args) | Plays on iPhone, 20 to 30 fps. That build used a modified copy with a hand-picked DLL list; **these settings, for an unmodified Steam copy, are untested** | Slows down in busy streets |
 | Lawn Mowing Simulator (64-bit, Unity 2021.1 IL2CPP, Direct3D 11) | [lawn-mowing-simulator.args](lawn-mowing-simulator.args) | Menus and touch controller run on iPhone. **Levels are not confirmed on a device**: the first tries ran out of memory; the fix loads Free Mow on a Mac | Needs about 3 GB of memory (estimate). Career asks for a company name: use the keyboard button beside the gear |
+
+### Simulator testing
+
+| Game | Settings | Verified | Still to test |
+|---|---|---|---|
+| The Simpsons: Hit & Run (32-bit, Direct3D 8) | [simpsons-hit-and-run.args](simpsons-hit-and-run.args) | ARM64 Mac and iPhone Duo simulator reached the first outdoor objective. The virtual DirectInput pad selected New Game, dismissed the tutorial, moved and jumped. | Physical iPhone and iPad, paired controller, driving and later missions |
+
+The PC tutorial still displays keyboard prompts. On the tested controller layout, use **A** to confirm, the **left stick** to move and **Y** to jump. Tap the keyboard icon for keys such as F1. See the [DirectInput settings](../docs/IOS.md#touch-controller).
 
 ## Build one
 
@@ -33,10 +41,22 @@ The last step needs the `learn` folder of a run on the Mac. Lawn Mowing Simulato
 
 The [porting guide](../docs/WINDOWS-GAME-PORTING.md) covers installing a game to a folder, signing and problems.
 
+### The Simpsons: Hit & Run
+
+Start with a private copy of a working PC installation containing `Simpsons.exe`. Follow the [Direct3D 8 staging instructions](../docs/WINDOWS-GAME-PORTING.md#direct3d-8-on-pe32) to supply the x86 d3d8to9 bridge and its Visual C++ dependencies. This game also needed the x86 `d3dx9_43.dll` and `D3DCompiler_43.dll` for shaders. Verify the installation on Mac first. The initial disc executable stopped during startup in our test. Another PC executable reached gameplay.
+
+```sh
+"$py" -I -B tools/build_ios.py "/path/to/staged-game" work/HitAndRun @games/simpsons-hit-and-run.args \
+  --d3d8to9 "/path/to/x86/d3d8.dll" --shader-recipes "/path/to/learn/d3d9" \
+  --sdk iphoneos --game-zip work/HitAndRun-files.zip --ipa work/HitAndRun.ipa
+```
+
+Use the recipes captured during Mac play. Keep game files and recipes private. For a simulator build use `--sdk iphonesimulator --build` in a separate output directory and omit `--ipa` and `--game-zip`.
+
 ## Add or update a game
 
 1. Copy an `.args` file: one argument per line, starting with the EXE and then its DLLs or `--auto`. No comments, no blank lines and no paths from your own computer.
-2. Add a row above. Say what ran, on what, and what does not work yet. List a game once it has run on a device, and mark any part of its settings that was not what ran.
+2. Add a row above. Say what ran, on what, and what does not work yet. Keep simulator results in their own section until a physical device has been tested. Identify any settings that differ from the tested build.
 3. Run `python3 -B -m unittest discover -s tests/ios -p test_games.py`.
 
 Never add game files, IPAs, shaders, recipes, logs or saves, and list only DLLs that come with the unmodified game.
