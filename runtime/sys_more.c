@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include "ZipFS.h"
 
 extern uint32_t pe2_exe_base;
 static void wput(const char *s, uint32_t out, uint32_t cap, uint32_t *n) { uint32_t k = u2w(s, P(out), cap); if (n) *n = k; }
@@ -755,7 +756,7 @@ NATIVE(kernel32, CreateFileMappingW, 6) {
         /* Windows grows a file to a writable mapping's size; mapped pages past a file's end fault here (SIGBUS) */
         else if (sz > (uint64_t)s.st_size && ((a[2] & 0xff) == 4 || (a[2] & 0xff) == 0x40) && ftruncate(fd, (off_t)sz)) { set_last_error(5); return 0; } }
     if (!sz || sz > 0x40000000) { set_last_error(sz ? 8 : 1006); return 0; }
-    fmap *m = calloc(1, sizeof *m); m->fd = fd >= 0 ? dup(fd) : -1; m->size = (uint32_t)sz; m->prot = prot; return h_new(H_MAPPING, m);
+    fmap *m = calloc(1, sizeof *m); m->fd = fd >= 0 ? daisy_zip_map(fd) : -1; if (fd >= 0 && m->fd < 0) { host_errno_to_win(); free(m); return 0; } m->size = (uint32_t)sz; m->prot = prot; return h_new(H_MAPPING, m);
 }
 NATIVE(kernel32, CreateFileMappingA, 6) { return n_kernel32_CreateFileMappingW(a); }
 #include <sys/mman.h>

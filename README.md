@@ -47,13 +47,13 @@ flowchart LR
     A["Windows game<br>.exe and .dll"] --> B["Translate on a Mac<br>x86 to ARM64"]
     B --> C["Link with Transplant's<br>Windows runtime"]
     C --> D["Native app<br>iPhone, iPad, Mac"]
-    E["Game files<br>zip or folder"] -. "imported once" .-> D
+    E["Game files<br>zip or folder"] -. "played from the zip,<br>or installed once" .-> D
 ```
 
 1. **Translate.** Every instruction is translated ahead of time, on the Mac. Nothing is translated while you play, which is why it needs neither JIT nor a debugger on iOS.
 2. **Replace Windows.** Transplant supplies its own versions of the Windows functions the game calls: windows, files, threads, graphics, sound and input.
 3. **Package.** You get an Xcode project, or an unsigned IPA to sign yourself.
-4. **Import once.** The app can leave the game's files out. You import them on first launch, and later builds are only the program itself: about 130 MB instead of 14 GB for L.A. Noire.
+4. **Add the files once.** The app can leave the game's files out. Its launcher plays them straight from a zip, on the device or a USB drive, or installs them. Later builds are only the program itself: about 130 MB instead of 14 GB for L.A. Noire.
 
 ## What's supported
 
@@ -124,7 +124,7 @@ DAISY is a broad project: it turns Windows, Linux, Java and old Mac software int
 
 **What Transplant adds**
 
-- **An iOS and iPadOS platform:** app hosts, touch input, Metal output, sound, file import, mods, settings and crash reports.
+- **An iOS and iPadOS platform:** app hosts, touch input, Metal output, sound, a launcher, playing from a compressed zip or an external drive, mods, settings and crash reports.
 - **A faster ARM64 engine.** The game's registers stay in the processor's registers, and its calls become real calls. In similar scenes on an iPhone, L.A. Noire's busy streets went from 12–25 to 28–30 fps, and Lawn Mowing Simulator from about 28 to 53–60 fps at 720p. [How it works](docs/ARM64.md).
 - **Repeatable ports.** One command builds a game from a short settings file, and a change to the runtime can rebuild a 64-bit game without translating it again.
 

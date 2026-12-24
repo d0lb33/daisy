@@ -593,6 +593,7 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     UIView *_controls;
     UIButton *_gear, *_type;
     DaisyKeyboard *_keyboard;
+    __weak UIViewController *_over;  // what the settings sheet covers
     CGPoint _touched;                // the last touch that went to the game, and when
     double _touchedTime;
     BOOL _offered;                   // the keyboard opened by itself, for a text field
@@ -1028,15 +1029,16 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     [UIView animateWithDuration:[note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue] animations:^{ view.bounds = bounds; }];
 }
 
-- (void)menu {
+- (void)menu { [self settingsOver:self.window.rootViewController]; }
+- (void)settingsOver:(UIViewController *)root {
     [_keyboard resignFirstResponder];
-    UIViewController *root = self.window.rootViewController;
     if (!root || root.presentedViewController) return;
     [self reset];
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [self changed];
     _open = YES;
     [self cover:YES];
+    _over = root;
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[self settings]];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
     nav.preferredContentSize = CGSizeMake(480,560);
@@ -1057,7 +1059,7 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     raise();
 }
 - (void)closeSettings {
-    [self.window.rootViewController dismissViewControllerAnimated:YES completion:^{ [self settingsClosed]; }];
+    [_over dismissViewControllerAnimated:YES completion:^{ [self settingsClosed]; }];
 }
 - (void)presentationControllerDidDismiss:(UIPresentationController *)controller { [self settingsClosed]; }
 - (void)settingsClosed {
@@ -1137,6 +1139,10 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
 }
 @end
 
+static __weak DaisyTouchPad *installed;
 void daisy_touch_install(UIWindow *window) {
-    [window addSubview:[[DaisyTouchPad alloc] initWithFrame:window.bounds]];
+    DaisyTouchPad *pad = [[DaisyTouchPad alloc] initWithFrame:window.bounds];
+    [window addSubview:pad];
+    installed = pad;
 }
+void daisy_touch_settings(UIViewController *over) { [installed settingsOver:over]; }

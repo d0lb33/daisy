@@ -3,7 +3,7 @@
  * Lifecycle:
  *  1. Initializes the 4 GB ARM64 guest window (pe2_arm64_init_window) on startup.
  *  2. Brings Application Support/<AppName>/data up to date with the bundled `data/` (ios/seed_data.m), or, for an app
- *     built with --external-data, asks once for a zip or folder of game files (ios/ImportUI.m).
+ *     built with --external-data, has it from the game zip or folder the player chose. ios/Launcher.m comes first.
  *  3. Starts optional Steam verification / Keychain offline profile (pe2_ios_steam_begin).
  *  4. Runs the lifted 32-bit Windows executable on a dedicated guest thread while UIKit owns the main thread.
  *  5. Catches ExitProcess / TerminateProcess gracefully via pe2_host_exit so the app displays status & Relaunch.
@@ -19,7 +19,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import "daisy_ios.h"
 #import "seed_data.h"
-#import "ImportUI.h"
+#import "Launcher.h"
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdlib.h>
@@ -250,7 +250,7 @@ static void *guestThreadMain(void *arg) {
     self.running = YES;
     self.rootVC.relaunchButton.hidden = YES;
     __weak typeof(self) weakSelf = self;
-    daisy_with_game_files(self.rootVC, gameRoot(), ^{ [weakSelf launchGuest]; });
+    daisy_launch(self.rootVC, gameRoot(), ^{ [weakSelf launchGuest]; });
 }
 
 - (void)launchGuest {

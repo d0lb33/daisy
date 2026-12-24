@@ -1,9 +1,11 @@
-/* Imports a game's files from a zip or folder and checks them against the app's manifest. Foundation and zlib only, so
- * tests/ios/test_import.py runs it on the Mac.
+/* Imports a game's files from a zip or folder and checks them against the app's manifest. Foundation, zlib and libcompression
+ * only, so tests/ios/test_import.py runs it on the Mac.
  *
  * <root>/.daisy-import.plist  path -> [sha256, size, mtime s, mtime ns] as installed. An entry whose attributes no longer
  *                             match the file marks one the program has written to; it is kept, as ios/seed_data.m does. */
 #import "game_import.h"
+#import "zip_stream.h"
+#import "zip_blocks.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <copyfile.h>
 #include <errno.h>
@@ -13,7 +15,9 @@
 #include <unistd.h>
 #include <zlib.h>
 
-enum { IO_CHUNK = 1 << 20 };
+enum { IO_CHUNK = 1 << 20, IN_BLOCKS = 0xda15, TWICE };      /* zip methods of our own: ios/zip_blocks.h, and that deflated */
+static BOOL blocksName(NSString *name) { return [name.lowercaseString hasSuffix:@DAISY_BLOCKS_SUFFIX]; }
+static NSString *withoutSuffix(NSString *name) { return [name substringToIndex:name.length - (sizeof DAISY_BLOCKS_SUFFIX - 1)]; }
 
 static NSError *fail(NSInteger code, NSString *format, ...) NS_FORMAT_FUNCTION(2, 3);
 static NSError *fail(NSInteger code, NSString *format, ...) {
@@ -112,7 +116,7 @@ static NSDictionary<NSString *, NSData *> *readDirectory(int fd, BOOL strict, NS
         if (stop - p < 46 || u32(p) != 0x02014b50) { *error = bad; return nil; }
         size_t nl = u16(p + 28), xl = u16(p + 30), cl = u16(p + 32);
         if ((size_t)(stop - p) < 46 + nl + xl + cl) { *error = bad; return nil; }
-        zentry z = {.offset = u32(p + 42), .packed = u32(p + 20), .size = u32(p + 24), .method = u16(p + 10), .flags = u16(p + 8)};
+        zentry z = {.offset = u32(p + 42), .packed = u32(p + 20), .size = u32(p + 24), .method = u16(p + 10), .flags = u16(p + 8), .crc = u32(p + 16)};
         for (const uint8_t *x = p + 46 + nl, *xe = x + xl; xe - x >= 4;) {
             size_t n = u16(x + 2);
             const uint8_t *v = x + 4, *ve = v + n;
@@ -129,7 +133,6 @@ static NSDictionary<NSString *, NSData *> *readDirectory(int fd, BOOL strict, NS
                 CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingDOSLatinUS)];
         if (strict) {
             z.strict = YES;
-            z.crc = u32(p+16);
             name = keyFor(name);
             BOOL dir = [name hasSuffix:@"/"];
             NSString *path = dir ? [name substringToIndex:name.length-1] : name;
@@ -146,17 +149,69 @@ static NSDictionary<NSString *, NSData *> *readDirectory(int fd, BOOL strict, NS
             budget -= z.size;
             packedBudget -= z.packed;
         }
+        if (!strict && blocksName(name)) {
+            z.method = z.method ? TWICE : IN_BLOCKS;
+            name = withoutSuffix(name);
+        }
         if (name.length && ![name hasSuffix:@"/"]) out[keyFor(name)] = [NSData dataWithBytes:&z length:sizeof z];
         p += 46 + nl + xl + cl;
     }
     return out;
 }
 
+/* Where a stored entry's bytes start, 0 if they are not all there. */
+static uint64_t startOf(int fd, const zentry *z) {
+    uint8_t h[30];
+    struct stat st;
+    if (z->flags & 1 || fstat(fd, &st) || !readAt(fd, h, 30, z->offset) || u32(h) != 0x04034b50) return 0;
+    uint64_t off = z->offset + 30 + u16(h + 26) + u16(h + 28);
+    return off <= (uint64_t)st.st_size && z->packed <= (uint64_t)st.st_size - off ? off : 0;
+}
+/* A file in blocks, `size` bytes from `off` on, described as ios/zip_stream.h has it. nil when it is damaged. */
+static NSData *blocksOf(int fd, uint64_t off, uint64_t size, daisy_blocks *head) {
+    if (size < sizeof *head || !readAt(fd, head, sizeof *head, off) || !daisy_blocks_valid(head, NULL, size)) return nil;
+    size_t starts = ((size_t)head->count + 1) * sizeof(uint64_t), table = head->count * sizeof(daisy_block);
+    NSMutableData *d = [NSMutableData dataWithLength:sizeof(daisy_zip_part) + starts + table];
+    if (!d) return nil;
+    daisy_zip_part *part = d.mutableBytes;
+    *part = (daisy_zip_part){.size = head->size, .crc = head->crc, .count = head->count};
+    uint64_t *start = (uint64_t *)(part + 1);
+    daisy_block *b = (daisy_block *)(start + head->count + 1);
+    if (!readAt(fd, b, table, off + sizeof *head) || !daisy_blocks_valid(head, b, size)) return nil;
+    start[0] = off + sizeof *head + table;
+    for (uint32_t i = 0; i < head->count; i++) start[i + 1] = start[i] + b[i].packed;
+    return d;
+}
+
 typedef BOOL (^Sink)(const void *bytes, size_t n);   /* NO stops the read */
+
+static NSString *readBlocks(int fd, uint64_t off, uint64_t size, Sink sink) {
+    daisy_blocks head;
+    NSData *d = blocksOf(fd, off, size, &head);
+    daisy_block_room *room = daisy_block_room_new();
+    NSMutableData *out = [NSMutableData dataWithLength:DAISY_BLOCK];
+    if (!room || !out) { daisy_block_room_free(room); return @"could not be unpacked"; }
+    const uint64_t *start = (const uint64_t *)((const daisy_zip_part *)d.bytes + 1);
+    const daisy_block *b = (const daisy_block *)(start + head.count + 1);
+    NSString *why = d ? nil : @"is damaged in the zip";
+    for (uint32_t i = 0; !why && i < head.count; i++) {
+        size_t n = (size_t)MIN((uint64_t)DAISY_BLOCK, head.size - (uint64_t)i * DAISY_BLOCK);
+        if (!readAt(fd, daisy_block_packed(room), b[i].packed, start[i]) ||
+            !daisy_block_unpack(room, &b[i], daisy_block_packed(room), out.mutableBytes, n)) why = @"is damaged in the zip";
+        else if (!sink(out.bytes, n)) break;
+    }
+    daisy_block_room_free(room);
+    return why;
+}
 
 /* nil on success, else why the entry could not be read. The sink reports its own failures. */
 static NSString *readEntry(int fd, const zentry *z, Sink sink) {
     if (z->flags & 1) return @"is password-protected";
+    if (z->method == TWICE) return @"was zipped again. Use the game zip as it was made";
+    if (z->method == IN_BLOCKS) {
+        uint64_t off = startOf(fd, z);
+        return off ? readBlocks(fd, off, z->packed, sink) : @"is damaged in the zip";
+    }
     if (z->method != 0 && z->method != 8) return @"uses a compression method other than Deflate";
     uint8_t h[30];
     if (!readAt(fd, h, 30, z->offset) || u32(h) != 0x04034b50) return @"is damaged in the zip";
@@ -234,6 +289,8 @@ static NSString *readPlain(int fd, Sink sink) {
     NSURL *_root, *_data, *_recordURL;
     NSMutableDictionary<NSString *, NSArray *> *_record;
     CFAbsoluteTime _saved;
+    NSDictionary<NSString *, NSData *> *_parts;         /* what the mounted zip can keep */
+    NSData *_ending;                                    /* tells the mounted zip from another: size and last 64 KB */
 }
 
 - (instancetype)initWithManifest:(NSURL *)manifest root:(NSURL *)root {
@@ -248,6 +305,68 @@ static NSString *readPlain(int fd, Sink sink) {
     _recordURL = [root URLByAppendingPathComponent:@".daisy-import.plist"];
     _record = [NSMutableDictionary dictionaryWithContentsOfURL:_recordURL] ?: [NSMutableDictionary dictionary];
     return self;
+}
+
+/* The files that can stay in the zip: large, stored as they are or in blocks, not code, and of the expected size. */
+- (NSDictionary *)partsIn:(int)zip entries:(NSDictionary *)entries prefix:(NSString *)prefix {
+    NSMutableDictionary *parts = [NSMutableDictionary dictionary];
+    for (NSDictionary *f in _files) @autoreleasepool {
+        if ([f[@"code"] boolValue] || [f[@"size"] unsignedLongLongValue] <= DAISY_STREAM_ABOVE) continue;
+        NSString *key = keyFor(f[@"path"]);
+        const zentry *z = [entries[[prefix stringByAppendingString:key]] bytes];
+        uint64_t size = [f[@"size"] unsignedLongLongValue];
+        if (z && z->method == IN_BLOCKS) {
+            daisy_blocks head;
+            uint64_t off = startOf(zip, z);
+            NSData *d = off ? blocksOf(zip, off, z->packed, &head) : nil;
+            NSMutableString *sha = [NSMutableString string];
+            for (size_t i = 0; d && i < sizeof head.sha256; i++) [sha appendFormat:@"%02x", head.sha256[i]];
+            if (d && head.size == size && [sha isEqual:f[@"sha256"]]) parts[key] = d;
+        } else if (z && !z->method && z->packed == z->size && z->size == size) {
+            daisy_zip_part part = {.offset = startOf(zip, z), .size = z->size, .crc = z->crc};
+            if (part.offset) parts[key] = [NSData dataWithBytes:&part length:sizeof part];
+        }
+    }
+    return parts;
+}
+static NSData *endingOf(int zip) {
+    struct stat st;
+    if (fstat(zip, &st) || !S_ISREG(st.st_mode)) return nil;
+    uint64_t size = (uint64_t)st.st_size, tail = MIN(size, 65536u);
+    NSMutableData *d = [NSMutableData dataWithBytes:&size length:sizeof size];
+    d.length += (NSUInteger)tail;
+    return readAt(zip, (uint8_t *)d.mutableBytes + sizeof size, (size_t)tail, size - tail) ? d : nil;
+}
+- (BOOL)reconnect:(NSURL *)source {
+    int zip = open(source.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+    if (zip < 0) return NO;
+    if (!_ending || ![endingOf(zip) isEqual:_ending]) { close(zip); return NO; }
+    daisy_zip_remount(zip);
+    return YES;
+}
+- (BOOL)mount:(NSURL *)source error:(NSError **)outError {
+    __autoreleasing NSError *ignored = nil;
+    NSError *__autoreleasing *error = outError ?: &ignored;
+    int zip = open(source.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+    if (zip < 0) { *error = fail(3, @"Could not open %@: %s", source.lastPathComponent, strerror(errno)); return NO; }
+    NSDictionary *entries = readDirectory(zip, NO, error);
+    if (!entries) { close(zip); return NO; }
+    NSMutableSet *wanted = [NSMutableSet set];
+    for (NSDictionary *f in _files) [wanted addObject:keyFor(f[@"path"])];
+    NSString *prefix = prefixIn(entries.allKeys, wanted);
+    if (!prefix) { close(zip); *error = fail(4, @"%@ does not contain this game's files.", source.lastPathComponent); return NO; }
+    _parts = [self partsIn:zip entries:entries prefix:prefix];
+    _streamedBytes = 0;
+    for (NSData *d in _parts.allValues) _streamedBytes += ((const daisy_zip_part *)d.bytes)->size;
+    _ending = endingOf(zip);
+    daisy_zip_mount(zip, _parts);
+    return YES;
+}
+- (void)unmount { _parts = nil; _ending = nil; _streamedBytes = 0; daisy_zip_mount(-1, nil); }
+- (BOOL)usesZip {
+    for (NSDictionary *f in _files)
+        if ([f[@"size"] unsignedLongLongValue] > DAISY_STREAM_ABOVE && daisy_zip_placeholder([self pathFor:f].fileSystemRepresentation, NULL)) return YES;
+    return NO;
 }
 
 - (NSUInteger)fileCount { return _files.count; }
@@ -276,7 +395,12 @@ static NSString *readPlain(int fd, Sink sink) {
     BOOL stopped = NO;
     for (NSDictionary *f in _files) {
         NSArray *attrs = attrsOf([self pathFor:f].fileSystemRepresentation), *rec = _record[f[@"path"]], *was = seed[f[@"path"]];
-        BOOL code = [f[@"code"] boolValue];
+        BOOL code = [f[@"code"] boolValue], held = NO;
+        if (attrs && [f[@"size"] unsignedLongLongValue] > DAISY_STREAM_ABOVE &&
+            daisy_zip_placeholder([self pathFor:f].fileSystemRepresentation, &held) && !(held && _streaming)) {
+            [needed addObject:f];
+            continue;
+        }
         if (rec) {
             BOOL same = [rec[0] isEqual:f[@"sha256"]];
             BOOL pristine = attrs && ([attrs isEqualToArray:[rec subarrayWithRange:NSMakeRange(1, 3)]] ||
@@ -358,17 +482,18 @@ static NSString *listOf(NSArray<NSString *> *names) {
     NSError *__autoreleasing *error = outError ?: &ignored;
     NSFileManager *fm = NSFileManager.defaultManager;
     if (![fm createDirectoryAtURL:_data withIntermediateDirectories:YES attributes:nil error:error]) return NO;
-    NSArray<NSDictionary *> *needed = [self needed:progress error:error];
-    if (!needed) return NO;
-
     BOOL isDir = NO;
     if (![fm fileExistsAtPath:source.path isDirectory:&isDir]) { *error = fail(3, @"Could not open %@.", source.lastPathComponent); return NO; }
     int zip = -1;
+    BOOL leave = _streaming && !isDir;
+    if (leave && ![self mount:source error:error]) return NO;
+    NSArray<NSDictionary *> *needed = [self needed:progress error:error];
+    if (!needed) return NO;
     NSMutableDictionary<NSString *, id> *have = [NSMutableDictionary dictionary];   /* key -> zentry or path */
     if (isDir) {
         NSString *rel;
         for (NSDirectoryEnumerator *en = [fm enumeratorAtPath:source.path]; (rel = en.nextObject);)
-            if ([en.fileAttributes.fileType isEqual:NSFileTypeRegular]) have[keyFor(rel)] = [source.path stringByAppendingPathComponent:rel];
+            if ([en.fileAttributes.fileType isEqual:NSFileTypeRegular]) have[keyFor(blocksName(rel) ? withoutSuffix(rel) : rel)] = [source.path stringByAppendingPathComponent:rel];
     } else {
         zip = open(source.fileSystemRepresentation, O_RDONLY);
         if (zip < 0) { *error = fail(3, @"Could not open %@: %s", source.lastPathComponent, strerror(errno)); return NO; }
@@ -381,6 +506,29 @@ static NSString *listOf(NSArray<NSString *> *names) {
     NSMutableSet *wanted = [NSMutableSet set];
     for (NSDictionary *f in _files) [wanted addObject:keyFor(f[@"path"])];
     NSString *prefix = prefixIn(have.allKeys, wanted);
+    if (leave) {
+        NSMutableArray *unpack = [NSMutableArray array];
+        NSSet *lacking = [NSSet setWithArray:needed];
+        [fm removeItemAtURL:[_root URLByAppendingPathComponent:@".daisy-seeded"] error:nil];   /* a full build has to fill these again */
+        for (NSDictionary *f in _files) {
+            NSData *part = _parts[keyFor(f[@"path"])];
+            const char *path = [self pathFor:f].fileSystemRepresentation;
+            BOOL missing = [lacking containsObject:f];
+            if (!part) { if (missing) [unpack addObject:f]; continue; }
+            NSArray *attrs = attrsOf(path), *rec = _record[f[@"path"]];
+            if (!missing && (daisy_zip_placeholder(path, NULL) || !attrs || !rec ||
+                             ![attrs isEqualToArray:[rec subarrayWithRange:NSMakeRange(1, 3)]])) continue;
+            [fm createDirectoryAtPath:[self pathFor:f].stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+            if (!daisy_zip_leave(path, keyFor(f[@"path"]), part.bytes, [f[@"mtime"] longValue])) {
+                *error = fail(6, @"Could not write game files: %s", strerror(errno));
+                close(zip);
+                [self save:nil];
+                return NO;
+            }
+            [self installed:f];
+        }
+        needed = unpack;
+    }
     unsigned long long total = 0;
     for (NSDictionary *f in needed) total += [f[@"size"] unsignedLongLongValue];
     if (!prefix) {
@@ -421,7 +569,8 @@ static NSString *listOf(NSArray<NSString *> *names) {
         __block unsigned long long got = 0;
         unlink(tmp);
         /* A folder on the same volume is cloned, which takes no extra space, and the clone is what gets checked. */
-        BOOL cloned = isDir && copyfile([src fileSystemRepresentation], tmp, NULL, COPYFILE_DATA | COPYFILE_CLONE_FORCE) == 0;
+        BOOL inBlocks = isDir && blocksName(src);
+        BOOL cloned = isDir && !inBlocks && copyfile([src fileSystemRepresentation], tmp, NULL, COPYFILE_DATA | COPYFILE_CLONE_FORCE) == 0;
         if (cloned) chmod(tmp, 0644);
         else unlink(tmp);
         int out = open(tmp, cloned ? O_RDWR : O_RDWR | O_CREAT | O_EXCL, 0644);
@@ -446,7 +595,8 @@ static NSString *listOf(NSArray<NSString *> *names) {
             why = readPlain(out, sink);
         } else if (isDir) {
             int in = open([src fileSystemRepresentation], O_RDONLY);
-            why = in < 0 ? @"could not be opened" : readPlain(in, sink);
+            struct stat st;
+            why = in < 0 || fstat(in, &st) ? @"could not be opened" : inBlocks ? readBlocks(in, 0, (uint64_t)st.st_size, sink) : readPlain(in, sink);
             if (in >= 0) close(in);
         } else {
             zentry z;

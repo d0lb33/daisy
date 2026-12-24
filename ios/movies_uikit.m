@@ -5,6 +5,8 @@
 #import "daisy_ios.h"
 #import <AVFoundation/AVFoundation.h>
 #include <stdatomic.h>
+#define DAISY_ZIP_PLAIN
+#include "../runtime/ZipFS.h"
 
 static AVPlayer *g_player;
 static UIView *g_movie_view;
@@ -75,6 +77,7 @@ static NSURL *resolveMovieURL(NSString *winPath) {
     }
     char *host = win2host(winPath.UTF8String);
     if (host) {
+        daisy_zip_unpack(host);
         NSString *hp = [NSString stringWithUTF8String:host];
         free(host);
         if ([NSFileManager.defaultManager isReadableFileAtPath:hp]) return [NSURL fileURLWithPath:hp];

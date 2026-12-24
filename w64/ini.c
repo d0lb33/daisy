@@ -6,6 +6,7 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include "../runtime/ZipFS.h"
 int w64_hpath(const char *w, char *o, int n); int w64_wide(const uint16_t *, char *, int);
 static void err(uint32_t e) { *(uint32_t *)(w64_teb() + 0x68) = e; }
 

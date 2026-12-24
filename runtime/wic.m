@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define DAISY_ZIP_PLAIN
+#include "ZipFS.h"
 
 enum { K_FACTORY = 1, K_DECODER, K_FRAME, K_CONVERTER, K_SCALER, K_CLIPPER, K_BITMAP, K_LOCK, K_FLIP };
 typedef struct { uint32_t vtbl, refs, kind, fmt; int w, h; uint8_t *px; uint32_t parent; } wic;   /* fmt: 0 PBGRA, 1 BGRA, 2 BGR (32-bit), 3 24-bit BGR */
@@ -152,6 +154,7 @@ M(FacDecoderFromStream, 5) {
 }
 M(FacDecoderFromFilename, 6) {
     char *u = w2u(P(a[1])); if (!u) return E_INVALIDARG; char *h = win2host(u); free(u);
+    (void)daisy_zip_unpack(h);
     NSData *d = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:h]]; free(h);
     if (!d) return 0x80070002u;
     return decode(d.bytes, d.length, P(a[5]));

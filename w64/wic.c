@@ -31,6 +31,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "w64.h"
+#define DAISY_ZIP_PLAIN
+#include "../runtime/ZipFS.h"
 
 typedef int32_t HR;
 typedef struct { uint32_t a; uint16_t b, c; uint8_t d[8]; } wguid;
@@ -781,6 +783,7 @@ static WINAPI64 HR fac_dec_file(void *t, const uint16_t *name, const wguid *vend
     }
     u[n] = 0;
     if (u[0] != '/' && w64_hpath(u, p, sizeof p) <= 0) return (HR)0x80070003;   /* path not found */
+    (void)daisy_zip_unpack(u[0] == '/' ? u : p);
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(0, (const uint8_t *)(u[0] == '/' ? u : p), (CFIndex)strlen(u[0] == '/' ? u : p), 0);
     CFDataRef d = 0; CFReadStreamRef rs = url ? CFReadStreamCreateWithFile(0, url) : 0;
     if (rs && CFReadStreamOpen(rs)) {

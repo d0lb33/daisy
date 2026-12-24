@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Build a 64-bit iOS project again from what tools/build_ios.py left in its output folder, without translating the game.
+"""Build an iOS project again from what tools/build_ios.py left in its output folder, without translating the game.
 
-  rebuild_ios64.py <outdir> record                          note what the finished build is made of (once, right after it)
-  rebuild_ios64.py <outdir> build [--ipa NEW.ipa] [--build-number N]
-        after a change in w64/, ios/ or runtime/: regenerate the thunks that differ, run Xcode, pack the IPA
-  rebuild_ios64.py <outdir> module <name.dll> <new file> <gamedir> [--ipa ...]
+  rebuild_ios.py <outdir> build [--ipa NEW.ipa] [--build-number N]
+        after a change in ios/, runtime/ or w64/: list new files, run Xcode, pack the IPA
+  rebuild_ios.py <outdir> module <name.dll> <new file> <gamedir> [--ipa ...]
         after a change to one DLL: translate and compile that one, relink the guest archive with the other modules'
         objects, list the game's files again, then as build
-  rebuild_ios64.py <outdir> add <gamedir/path/name.dll> <gamedir> [--ipa ...]
+  rebuild_ios.py <outdir> add <gamedir/path/name.dll> <gamedir> [--ipa ...]
         translate a DLL of the game that the build lacks, at a free address, and relink; the other modules stay as they are
+  rebuild_ios.py <outdir> record
+        note which CPU headers the build was made with. The other commands do it when it is missing
 
-src64, obj64_<sdk>, w64_thk, the guest archive and Derived in <outdir> are the inputs: keep them.
+It works for 32-bit and 64-bit games. <outdir> is the folder with the .xcodeproj, so for a 32-bit build made with
+--sdk both, the folder of one SDK inside it. Keep what is in it: a 64-bit build needs src64, obj64_<sdk> and w64_thk, a
+32-bit one its m_* files, and both need the guest archive and Derived.
 """
 import argparse
 from concurrent.futures import ProcessPoolExecutor
@@ -32,8 +35,14 @@ import build_ios  # noqa: E402
 build_ios.ensure_capstone()
 from pe2mac import pe64  # noqa: E402
 
+daisy_build = build_ios.daisy_build
+
 STATE = "guest64.json"
 ABI = [HERE / "runtime/arm64" / h for h in ("x86cpu.h", "pinned.h")]   # the headers of the fork that translated code includes
+
+STATE32 = "guest32.json"
+ABI32 = ABI + [HERE / "runtime/pe2.h"]
+TOP32 = 0x1f000000   # tools/build_ios.py puts 32-bit modules below this
 
 FULL = "build again with tools/build_ios.py"
 
@@ -91,11 +100,12 @@ def record(out):
     print(f"Recorded {len(rows)} objects of {len(modules(src))} modules for {state['sdk']}")
 
 
-def load(out):
-    if not (out / STATE).exists():
-        raise SystemExit(f"Run: {Path(__file__).name} {out} record")
-    state = json.loads((out / STATE).read_text())
-    if state["abi"] != digest(*ABI):
+def load(out, wide):
+    name, headers = (STATE, ABI) if wide else (STATE32, ABI32)
+    if not (out / name).exists():
+        (record if wide else record32)(out)
+    state = json.loads((out / name).read_text())
+    if state["abi"] != digest(*headers):
         raise SystemExit("a header of translated code changed since the game was compiled, so its objects do not fit the runtime any more. "
                          "Restore the header, or build again with tools/build_ios.py")
     return state
@@ -269,24 +279,195 @@ def add(out, state, path, gamedir):
     list_files(out, gamedir, path.relative_to(gamedir).as_posix())
 
 
-def build(out, state, ipa, number):
+class Guest32:
+    """The translated modules of a 32-bit build: ios_manifest.c lists them, and beside it are m_<name>.a64 (C files and
+    their objects), m_<name>.ios.o (those joined) and m_<name>.a64.ios.base (address, iOS version and SDK)."""
+
+    def __init__(self, out):
+        self.out, text = out, (out / "ios_manifest.c").read_text()
+        # (name, prefix, size, path in the game folder), the program first
+        self.regs = [(self.text(n), p, int(size, 16), self.text(rel)) for n, p, size, rel in
+                     re.findall(r'^    \{("(?:[^"\\]|\\.)*"), &(\w+)_mod, (0x[0-9a-f]+), ("(?:[^"\\]|\\.)*")\},$', text, re.M)]
+        stamps = [(out / f"{p}.a64.ios.base").read_text().split(":", 2) for _, p, _, _ in self.regs]
+        self.base = {r[1]: int(s[0], 16) for r, s in zip(self.regs, stamps)}
+        self.min_ios, self.sdk = stamps[0][1], re.match(r"\('(\w+)'", stamps[0][2])[1]
+        value = lambda name: re.search(rf'{name} = (.*);$', text, re.M)[1]
+        self.exe, self.app, self.movies, self.bundle_id = (
+            self.text(value(n)) for n in ("pe2_program_exe", "pe2_ios_app_name", "pe2_ios_movies_dir", "pe2_ios_bundle_id"))
+        self.steam = int(value("pe2_ios_steam_appid").rstrip("u"))
+
+    @staticmethod
+    def text(quoted):
+        """What build_ios.c_str made of a string, back again."""
+        return re.sub(rb"\\(?:([0-7]{3})|(.))", lambda m: bytes([int(m[1], 8)]) if m[1] else m[2],
+                      quoted[1:-1].encode()).decode("utf-8", "surrogateescape")
+
+    def end(self, skip=None):
+        """The end of the highest module."""
+        return max(self.base[p] + size for _, p, size, _ in self.regs if p != skip)
+
+    def install(self, reg, base, path):
+        """Translate path as the module reg, in place of the one with its prefix if there is one, and relink. The finished
+        build is untouched until the translation has worked."""
+        env, sdk = build_ios.xcode_env(self.sdk)
+        pfx, tmp = reg[1], self.out / "module.new"
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir()
+        build_ios.lift_and_compile_all_32([(str(path), pfx, base, str(tmp / pfx), (self.sdk, sdk), self.min_ios, env.get("DEVELOPER_DIR", ""))])
+        if not (tmp / f"{pfx}.ios.o").exists():
+            raise SystemExit(f"{path.name} was not translated; the build is as it was")
+        shutil.rmtree(self.out / f"{pfx}.a64", ignore_errors=True)
+        for n in (f"{pfx}.a64", f"{pfx}.a64.ios.base", f"{pfx}.ios.o"):
+            os.replace(tmp / n, self.out / n)
+        shutil.rmtree(tmp)
+        self.base[pfx] = base
+        self.regs = [reg if r[1] == pfx else r for r in self.regs] + ([] if any(r[1] == pfx for r in self.regs) else [reg])
+        files = [(str(path) if r[1] == pfx else os.path.join(self.out, "data", r[3]),) for r in self.regs]
+        build_ios.write_manifest(str(self.out), self.app, self.bundle_id, self.exe, self.regs, files, self.steam, self.movies)
+        lib = self.out / f"lib{build_ios.file_stem(self.app)}Guest.a"
+        fresh = lib.with_suffix(".new.a")
+        subprocess.run(["xcrun", "--sdk", build_ios.xcrun_sdk(self.sdk), "libtool", "-static", "-o", fresh]
+                       + [self.out / f"{r[1]}.ios.o" for r in self.regs], check=True, env=env)
+        os.replace(fresh, lib)
+        print(f"Archived the guest code: {lib}", flush=True)
+
+
+def record32(out):
+    project(out)
+    g = Guest32(out)
+    objs = [out / f"{r[1]}.ios.o" for r in g.regs]
+    late = [o.name for o in objs if not o.exists()]
+    if late:
+        raise SystemExit(f"This build did not finish: {', '.join(late)} missing")
+    for h in ABI32:
+        if h.stat().st_mtime > min(o.stat().st_mtime for o in objs):
+            raise SystemExit(f"{h.name} changed after the objects were compiled")
+    (out / STATE32).write_text(json.dumps({"abi": digest(*ABI32)}))
+    print(f"Recorded {len(objs)} modules for {g.sdk}")
+
+
+def size32(path):
+    """The size in memory of a 32-bit DLL or program."""
+    b = path.read_bytes()[:4096]
+    pe = struct.unpack_from("<I", b, 0x3c)[0] if b[:2] == b"MZ" else len(b)
+    if b[pe:pe + 6] != b"PE\0\0\x4c\x01":
+        raise SystemExit(f"{path.name} is not a 32-bit x86 program or DLL")
+    return struct.unpack_from("<I", b, pe + 24 + 56)[0]
+
+
+def module32(out, name, path, gamedir):
+    g = Guest32(out)
+    reg = next((r for r in g.regs if r[0].lower() == name.lower()), None)
+    if reg is None:
+        raise SystemExit(f"{name} is not in this build ({', '.join(r[0] for r in g.regs)}). To add it, use: add")
+    if path.name.lower() != name.lower():
+        raise SystemExit(f"{path} must be called {name}")
+    base, size = g.base[reg[1]], size32(path)
+    if base + size > min([b for b in g.base.values() if b > base], default=TOP32):
+        raise SystemExit(f"{name} grew past the next module: {FULL}")
+    g.install((reg[0], reg[1], size, reg[3]), base, path)
+    list_files(out, gamedir)
+
+
+def add32(out, path, gamedir):
+    g, name = Guest32(out), path.name.lower()
+    if gamedir not in path.parents:
+        raise SystemExit(f"Put {path.name} in the game folder first: the app loads it by its place there")
+    size, pfx = size32(path), daisy_build.prefix(name)
+    if pfx in g.base:
+        raise SystemExit(f"{path.name} is already in this build. To replace it, use: module")
+    if name == "steam_api.dll":
+        raise SystemExit(f"{path.name} changes how the app answers for Steam: {FULL}")
+    base = (max(g.end(), 0x01000000) + 0xffff) & ~0xffff
+    if base + size > TOP32:
+        raise SystemExit(f"No room for {size:#x} bytes above the other modules: {FULL}")
+    rel = path.relative_to(gamedir).as_posix()
+    g.install((path.name, pfx, size, rel), base, path)   # the loader finds modules by name, so the order does not matter
+    list_files(out, gamedir, rel)
+
+
+def refresh(out, art=None, host=None):
+    """Give the project the runtime files and defines a new one has: a build made by an older checkout lists others.
+
+    host: (path, flags) of the files it should list, by default the ios/ files of a 64-bit app."""
+    pbx = project(out) / "project.pbxproj"
+    text = old = pbx.read_text()
+    host = [(str(HERE / "ios" / n), flags) for n, flags in build_ios.HOST64] if host is None else host
+    # per folder: a file that every project lists, whose entries a new one copies
+    like = {"ios": "game_import.m", "runtime": "loader.c"}
+    folders, listed = {}, {}
+    for folder in {Path(p).parent.name for p, _ in host} & set(like):
+        path = re.search(r'isa = PBXFileReference;[^\n]* path = "?([^";\n]*/' + folder + '/)' + re.escape(like[folder]) + '"?;', text)
+        if not path:
+            raise SystemExit("This project is too old for a rebuild; " + FULL)
+        folders[folder] = path[1]
+        listed |= {(folder, n): i for i, n in re.findall(
+            r'\t([0-9A-F]{24}) /\* [^*]* \*/ = \{isa = PBXFileReference;[^\n]* path = "?' + re.escape(path[1]) + r'(\w+\.[mc])"?;', text)}
+    wanted = {(Path(p).parent.name, Path(p).name): flags for p, flags in host if Path(p).parent.name in like}
+
+    def drop(ref):
+        nonlocal text
+        ids = [ref] + re.findall(r'\t([0-9A-F]{24}) /\* [^*]* \*/ = \{isa = PBXBuildFile; fileRef = ' + ref, text)
+        text = "".join(line for line in text.splitlines(True) if not any(i in line for i in ids))
+
+    def add(name, like, flags="", kind=None):
+        """name, everywhere the file `like` is listed."""
+        nonlocal text
+        ids = {}
+        for i in re.findall(r'\t([0-9A-F]{24}) /\* ' + re.escape(like) + r' \*/ = ', text):
+            ids[i] = build_ios._uid(f"{i}:{name}")
+        lines = []
+        for line in text.splitlines(True):
+            lines.append(line)
+            if any(i in line for i in ids):
+                for i, new in ids.items():
+                    line = line.replace(i, new)
+                line = re.sub(r" settings = \{.*?\}; ?\};", " };", line.replace(like, name))
+                if flags and "PBXBuildFile" in line:
+                    line = line.replace(" };", f" settings = {{COMPILER_FLAGS = {build_ios._pbx_str(flags)}; }}; }};")
+                lines.append(re.sub("lastKnownFileType = [^;]+", f"lastKnownFileType = {kind}", line) if kind else line)
+        text = "".join(lines)
+
+    added, gone = [n for n in wanted if n not in listed], [n for n in listed if n not in wanted]
+    for folder, n in added:
+        add(n, like[folder], wanted[folder, n], "sourcecode.c.c" if n.endswith(".c") else "sourcecode.c.objc")
+    for n in gone:
+        drop(listed[n])
+    for d in build_ios.HOST_DEFINES:
+        text = re.sub(r'(GCC_PREPROCESSOR_DEFINITIONS = \("\$\(inherited\)")(?![^\n]*"' + re.escape(d) + '")', rf'\1, "{d}"', text)
+    if art:
+        (image, _), = build_ios.launcher_art(art, out)
+        image = Path(image).name
+        for ref in re.findall(r'\t([0-9A-F]{24}) /\* LauncherArt\.\w+ \*/ = \{isa = PBXFileReference', text):
+            drop(ref)
+        add(image, "GameFiles.plist", kind="file")
+    if text != old:
+        pbx.write_text(text)
+        names = [", ".join(n for _, n in some) for some in (added, gone)]
+        print(f"Project: added {names[0] or 'no files'}{'; removed ' + names[1] if gone else ''}", flush=True)
+
+
+def build(out, state, ipa, number, art=None):
+    """state: of a 64-bit build, or None."""
     proj = project(out)
-    thunks(out, state)
+    if state:
+        sdk = state["sdk"]
+        refresh(out, art)
+        thunks(out, state)
+    else:
+        g = Guest32(out)
+        sdk = g.sdk
+        refresh(out, art, build_ios.host32(build_ios.uses_guest_api(g.steam, g.regs)))
+    if ipa and sdk != "iphoneos":
+        raise SystemExit(f"--ipa needs a build for iphoneos, and this one is for {sdk}")
     if number:
         info = plistlib.loads((out / "Info.plist").read_bytes())
         info["CFBundleVersion"] = str(number)
         (out / "Info.plist").write_bytes(plistlib.dumps(info))
-    env, _ = build_ios.xcode_env(state["sdk"])
-    derived, name = out / "Derived", proj.stem
-    where = "iOS Simulator" if state["sdk"] == "iphonesimulator" else "iOS"
-    subprocess.run(["xcodebuild", "-quiet", "-project", proj, "-scheme", name, "-configuration", "Release", "-sdk", state["sdk"],
-                    "-destination", "generic/platform=" + where, "-derivedDataPath", derived, "ARCHS=arm64", "CODE_SIGNING_ALLOWED=NO"]
-                   + ([f"CURRENT_PROJECT_VERSION={number}"] if number else []) + ["build"], check=True, env=env)
-    app = derived / "Build/Products" / f"Release-{state['sdk']}" / f"{name}.app"
-    print(f"Built {app}", flush=True)
-    if ipa:
-        subprocess.run([sys.executable, "-I", "-B", HERE / "tools/package_ios.py", app, (out / "data").resolve(), ipa, "--symbols"],
-                       check=True, env=env)
+        pbx = proj / "project.pbxproj"
+        pbx.write_text(re.sub(r"(CURRENT_PROJECT_VERSION = )[^;]+;", rf"\g<1>{number};", pbx.read_text()))
+    env, _ = build_ios.xcode_env(sdk)
+    build_ios.run_xcode(out, proj.stem, (out / "data").resolve(), sdk, env, (out / build_ios.game_data.MANIFEST).exists(), ipa, quiet=True)
 
 
 def main():
@@ -303,18 +484,25 @@ def main():
             s.add_argument("gamedir", type=Path)
         s.add_argument("--ipa", type=Path)
         s.add_argument("--build-number", type=int)
+        s.add_argument("--launcher-art", metavar="IMAGE", help="as in tools/build_ios.py")
     a = p.parse_args()
     out = a.outdir.resolve()
+    wide = (out / "src64").is_dir()
+    if not wide and not (out / "ios_manifest.c").exists():
+        built = [d.name for d in out.glob("*") if (d / "ios_manifest.c").exists()]
+        raise SystemExit(f"{out} is not a build of tools/build_ios.py" + (f"; there is one in: {', '.join(built)}" if built else ""))
     if a.what == "record":
-        return record(out)
+        return (record if wide else record32)(out)
     if a.ipa and any(os.path.lexists(str(a.ipa) + e) for e in ("", ".sha256", ".symbols")):
         raise SystemExit("Archive or sidecar already exists. Choose a new --ipa name")
-    state = load(out)
+    state = load(out, wide)
     if a.what == "module":
-        module(out, state, a.name, a.file.resolve(), a.gamedir.resolve())
+        where = (a.name, a.file.resolve(), a.gamedir.resolve())
+        module(out, state, *where) if wide else module32(out, *where)
     elif a.what == "add":
-        add(out, state, a.file.resolve(), a.gamedir.resolve())
-    build(out, state, a.ipa, a.build_number)
+        where = (a.file.resolve(), a.gamedir.resolve())
+        add(out, state, *where) if wide else add32(out, *where)
+    build(out, state if wide else None, a.ipa, a.build_number, a.launcher_art)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@
 #include <spawn.h>
 #include <sys/mount.h>
 #include <CommonCrypto/CommonDigest.h>
+#include "ZipFS.h"
 
 extern char **environ;
 
@@ -251,6 +252,7 @@ NATIVE(advapi32, LsaFreeMemory, 1) { return 0; }
 #include <AudioToolbox/AudioToolbox.h>
 static uint32_t play_file(char *u) {
     char *h = win2host(u); free(u); if (!h) return 0;
+    (void)daisy_zip_unpack(h);
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(0, (const UInt8 *)h, (CFIndex)strlen(h), false); free(h);
     if (!url) return 0; SystemSoundID id = 0; OSStatus e = AudioServicesCreateSystemSoundID(url, &id); CFRelease(url);
     if (e) return 0;

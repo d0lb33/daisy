@@ -22,6 +22,8 @@
 #include "w64.h"
 #include "gdi.h"
 #include <math.h>
+#define DAISY_ZIP_PLAIN
+#include "../runtime/ZipFS.h"
 
 enum { Ok, GenericError, InvalidParameter, OutOfMemory, ObjectBusy, InsufficientBuffer, NotImplemented, Win32Error,
        WrongState, Aborted, FileNotFound, ValueOverflow, AccessDenied, UnknownImageFormat, FontFamilyNotFound,
@@ -164,7 +166,7 @@ static gimg *img_decode(CFDataRef d) {
    CreateFileW does); a .NET program already passes Mac paths */
 static int host_path(const uint16_t *f, char *o, int n) { CFStringRef s = cfw(f, -1); char w[4096]; int ok = CFStringGetCString(s, w, sizeof w, kCFStringEncodingUTF8); CFRelease(s); if (!ok) return 0;
     if (w[0] == '/') { snprintf(o, n, "%s", w); return 1; } int w64_hpath(const char *, char *, int); return w64_hpath(w, o, n) > 0; }
-static CFDataRef read_file(const uint16_t *f) { char p[4096]; if (!host_path(f, p, sizeof p)) return 0;
+static CFDataRef read_file(const uint16_t *f) { char p[4096]; if (!host_path(f, p, sizeof p)) return 0; (void)daisy_zip_unpack(p);
     NSData *d = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:p]]; return d ? CFDataCreate(0, d.bytes, d.length) : 0; }
 /* an IStream: Read is vtable slot 3, Write 4, Seek 5 */
 static CFDataRef read_stream(void *st) {

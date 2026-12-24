@@ -66,7 +66,7 @@ If you want to test the AOT memory layout, PE loader, and GUI/touch/storage pipe
 
 ## On a Mac
 
-`--sdk maccatalyst --build` makes the iPhone and iPad app into a Mac app, with Mac Catalyst. It is new and takes PE32 only. The game code, the settings, the mods, the logs and the first-launch import are the ones of the iOS app, and everything is native ARM64: no Rosetta. The Mac app from `tools/build.py` stays the compatibility check, because it can run the game's x86 code as it is.
+`--sdk maccatalyst --build` makes the iPhone and iPad app into a Mac app, with Mac Catalyst. It is new and takes PE32 only. The game code, the settings, the mods, the logs and the launcher are the ones of the iOS app, and everything is native ARM64: no Rosetta. The Mac app from `tools/build.py` stays the compatibility check, because it can run the game's x86 code as it is.
 
 ```bash
 python3 tools/build_ios.py /path/to/Game work/mac @games/simpsons-hit-and-run.args \
@@ -122,18 +122,19 @@ What the program reserves while it runs has to fit there too. A 64-bit Unity pla
 
 List every DLL the program loads by name, with its path inside the game folder if it is not beside the program. The build tool names each 64-bit DLL it was not asked to translate.
 
-### Building a 64-bit game again
+### Building a game again
 
-Translating and compiling a large game takes most of the build, and a fix in the runtime does not change that code. Keep the output folder and use what is in it:
+Translating and compiling a large game takes most of the build, and a fix in the runtime does not change that code. Keep the output folder and use what is in it. This works for 32-bit and 64-bit games:
 
 ```sh
-python3 tools/rebuild_ios64.py build/MyGame record                                    # once, after the first build
-python3 tools/rebuild_ios64.py build/MyGame build --build-number 2 --ipa MyGame-2.ipa  # after a change in w64/, ios/ or runtime/
-python3 tools/rebuild_ios64.py build/MyGame module Some.dll new/Some.dll /path/to/game --build-number 3 --ipa MyGame-3.ipa
-python3 tools/rebuild_ios64.py build/MyGame add /path/to/game/Plugins/Other.dll /path/to/game --build-number 4 --ipa MyGame-4.ipa
+python3 tools/rebuild_ios.py build/MyGame build --build-number 2 --ipa MyGame-2.ipa  # after a change in ios/, runtime/ or w64/
+python3 tools/rebuild_ios.py build/MyGame module Some.dll new/Some.dll /path/to/game --build-number 3 --ipa MyGame-3.ipa
+python3 tools/rebuild_ios.py build/MyGame add /path/to/game/Plugins/Other.dll /path/to/game --build-number 4 --ipa MyGame-4.ipa
 ```
 
-`src64`, `obj64_<sdk>`, `w64_thk`, `Derived` and the guest archive are its inputs. `module` translates one DLL at the address it already has, relinks it with the other modules' objects and lists the game's files again. `add` does the same for a DLL the first build left out: it takes a free address and a place in the load order after the DLLs it needs, and moves nothing else. A full build is still needed when `runtime/arm64/x86cpu.h` changes, a file is added to `w64/`, a DLL outgrows its place, or a fix in the translator itself has to reach every module. `tests/ios/rebuild64.sh` checks this on the Counter demo.
+Give it the folder with the `.xcodeproj`. For a 32-bit build made with `--sdk both` that is the folder of one SDK. `build` also brings the project's list of runtime files up to date, so an older project gets new features such as the launcher. `module` translates one DLL at the address it already has, relinks it with the other modules' objects and lists the game's files again. `add` does the same for a DLL the first build left out and moves nothing else. In a 64-bit app it also finds a place in the load order after the DLLs it needs. A 32-bit app finds modules by name while it runs.
+
+Its inputs are the guest archive, `Derived`, and `src64`, `obj64_<sdk>` and `w64_thk` for a 64-bit game or the `m_*` files and `ios_manifest.c` for a 32-bit one. The first rebuild notes which CPU headers the objects were made with (`record` does only that). A full build is still needed when `runtime/arm64/x86cpu.h` or `pinned.h` changes, `runtime/pe2.h` changes for a 32-bit game, a file is added to `w64/`, a DLL outgrows its place, or a fix in the translator itself has to reach every module. `tests/ios/rebuild.sh` checks this on a small program of each kind.
 
 ### Direct3D 11 shaders
 
@@ -163,7 +164,7 @@ There is no Steam client on iOS and no provisioning for 64-bit programs yet. `w6
 ### Keeping game files out of the app
 
 Large games are slow to sign and install on every rebuild. `--external-data` leaves the game folder out of the app, for PE32
-and PE32+ alike, and `--game-zip` writes the zip the app imports once.
+and PE32+ alike, and `--game-zip` writes the zip the app takes them from.
 
 ```bash
 # First build: the slim IPA and the game zip.
@@ -174,13 +175,64 @@ python3 tools/build_ios.py /path/to/game build/MyGame-2 MyGame.exe --auto --name
   --external-data --build-number 2 --ipa build/MyGame-2.ipa
 ```
 
-Install the IPA, then copy the zip into the app's folder with Finder (select the device, open **Files**, drop the zip on the
-app) or the Files app. The first launch offers to import it. **Choose zip** and **Choose folder** open anything else Files can
-reach, such as a USB drive. After importing a zip from its own folder the app offers to delete it. Until then the device needs
-room for both the zip and the installed files.
+The app opens on its launcher, which asks for the game's files. It accepts a zip copied into the app's folder with Finder
+(select the device, open **Files**, drop the zip on the app) or the Files app, and **Choose zip** opens anything else Files
+can reach, such as a USB drive. **Choose folder** installs from an unpacked game folder.
+
+**Play from the zip** on the launcher decides where the large files stay:
+
+- **On** (the default for a new install): files over 1 MB stay in the zip, and the game reads them from there. Only the rest is
+  unpacked. Nothing exists twice, but the zip must stay where it is, on the device or on its drive. This needs a zip from
+  `--game-zip` or `tools/game_data.py`. One made by Finder compresses its files as a whole, so they are unpacked.
+- **Off**: everything is installed and the zip is no longer needed. The app offers to delete one in its own folder. Until then
+  the device needs room for both.
+
+| Game | Installed | Zip | Unpacked beside it | Space used with the zip |
+|---|---|---|---|---|
+| L.A. Noire | 14.40 GB | 14.07 GB | 0.05 GB | 14.12 GB |
+| Lawn Mowing Simulator | 19.00 GB | 11.31 GB | 0.60 GB | 11.91 GB |
+| Hit & Run | 1.98 GB | 1.38 GB | 0.18 GB | 1.56 GB |
+
+How much a zip saves depends on the game. L.A. Noire's archives are already compressed, so there is little left to gain. With the
+zip on a drive, the device holds only the unpacked part.
+
+The switch can be changed later. Turning it off copies the large files out of the zip and
+checks them, and turning it on removes the installed copies. Files the game has changed are kept both ways.
+
+With the zip on a drive, the launcher waits for the drive and names it. If the drive is unplugged during play, the game waits at
+its next read under a **Reconnect** screen and goes on when the drive is back. In LiveContainer, where the system picker may
+not work, put the zip in the game's own `Documents` folder.
+
+#### Compression
+
+`--game-zip` and `tools/game_data.py zip` compress each large file in blocks of 256 KB that can be read on their own, so the game
+can jump around in a file and only the blocks it touches are unpacked. Nothing is lost: every block is unpacked again and
+compared with the file as the zip is written.
+
+It works the same for any game. Each block is tried with 24 reversible ways of arranging its bytes, for things like sound samples,
+vertices, textures and tables, and keeps the one that LZFSE packs smallest. A block or file that does not shrink is stored as it
+is. The format is in `ios/zip_blocks.h`, and it needs only Apple's own `libcompression`.
+
+A compressed file is a stored entry named `<file>.daisyz`. Apps built before this format cannot read those, but newer apps
+still take older zips. `tools/game_data.py unzip <game.zip> <newdir>` turns such a zip back into the game folder. Do not
+unzip and zip it again with another tool.
+
+On a Mac with 18 cores it packs about 140 MB of game files per second. One core unpacks 870 to 2000 MB/s, at most 0.4 ms for a
+block. Hit & Run's first level loads in about 11 seconds on that Mac, from a compressed or an uncompressed zip. Speed and heat on
+an iPhone are not measured yet.
+
+#### How it works
+
+`ios/game_import.m` leaves an empty placeholder with the right size and date for each file that stays, so
+listings, sizes, renaming and deleting work as usual. `runtime/ZipFS.h` sends the runtime's opens and reads to
+`ios/zip_stream.m`, which reads from the zip, unpacks blocks and asks the system to read ahead. A file the game opens for writing, maps into
+memory, or hands to the system as a movie, font or picture is unpacked first, once. The log says so with `DAISY Zip:`.
+
+`--launcher-art cover.jpg` puts a cover on the launcher, and the screen takes its color from it. Without one it shows the app
+icon. Keep covers out of Git.
 
 - `GameFiles.plist` in the app lists every path, size and SHA-256. Only listed files are installed, each after its hash
-  matches. An extra top folder and unrelated files are ignored. Zips may be stored or deflated, with ZIP64.
+  matches. An extra top folder and unrelated files are ignored. Zips may be stored, deflated or in blocks, with ZIP64.
 - Translated code matches one exact EXE and DLL set. A different version is named and refused, and the port has to be rebuilt
   from it.
 - Files live in `Application Support/<name>/data`. They survive updates that keep the bundle ID, signing team and `--name`.

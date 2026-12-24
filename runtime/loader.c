@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
+#include "ZipFS.h"
 
 uint64_t pe2_call_game(uint64_t, const uint32_t *, uint32_t, uint64_t, uint64_t, uint64_t);
 extern char pe2_bridge[], pe2_missing[];

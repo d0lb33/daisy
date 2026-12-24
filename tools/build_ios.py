@@ -112,6 +112,7 @@ SIMULATOR_BASE64 = 0x10000000000
 CATALYST_ENTITLEMENTS = {
     "com.apple.security.app-sandbox": True,
     "com.apple.security.files.user-selected.read-only": True,
+    "com.apple.security.files.bookmarks.app-scope": True,      # the game zip the player chose, at the next launch
     "com.apple.security.network.client": True,
 }
 
@@ -408,6 +409,14 @@ def write_info_plist(outdir, app_name, bundle_id, steam_appid, display_name=None
     return path
 
 
+HOST_DEFINES = ["DAISY_TOUCH_CONTROLLER=1", "DAISY_MODS=1", "DAISY_ZIP=1", "DAISY_IOS_DIAGNOSTICS=1"]
+# ios/ files of a 64-bit app and their flags. tools/rebuild_ios.py brings an older project up to this list.
+HOST64 = [("AppHost64.m", ""), ("TouchController.m", ""), ("Diagnostics.m", ""), ("PerfMonitor.m", "-O2"),
+          ("seed_data.m", ""), ("game_import.m", "-O2"), ("Mods.m", "-O2"), ("ModPackage.m", "-O2"),
+          ("ModsUI.m", "-O2"), ("zip_stream.m", "-O2"), ("zip_blocks.c", "-O2"),
+          ("GameSource.m", ""), ("Launcher.m", "")]
+
+
 def _uid(seed):
     return hashlib.sha1(seed.encode("utf-8")).hexdigest()[:24].upper()
 
@@ -513,7 +522,7 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
         "CODE_SIGN_STYLE": "Automatic",
         "CURRENT_PROJECT_VERSION": str(build_number),
         "ENABLE_DEBUG_DYLIB": "NO",
-        "GCC_PREPROCESSOR_DEFINITIONS": ["$(inherited)", "DAISY_TOUCH_CONTROLLER=1", "DAISY_MODS=1", "DAISY_IOS_DIAGNOSTICS=1"] + list(
+        "GCC_PREPROCESSOR_DEFINITIONS": ["$(inherited)"] + HOST_DEFINES + list(
             preproc_defs if preproc_defs is not None else ["PE2_IOS_GDI=1", "DAISY_EXTERNAL_GUEST_WINDOW=1"]
         ),
         "HEADER_SEARCH_PATHS": hdr_paths,
@@ -1044,7 +1053,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
     write_info_plist(outdir, app_name, bundle_id, 0, args.display_name, args.build_number, args.app_version)
 
     resources = game_resources(args, gamedir, outdir, app_name, [os.path.relpath(files[f], gamedir) for f in order])
-    resources += extra_resources(None, args.asset_catalog)
+    resources += extra_resources(None, args.asset_catalog) + launcher_art(args.launcher_art, outdir)
     resources += d3d11
 
     rt_dir = os.path.join(HERE, "runtime")
@@ -1052,17 +1061,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
     sources = [
         (cfg_c, ""),
         (os.path.join(w64_dir, "a64glue.c"), "-O2 -w"),
-        (os.path.join(ios_dir, "AppHost64.m"), ""),
-        (os.path.join(ios_dir, "TouchController.m"), ""),
-        (os.path.join(ios_dir, "Diagnostics.m"), ""),
-        (os.path.join(ios_dir, "PerfMonitor.m"), "-O2"),
-        (os.path.join(ios_dir, "seed_data.m"), ""),
-        (os.path.join(ios_dir, "game_import.m"), "-O2"),
-        (os.path.join(ios_dir, "Mods.m"), "-O2"),
-        (os.path.join(ios_dir, "ModPackage.m"), "-O2"),
-        (os.path.join(ios_dir, "ModsUI.m"), "-O2"),
-        (os.path.join(ios_dir, "ImportUI.m"), ""),
-    ]
+    ] + [(os.path.join(ios_dir, name), flags) for name, flags in HOST64]
     for p in thk_outputs:
         flags = "-fno-objc-arc -w" if p.endswith(".m") else "-w"
         sources.append((p, flags))
@@ -1089,6 +1088,30 @@ def uses_guest_api(steam_appid, regs):
     return not steam_appid and any(name.lower() == "steam_api.dll" for name, *_ in regs)
 
 
+def host32(guest_api):
+    """(path, flags) of the runtime/ and ios/ files of a 32-bit app. tools/rebuild_ios.py brings an older project up to it.
+
+    guest_api: the game's own steam_api.dll is translated. A native DLL takes precedence over a translated one in the
+    loader, so the inactive bridge must not be registered over it."""
+    rt_dir, ios_dir, sources = os.path.join(HERE, "runtime"), os.path.join(HERE, "ios"), []
+    for f in sorted(os.listdir(rt_dir)):
+        if not f.endswith((".c", ".m")) or f in RUNTIME_SKIP:
+            continue
+        flags = "-O2 -fno-objc-arc -w" if f in MRC_FILES else "-O2 -w"
+        if f in ("d3d9_device.m", "d3d9_draw.m", "d3d9_shader.c", "d3d9_ff.c"):
+            flags += " -DDAISY_IOS_D3D9"
+        sources.append((os.path.join(rt_dir, f), flags))
+    sources.append((os.path.join(rt_dir, "arm64", "glue.c"), "-O2 -w"))
+    for f in sorted(os.listdir(ios_dir)):
+        if not f.endswith((".c", ".m")) or f in IOS32_SKIP or (guest_api and f == "steam_ios.m"):
+            continue
+        flags = "-O2" if f in ("gdi_uikit.m", "game_import.m", "zip_stream.m", "zip_blocks.c", "PerfMonitor.m", "Mods.m", "ModPackage.m") else ""
+        if guest_api and f == "AppHost.m":
+            flags = "-DDAISY_GUEST_STEAM_API=1"
+        sources.append((os.path.join(ios_dir, f), flags))
+    return sources
+
+
 def extra_resources(shader_library, asset_catalog):
     """Xcode must copy shaders.metallib verbatim and compile an optional asset catalog."""
     resources = []
@@ -1106,6 +1129,18 @@ def extra_resources(shader_library, asset_catalog):
             raise SystemExit("--asset-catalog requires an .xcassets directory with Contents.json")
         resources.append((str(catalog), False))
     return resources
+
+
+def launcher_art(image, outdir):
+    """The cover the launcher shows, under the name ios/Launcher.m looks for. A local image: covers stay out of Git."""
+    if not image:
+        return []
+    kind = Path(image).suffix.lower()
+    if kind not in (".jpg", ".jpeg", ".png", ".heic") or not Path(image).is_file():
+        raise SystemExit("--launcher-art requires a jpg, png or heic image")
+    dest = Path(outdir) / ("LauncherArt" + {".jpeg": ".jpg"}.get(kind, kind))
+    shutil.copyfile(image, dest)
+    return [(str(dest), False)]
 
 
 def d3d11_resources(folder, sdk):
@@ -1188,6 +1223,7 @@ def main():
     p.add_argument("--d3d11-shaders", metavar="DIR",
                    help="64-bit only: shaders.metallib, shaders.json and sc/ made for this SDK (docs/IOS.md)")
     p.add_argument("--asset-catalog", help="Optional .xcassets folder containing AppIcon")
+    p.add_argument("--launcher-art", metavar="IMAGE", help="Cover image for the launcher (jpg, png, heic); default: the app icon")
     p.add_argument("--external-data", action="store_true",
                    help="Leave the game files out of the app; it imports them once from a zip or folder")
     p.add_argument("--game-zip", type=Path, help="Also write the zip that an --external-data app imports")
@@ -1281,8 +1317,11 @@ def main():
 
 def build_product(args, outdir, name, gamedir, target, env):
     package = args.ipa if target == "iphoneos" else None
-    if not args.build and not package:
-        return
+    if args.build or package:
+        run_xcode(outdir, name, gamedir, target, env, args.external_data, package)
+
+
+def run_xcode(outdir, name, gamedir, target, env, external_data, package=None, quiet=False):
     project = Path(outdir) / (name + ".xcodeproj")
     derived = Path(outdir) / "Derived"
     platform = {"iphonesimulator": "generic/platform=iOS Simulator",
@@ -1291,9 +1330,9 @@ def build_product(args, outdir, name, gamedir, target, env):
     sign = ["CODE_SIGN_STYLE=Manual", "CODE_SIGN_IDENTITY=-"] if target == "maccatalyst" else ["CODE_SIGNING_ALLOWED=NO"]
     sdk = [] if target == "maccatalyst" else ["-sdk", target]
     app = derived / "Build" / "Products" / ("Release-" + target) / (name + ".app")
-    if app.exists() and (app / "data").exists() == args.external_data:
+    if app.exists() and (app / "data").exists() == external_data:
         shutil.rmtree(app)   # an incremental build would keep the other mode's resources
-    subprocess.run(["xcodebuild", "-project", project, "-scheme", name, "-configuration", "Release",
+    subprocess.run(["xcodebuild", *(["-quiet"] if quiet else []), "-project", project, "-scheme", name, "-configuration", "Release",
                     *sdk, "-destination", platform, "-derivedDataPath", derived, "ARCHS=arm64", *sign, "build"],
                    check=True, env=env)
     print(f"Built {app}", flush=True)
@@ -1391,7 +1430,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
         subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "tools", "ios_shaderlib.py"),
                         args.shader_recipes, library, "--sdk", target, "--min-ios", args.min_ios],
                        check=True, env=env)
-    resources += extra_resources(library, args.asset_catalog)
+    resources += extra_resources(library, args.asset_catalog) + launcher_art(args.launcher_art, outdir)
     if args.movies_dir and os.path.isdir(args.movies_dir):
         movies_link = os.path.join(outdir, movies_dir_name)
         if os.path.islink(movies_link):
@@ -1405,29 +1444,8 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
         if os.path.isfile(pfile):
             resources.append((pfile, False))
 
-    rt_dir = os.path.join(HERE, "runtime")
-    ios_dir = os.path.join(HERE, "ios")
-    sources = [(manifest_c, "")]
-    for f in sorted(os.listdir(rt_dir)):
-        if not f.endswith((".c", ".m")) or f in RUNTIME_SKIP:
-            continue
-        flags = "-O2 -fno-objc-arc -w" if f in MRC_FILES else "-O2 -w"
-        if f in ("d3d9_device.m", "d3d9_draw.m", "d3d9_shader.c", "d3d9_ff.c"):
-            flags += " -DDAISY_IOS_D3D9"
-        sources.append((os.path.join(rt_dir, f), flags))
-    sources.append((os.path.join(rt_dir, "arm64", "glue.c"), "-O2 -w"))
-    # A native DLL takes precedence over a lifted one in the loader. Avoid
-    # registering the inactive bridge over an explicitly supplied guest DLL.
-    guest_api = uses_guest_api(steam_appid, regs)
-    for f in sorted(os.listdir(ios_dir)):
-        if guest_api and f == "steam_ios.m":
-            continue
-        if f.endswith((".c", ".m")) and f not in IOS32_SKIP:
-            flags = "-O2" if f in ("gdi_uikit.m", "game_import.m", "PerfMonitor.m", "Mods.m", "ModPackage.m") else ""
-            if guest_api and f == "AppHost.m":
-                flags = "-DDAISY_GUEST_STEAM_API=1"
-            sources.append((os.path.join(ios_dir, f), flags))
-
+    rt_dir, ios_dir = os.path.join(HERE, "runtime"), os.path.join(HERE, "ios")
+    sources = [(manifest_c, "")] + host32(uses_guest_api(steam_appid, regs))
     proj_dir = write_xcodeproj(
         outdir, app_name, bundle_id, args.min_ios, args.device_family, args.team_id,
         sources, resources, guest_lib, rt_dir, ios_dir,

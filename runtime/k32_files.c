@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <ctype.h>
 #include <poll.h>
+#include "ZipFS.h"
 
 typedef struct { int fd; int isdir; char *path; char *wpath; } fobj;   /* wpath: the full Windows name it was opened by */
 static uint32_t g_std[3];

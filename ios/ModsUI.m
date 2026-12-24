@@ -13,15 +13,12 @@ static NSURL *documents(void) {
 @property NSString *folderError;
 @property BOOL importing;
 @property NSDictionary *conflicts;
-@property (copy) dispatch_block_t finish;
 @end
 
 @implementation DaisyModList
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"Mods";
-    if (self.finish) self.navigationItem.rightBarButtonItem =
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(done)];
     self.refreshControl = [UIRefreshControl new];
     [self.refreshControl addTarget:self action:@selector(scanFolder) forControlEvents:UIControlEventValueChanged];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(becameActive:)
@@ -38,7 +35,6 @@ static NSURL *documents(void) {
     [self.refreshControl endRefreshing];
     [self.tableView reloadData];
 }
-- (void)done { [self dismissViewControllerAnimated:YES completion:self.finish]; }
 - (void)refresh:(NSError *)error {
     NSMutableArray *ids = self.mods.order.mutableCopy;
     for (NSString *uid in [self.mods.installed.allKeys sortedArrayUsingSelector:@selector(compare:)])
@@ -62,7 +58,7 @@ static NSURL *documents(void) {
     return section ? [NSString stringWithFormat:@"Installed · %lu enabled",(unsigned long)self.mods.order.count] : nil;
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
-    if (!section) return self.finish ? @"Changes apply when you play." :
+    if (!section) return !daisy_mod_root() ? @"Changes apply when you play." :
         @"Save your game, close the app from the app switcher and reopen it to apply changes.";
     if (section == 1) return self.folderError ?: (self.pending.count ?
         @"Tap an archive to import it. The original stays in this folder." :
@@ -183,6 +179,7 @@ static NSURL *documents(void) {
     NSURL *root = self.mods.root;
     UINavigationController *nav = self.navigationController;
     nav.view.userInteractionEnabled = NO;
+    BOOL modal = nav.modalInPresentation;
     nav.modalInPresentation = YES;
     self.title = @"Importing…";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
@@ -203,7 +200,7 @@ static NSURL *documents(void) {
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             nav.view.userInteractionEnabled = YES;
-            nav.modalInPresentation = self.finish != nil;
+            nav.modalInPresentation = modal;
             self.importing = NO;
             self.title = @"Mods";
             self.mods = next;
@@ -221,32 +218,4 @@ UIViewController *daisy_mod_controller(NSURL *root) {
     DaisyModList *list = [[DaisyModList alloc] initWithStyle:UITableViewStyleInsetGrouped];
     list.mods = [[DaisyMods alloc] initWithRoot:root];
     return list;
-}
-
-/* Recovery stays accessible even if a replacement crashes the guest on boot. */
-void daisy_mod_launch(UIViewController *host, NSURL *root, dispatch_block_t start) {
-    DaisyMods *mods = [[DaisyMods alloc] initWithRoot:root];
-    if (daisy_mod_root()) { start(); return; }
-    NSError *error = nil;
-    NSUInteger pending = [mods pendingArchivesInDocuments:documents() error:&error].count;
-    if (error) fprintf(stderr, "DAISY Mods: folder scan failed: %s\n", error.localizedDescription.UTF8String);
-    if (!mods.order.count && !pending) { start(); return; }
-    NSString *message = mods.order.count == 1 ? @"1 mod enabled" :
-        [NSString stringWithFormat:@"%lu mods enabled", (unsigned long)mods.order.count];
-    if (pending) message = [message stringByAppendingFormat:@"\n%lu %@ in Documents/Mods ready to import.",
-        (unsigned long)pending, pending == 1 ? @"archive" : @"archives"];
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:mods.profile message:message preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"Play" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){ start(); }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Manage Mods" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){
-        DaisyModList *list = (DaisyModList *)daisy_mod_controller(root);
-        list.finish = ^{ daisy_mod_launch(host,root,start); };
-        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:list];
-        nav.modalInPresentation = YES;
-        [host presentViewController:nav animated:YES completion:nil];
-    }]];
-    if (mods.order.count) [a addAction:[UIAlertAction actionWithTitle:@"Play Without Mods" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){
-        daisy_mod_skip_once();
-        start();
-    }]];
-    [host presentViewController:a animated:YES completion:nil];
 }

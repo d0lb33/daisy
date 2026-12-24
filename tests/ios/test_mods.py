@@ -21,7 +21,7 @@ class Mods(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.exe = Path(tmp.name) / "probe"
         subprocess.run(["clang", "-fobjc-arc", "-DDAISY_MODS=1", "-Iios", "-Iruntime", "-framework",
-                        "Foundation", "-lz", "ios/game_import.m", "ios/Mods.m", "ios/ModPackage.m",
+                        "Foundation", "-lz", "ios/game_import.m", "ios/zip_stream.m", "ios/zip_blocks.c", "ios/Mods.m", "ios/ModPackage.m",
                         "tests/ios/mods_main.m", "-o", cls.exe], cwd=ROOT, check=True)
 
     def setUp(self):

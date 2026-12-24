@@ -2,23 +2,28 @@
 """Describe and zip a staged game folder for an iOS app built with --external-data.
 
   game_data.py zip <gamedir> <new.zip>      every file the app will ask for, checked after writing
+  game_data.py unzip <game.zip> <newdir>    the game folder again, from such a zip
   game_data.py check <GameFiles.plist> <gamedir>
 
 The app carries GameFiles.plist (path, size, SHA-256) instead of the files. On first launch it imports them from a zip or
-a folder and refuses anything that differs (ios/game_import.m)."""
+a folder and refuses anything that differs (ios/game_import.m). The app can also play from the zip. Files above 1 MB are
+kept there in separately compressed blocks (ios/zip_blocks.h), or as they are when that saves nothing."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
 import plistlib
+import subprocess
 import sys
 import tempfile
+import threading
 import unicodedata
 import zipfile
 
 MANIFEST = "GameFiles.plist"
-STORE_ABOVE = 16 << 20   # game archives rarely shrink; storing them keeps both ends fast
+STREAM_ABOVE = 1 << 20   # DAISY_STREAM_ABOVE in ios/game_import.h
+BLOCKS = ".daisyz"       # DAISY_BLOCKS_SUFFIX in ios/zip_blocks.h
 
 
 def scan(gamedir):
@@ -90,6 +95,36 @@ def check_manifest(manifest, gamedir):
         raise SystemExit(f"Game folder and {MANIFEST} differ: {', '.join(diff[:5])}")
 
 
+def packer(tmp):
+    """tools/pack_blocks.c, compiled into tmp."""
+    here = Path(__file__).resolve().parent
+    out = Path(tmp) / "pack_blocks"
+    subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-O2", "-w", str(here / "pack_blocks.c"),
+                    str(here.parent / "ios" / "zip_blocks.c"), "-lz", "-o", str(out)], check=True)
+    return out
+
+
+def packed(root, files, tmp):
+    """(name, file in blocks or None) for each of files, in order. The next one replaces a packed file."""
+    def send():
+        for i, rel in enumerate(files):
+            tool.stdin.write(f"{root / rel}\t{Path(tmp) / f'{i}{BLOCKS}'}\n")
+        tool.stdin.close()
+    if not files:
+        return
+    tool = subprocess.Popen([str(packer(tmp)), "pack", "-", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    threading.Thread(target=send, daemon=True).start()
+    for i, rel in enumerate(files):
+        said, out = tool.stdout.readline().strip(), Path(tmp) / f"{i}{BLOCKS}"
+        if said not in ("packed", "raw"):
+            raise SystemExit(f"Could not pack {rel}")
+        yield rel, out if said == "packed" else None
+        out.unlink(missing_ok=True)
+    tool.stdout.close()
+    if tool.wait():
+        raise SystemExit("Packing failed")
+
+
 def write_zip(gamedir, dest):
     root, dest = Path(gamedir).resolve(), Path(dest).resolve()
     if os.path.lexists(dest):
@@ -103,15 +138,36 @@ def write_zip(gamedir, dest):
         with zipfile.ZipFile(part, "w", allowZip64=True, strict_timestamps=False) as z:
             for rel in dirs:
                 z.writestr(zipfile.ZipInfo(rel + "/"), b"")
+            sizes = {rel: (root / rel).stat().st_size for rel in files}
+            big = [rel for rel in files if sizes[rel] > STREAM_ABOVE]
             for rel in files:
-                big = (root / rel).stat().st_size > STORE_ABOVE
-                z.write(root / rel, rel, zipfile.ZIP_STORED if big else zipfile.ZIP_DEFLATED, 1)
+                if sizes[rel] <= STREAM_ABOVE:
+                    z.write(root / rel, rel, zipfile.ZIP_DEFLATED, 9)
+            for rel, blocks in packed(root, big, tmp):
+                if blocks:
+                    st = (root / rel).stat()
+                    os.utime(blocks, (st.st_atime, st.st_mtime))
+                    sizes[rel + BLOCKS] = blocks.stat().st_size
+                    del sizes[rel]
+                z.write(blocks or root / rel, rel + BLOCKS if blocks else rel, zipfile.ZIP_STORED)
         with zipfile.ZipFile(part) as z:
-            sizes = {i.filename: i.file_size for i in z.infolist() if not i.is_dir()}
-            if sizes != {rel: (root / rel).stat().st_size for rel in files} or z.testzip() is not None:
+            if sizes != {i.filename: i.file_size for i in z.infolist() if not i.is_dir()} or z.testzip() is not None:
                 raise SystemExit("The zip failed verification")
         os.link(part, dest)   # never replaces an existing file
     return len(files), dest.stat().st_size
+
+
+def unzip(source, dest):
+    dest = Path(dest)
+    dest.mkdir(parents=True)
+    with tempfile.TemporaryDirectory(dir=dest) as tmp, zipfile.ZipFile(source) as z:
+        tool = packer(tmp)
+        for i in z.infolist():
+            out = Path(z.extract(i, dest))
+            if i.filename.endswith(BLOCKS):
+                blocks = out.rename(Path(tmp) / "blocks")
+                subprocess.run([str(tool), "unpack", str(blocks), str(out.with_name(out.name[:-len(BLOCKS)]))], check=True)
+                blocks.unlink()
 
 
 def main():
@@ -120,6 +176,9 @@ def main():
     z = sub.add_parser("zip")
     z.add_argument("gamedir")
     z.add_argument("zip")
+    u = sub.add_parser("unzip")
+    u.add_argument("zip")
+    u.add_argument("newdir")
     c = sub.add_parser("check")
     c.add_argument("manifest")
     c.add_argument("gamedir")
@@ -127,6 +186,9 @@ def main():
     if a.cmd == "zip":
         n, size = write_zip(a.gamedir, a.zip)
         print(f"{a.zip}: {n} files, {size} bytes")
+    elif a.cmd == "unzip":
+        unzip(a.zip, a.newdir)
+        print(f"{a.newdir} has the game's files")
     else:
         check_manifest(a.manifest, a.gamedir)
         print("Names and sizes match")

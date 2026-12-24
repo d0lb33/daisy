@@ -12,6 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gdi.h"
+#define DAISY_ZIP_PLAIN
+#include "../runtime/ZipFS.h"
 #define G(n, r, ...) W64(gdi32, n, r, __VA_ARGS__)
 static NSString *u16s(const uint16_t *s, int n) { if (n < 0) { n = 0; while (s[n]) n++; } return [NSString stringWithCharacters:s length:n]; }
 static NSString *face(NSString *f) { static NSDictionary *m; if (!m) m = [@{@"ms shell dlg": @"Arial", @"ms shell dlg 2": @"Arial", @"ms sans serif": @"Arial", @"segoe ui": @"Arial", @"tahoma": @"Tahoma", @"system": @"Arial", @"consolas": @"Menlo", @"courier": @"Courier New", @"lucida console": @"Menlo", @"calibri": @"Arial", @"cambria": @"Times New Roman", @"ms serif": @"Times New Roman", @"": @"Arial"} retain]; NSString *r = m[f.lowercaseString]; return r ? r : f; }
@@ -40,7 +42,7 @@ G(AddFontMemResourceEx, void *, const void *p, uint32_t n, void *res, uint32_t *
     static uintptr_t next = 0x4600; if (!ok) { CGFontRelease(f); return NULL; }
     if (count) *count = 1; return (void *)next++; } }
 G(RemoveFontMemResourceEx, int, void *h) { (void)h; return 1; }       /* it stays registered: drawn text may still use it */
-static int add_font_file(const char *path) { @autoreleasepool { CFURLRef u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false); if (!u) return 0; CFErrorRef e = NULL; int ok = CTFontManagerRegisterFontsForURL(u, kCTFontManagerScopeProcess, &e) || (e && CFErrorGetCode(e) == kCTFontManagerErrorAlreadyRegistered); if (e) CFRelease(e); CFRelease(u); return ok; } }
+static int add_font_file(const char *path) { @autoreleasepool { (void)daisy_zip_unpack(path); CFURLRef u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false); if (!u) return 0; CFErrorRef e = NULL; int ok = CTFontManagerRegisterFontsForURL(u, kCTFontManagerScopeProcess, &e) || (e && CFErrorGetCode(e) == kCTFontManagerErrorAlreadyRegistered); if (e) CFRelease(e); CFRelease(u); return ok; } }
 #ifdef DAISY_W32
 extern char *win2host(const char *);              /* the 32-bit runtime's path map */
 static int font_path(const char *w, char *o, int n) { char *h = win2host(w); if (!h) return 0; snprintf(o, n, "%s", h); free(h); return 1; }
@@ -213,7 +215,7 @@ W64(gdiplus, GdipCreateBitmapFromStream, int, void *st, gpimg **o) {   /* void *
 W64(gdiplus, GdipCreateBitmapFromFile, int, const uint16_t *f, gpimg **o) {
     if (!f || !o) return 2; *o = 0; char a[1024], h[1024]; int k = 0; for (; f[k] && k < 1023; k++) a[k] = f[k] < 128 ? (char)f[k] : '?'; a[k] = 0;
     int w64_hpath(const char *, char *, int); if (!w64_hpath(a, h, sizeof h)) snprintf(h, sizeof h, "%s", a);
-    NSData *d = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:h]]; if (!d) return 10;   /* FileNotFound */
+    (void)daisy_zip_unpack(h); NSData *d = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:h]]; if (!d) return 10;   /* FileNotFound */
     *o = gp_decode(d.bytes, d.length); return *o ? 0 : 2;
 }
 W64(gdiplus, GdipCreateBitmapFromScan0, int, int w, int h, int stride, uint32_t fmt, const uint8_t *bits, gpimg **o) {
