@@ -222,6 +222,11 @@ NATIVE(ole32, CoUninitialize, 0) { return 0; }
 extern uint32_t dxdiag_create(void);
 NATIVE(ole32, CoCreateInstance, 5) {
     uint32_t *g = P(a[0]);
+    static const uint32_t ds[] = {0x47d4d946, 0x11cf62e8, 0x4544bc93, 0x5453};
+    static const uint32_t ds8[] = {0x3901cc3f, 0x4fa484b5, 0x81aa35ba, 0x9ba0b872};
+    extern uint32_t pe2_dsound_com_create(gp, gp, gp, int);
+    if (!memcmp(g, ds8, 16) || !memcmp(g, ds, 16))
+        return pe2_dsound_com_create(a[4], a[1], a[3], g[0] == ds8[0]);
     if (g[0] == 0xA65B8071) { *(uint32_t *)P(a[4]) = dxdiag_create(); return 0; }    /* CLSID_DxDiagProvider */
     extern uint32_t pe2_wic_create(void);   /* runtime/wic.m: the imaging factory (CLSID_WICImagingFactory, ...Factory2) */
     extern uint32_t pe2_xaudio2_object(const uint32_t *g);   /* runtime/xaudio32.c: XAudio2 2.0-2.7 */

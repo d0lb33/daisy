@@ -163,6 +163,18 @@ static uint32_t ds_create(gp pp) {
     PUTOBJ(pp, d->obj);
     return DS_OK;
 }
+/* The COM factory and the exported functions share the same mixer and vtables. */
+uint32_t pe2_dsound_com_create(gp pp, gp outer, gp iid, int version8) {
+    static const uint32_t unknown[] = {0, 0, 0xc0, 0x46000000};
+    static const uint32_t ds[] = {0x279afa83, 0x11ce4981, 0x200021a5, 0x60e50baf};
+    static const uint32_t ds8[] = {0xc50a7e93, 0x4834f395, 0xa97ff69e, 0x6609e59d};
+    if (!pp || !iid) return 0x80004003u;
+    PUTOBJ(pp, 0);
+    if (outer) return 0x80040110u;  /* CLASS_E_NOAGGREGATION */
+    if (memcmp(P(iid), unknown, 16) && memcmp(P(iid), ds, 16)
+        && (!version8 || memcmp(P(iid), ds8, 16))) return 0x80004002u;
+    return ds_create(pp);
+}
 NATIVE_ORD(dsound, DirectSoundCreate, 1, 3) { return ds_create(a[1]); }
 NATIVE_ORD(dsound, DirectSoundCreate8, 11, 3) { return ds_create(a[1]); }
 /* Two entries, as Windows gives with one sound card: "Primary Sound Driver" with no GUID, then the device itself
