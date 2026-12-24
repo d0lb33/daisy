@@ -34,7 +34,7 @@ uint32_t daisy_touch_poll(xpad physical, uint32_t *packet, xpad *out) {
     if (!before) dispatch_async(dispatch_get_main_queue(), ^{
         [NSNotificationCenter.defaultCenter postNotificationName:ready object:nil];
     });
-    if (trace) fprintf(stderr, "DAISY XInput P1 #%u buttons=%04x LT=%u RT=%u L=%d,%d R=%d,%d\n",
+    if (trace) fprintf(stderr, "DAISY controller P1 #%u buttons=%04x LT=%u RT=%u L=%d,%d R=%d,%d\n",
                        number, p.b, p.lt, p.rt, p.lx, p.ly, p.rx, p.ry);
     return 0;
 }
@@ -591,7 +591,8 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     UISwitch *_show, *_autoHide, *_debug, *_counter, *_haptics, *_rest, *_spin, *_stats, *_metal;
     UISlider *_opacity;
     UISegmentedControl *_lines;
-    BOOL _asleep, _open, _pad;       // _pad: the game reads a controller
+    BOOL _asleep, _open, _pad, _touchKeys;
+    xpad _sent;                      // previous touch state for keyboard transitions
     CGRect _safe;
     NSTimer *_timer, *_fpsTimer;
     uint64_t _framesBefore;
@@ -683,6 +684,7 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     NSMutableArray *groups = [NSMutableArray array];
     if (_pad) [groups addObject:@[@"Controller", @[[self row:@"Show Controls" with:_show], [self opacityRow],
         [self row:@"Auto-Hide" with:_autoHide], [self row:@"Haptics" with:_haptics]],
+        _touchKeys ? @"Left stick moves with WASD. D-pad sends arrows. Menu confirms (Enter), B goes back (Esc). A sends Space, X and Y click left and right. LB holds Shift, RB holds Space. Triggers hold S and W. Right stick uses the number pad." :
         @"Auto-Hide fades the controls 10 seconds after your last touch. Double-tap a stick for L3 or R3."]];
     if (daisy_lines_used()) [groups addObject:@[@"Picture", @[[self row:@"Resolution" with:_lines]],
         @"Auto lowers the resolution when the graphics chip can't keep up and raises it when there is room. The game may pause briefly when it changes."]];
@@ -706,7 +708,7 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     [logs addObject:share];
     list.share = share;
 #endif
-    [groups addObject:@[@"Diagnostics", logs, @"The input log shows what the game reads from the controller."]];
+    [groups addObject:@[@"Diagnostics", logs, _touchKeys ? @"The input log shows keys and mouse buttons sent by the touch controls." : @"The input log shows what the game reads from the controller."]];
     list.groups = groups;
     list.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
         target:self action:@selector(closeSettings)];
@@ -717,6 +719,8 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [NSUserDefaults.standardUserDefaults registerDefaults:@{showKey:@YES,autoKey:@YES,opacityKey:@.84,hapticKey:@YES,restKey:@YES,spinKey:@YES}];
+    _touchKeys = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"DaisyTouchInput"] isEqual:@"keyboard"];
+    _pad = _touchKeys;
     _controls = [UIView new];
     [self addSubview:_controls];
     for (int i=0; i<Count; i++) {
@@ -828,7 +832,33 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     CGFloat top = _debug.on ? CGRectGetMaxY(_status.frame)+4 : CGRectGetMinY(_status.frame)-2;
     _details.frame = CGRectMake(_status.center.x-134,top,268,100);
 }
+// DirectInput games can poll held keys or consume buffered transitions. Merge sources
+// before sending edges, so a trigger and a stick can hold the same key independently.
+- (void)sendKeys:(xpad)p {
+    static const uint8_t vk[] = {0x26,0x28,0x25,0x27,13,9,0x65,0x60,16,32,0,0,32,27,1,2};
+    BOOL held[256] = {0}, previous[256] = {0};
+    for (int i=0; i<2; i++) {
+        xpad t = i ? p : _sent;
+        BOOL *keys = i ? held : previous;
+        for (int j=0; j<16; j++) if (vk[j] && (t.b & (1u<<j))) keys[vk[j]] = YES;
+        keys['W'] = t.ly > 10000 || t.rt;
+        keys['S'] = t.ly < -10000 || t.lt;
+        keys['A'] = t.lx < -10000;
+        keys['D'] = t.lx > 10000;
+        keys[0x68] = t.ry > 10000;
+        keys[0x62] = t.ry < -10000;
+        keys[0x64] = t.rx < -10000;
+        keys[0x66] = t.rx > 10000;
+    }
+    _sent = p;
+    for (int down=0; down<=1; down++) for (int key=1; key<256; key++) {
+        if (previous[key] == held[key] || held[key] != down) continue;
+        daisy_key(key, down, 0);
+        if (_debug.on) fprintf(stderr, "DAISY touch VK %02x %s\n", key, down ? "down" : "up");
+    }
+}
 - (void)reset {
+    if (_touchKeys) [self sendKeys:(xpad){0}];
     for (int i=0; i<Count; i++) {
         [_keys[i] releaseKey];
         _keys[i].lastTap = 0;
@@ -845,6 +875,11 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     xpad p = recent;
     double age = CACurrentMediaTime() - recentTime;
     os_unfair_lock_unlock(&padLock);
+    if (_touchKeys) {
+        _status.text = [NSString stringWithFormat:@"Keyboard + mouse  ·  %04x\nL %6d %6d     R %6d %6d",
+                        _sent.b, _sent.lx, _sent.ly, _sent.rx, _sent.ry];
+        return;
+    }
     NSString *last = @"Ready";
     if (age < 2) {
         NSArray *labels = @[@"↑",@"↓",@"←",@"→",@"Menu",@"View",@"L3",@"R3",@"LB",@"RB",
@@ -1053,9 +1088,12 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     p.lx=x; p.ly=y;
     touch_stick(_keys[Right].offset.x,_keys[Right].offset.y,&x,&y);
     p.rx=x; p.ry=y;
-    os_unfair_lock_lock(&padLock);
-    touch_publish(&state,p,CACurrentMediaTime());
-    os_unfair_lock_unlock(&padLock);
+    if (_touchKeys) [self sendKeys:p];
+    else {
+        os_unfair_lock_lock(&padLock);
+        touch_publish(&state,p,CACurrentMediaTime());
+        os_unfair_lock_unlock(&padLock);
+    }
     if (!held) [self wake];
 }
 @end

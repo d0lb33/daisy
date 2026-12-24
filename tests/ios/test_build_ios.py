@@ -2,6 +2,7 @@
     python3 -m unittest discover -s tests/ios -v
 """
 import os
+import plistlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -15,6 +16,24 @@ import build_ios  # noqa: E402
 
 PROBE64 = os.path.join(HERE, "tests", "ipados64", "data", "probe64.exe")
 LOADER32 = os.path.join(HERE, "tests", "ipados", "data", "loader-test.exe")
+
+
+class TouchInputTest(unittest.TestCase):
+    def test_touch_input_is_opt_in(self):
+        with tempfile.TemporaryDirectory() as out:
+            for mode in ("xinput", "dinput", "keyboard"):
+                opts = {} if mode == "xinput" else {"touch_input": mode}
+                path = build_ios.write_info_plist(out, "Probe", "local.daisy.Probe", 0, **opts)
+                info = plistlib.loads(Path(path).read_bytes())
+                self.assertEqual(info.get("DaisyTouchInput"), None if not opts else mode)
+
+    def test_pe64_rejects_pe32_input_before_build(self):
+        with tempfile.TemporaryDirectory() as out:
+            for mode in ("keyboard", "dinput"):
+                r = subprocess.run([sys.executable, "-B", build_ios.__file__, os.path.dirname(PROBE64), out,
+                                    os.path.basename(PROBE64), "--touch-input", mode], capture_output=True, text=True)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("require a PE32 executable", r.stderr)
 
 
 class CStringTest(unittest.TestCase):

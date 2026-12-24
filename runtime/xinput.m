@@ -14,3 +14,15 @@ NATIVE_ORD(D, XInputSetState, 3, 2) { return xstate(a[0], 0, 0, 0); } \
 NATIVE_ORD(D, XInputGetStateEx, 100, 2) { return xi_state(a, 1); }
 
 XI(XINPUT1_1) XI(XINPUT1_2) XI(XINPUT1_3) XI(XINPUT1_4) XI(XINPUT9_1_0)
+
+#ifdef DAISY_TOUCH_CONTROLLER
+/* DirectInput is opt-in so games that support both APIs don't get a duplicate pad. */
+int pe2_di_pad(xpad *p) {
+    static dispatch_once_t once;
+    static BOOL enabled;
+    dispatch_once(&once, ^{
+        enabled = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"DaisyTouchInput"] isEqual:@"dinput"];
+    });
+    return enabled && (!p || xstate(0, NULL, p, 0) == 0);
+}
+#endif

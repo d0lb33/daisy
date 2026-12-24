@@ -1,6 +1,7 @@
 /* gdi32, dinput8, dsound, winmm, ole32/oleaut32, crypt32, psapi, avifil32 and advapi32 token calls for the client. */
 #include "pe2.h"
 #include "input.h"
+#include "dinput_pad.h"
 #include <TargetConditionals.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -83,6 +84,7 @@ typedef struct { uint32_t offset, data, time, sequence, app; } di_event;
 enum { DI_QUEUE = 256 };
 typedef struct { uint32_t vtbl, ref, kind, exclusive, acquired; int32_t lx, ly, lz; uint8_t lastbtn[8]; uint32_t seq;
     uint32_t size, offset[256]; /* canonical DIK / DIMOUSESTATE2 offset -> application offset */
+    di_pad pad;
     di_event events[DI_QUEUE];
     uint32_t head, count;
 } didev;
@@ -106,15 +108,24 @@ COM(IDirectInput8A, CreateDevice, 4) {
     uint32_t *g = P(a[1]);
     didev *d = com_new(g_did_vt, sizeof(didev));
     d->kind = g[0] == 0x6F1D2B61 ? 1 : g[0] == 0x6F1D2B60 ? 2 : 0;    /* GUID_SysKeyboard / GUID_SysMouse */
+    if (g[0] == pad_guid && pe2_di_pad(NULL)) { d->kind = 3; pad_init(&d->pad); }
     if (!d->kind) { fprintf(stderr, "pe2: dinput CreateDevice unknown guid %08x\n", g[0]); return 0x80040154; }
     *(uint32_t *)P(a[2]) = A32(d);
     return 0;
 }
 static void di_info(uint32_t *info, uint32_t kind, uint32_t size) {
     uint32_t guid[] = {kind == 1 ? 0x6f1d2b61 : 0x6f1d2b60, 0x11cfd5a0, 0x4544c7bf, 0x5453};
+    if (kind == 3) guid[0] = pad_guid;
     memset(info, 0, size);
     info[0] = size;
     memcpy(info + 1, guid, 16); memcpy(info + 5, guid, 16);
+    if (kind == 3) {
+        info[9] = 0x215; /* DI8DEVTYPE_GAMEPAD, standard */
+        strcpy((char *)(info + 10), "DAISY Gamepad");
+        strcpy((char *)(info + 75), "DAISY Gamepad");
+        if (size == 580) info[144] = 1 | (5u << 16); /* Generic Desktop, Game Pad */
+        return;
+    }
     info[9] = kind == 1 ? 0x413 : 0x212;
     strcpy((char *)(info + 10), kind == 1 ? "Keyboard" : "Mouse");
     strcpy((char *)(info + 75), kind == 1 ? "System Keyboard" : "System Mouse");
@@ -123,9 +134,10 @@ COM(IDirectInput8A, EnumDevices, 5) {
     if (!a[2]) return 0x80070057;
     if (getenv("PE2_INPUTLOG")) fprintf(stderr, "pe2: DInput enum class %u flags %#x\n", a[1], a[4]);
     if (a[4] & 0x100) return 0; /* DIEDFL_FORCEFEEDBACK */
-    for (uint32_t kind = 1; kind <= 2; kind++) {
-        uint32_t cls = kind == 1 ? 3 : 2;
-        if (a[1] && a[1] != cls && a[1] != cls + 0x10) continue;
+    for (uint32_t kind = 1; kind <= 3; kind++) {
+        if (kind == 3 && !pe2_di_pad(NULL)) continue;
+        uint32_t cls = kind == 1 ? 3 : kind == 2 ? 2 : 4;
+        if (a[1] && a[1] != cls && a[1] != (kind == 3 ? 0x15 : cls + 0x10)) continue;
         uint32_t *info = lo_alloc(580, 1);
         if (!info) return 0x8007000e;
         di_info(info, kind, 580);
@@ -159,9 +171,23 @@ COM(IDirectInputDevice8A, GetCapabilities, 2) {
     uint32_t *c = P(a[1]); didev *d = P(a[0]);
     if (!a[1] || (c[0] != 44 && c[0] != 24)) return 0x80070057;
     memset(c + 1, 0, c[0] - 4);
+    if (d->kind == 3) {
+        c[1] = 1; c[2] = 0x215; c[3] = DI_AXES; c[4] = DI_BUTTONS; c[5] = 1;
+        return 0;
+    }
     c[1] = 5; c[2] = d->kind == 1 ? 0x413 : 0x212;
     c[3] = d->kind == 2 ? 3 : 0; c[4] = d->kind == 1 ? sizeof di_keys : 8;
     return 0;
+}
+static void di_pad_info(uint32_t *info, unsigned i) {
+    static const char *axis[] = {"X Axis", "Y Axis", "Z Axis", "Z Rotation"};
+    memset(info, 0, 316);
+    info[0] = 316; info[1] = pad_object_guid(i);
+    info[2] = 0x11cfc9f3; info[3] = 0x4544c7bf; info[4] = 0x5453;
+    info[5] = pad_offset(i); info[6] = pad_type(i);
+    if (i < DI_AXES) { info[7] = 0x100; strcpy((char *)(info+8), axis[i]); }
+    else if (i == DI_POV) strcpy((char *)(info+8), "POV");
+    else snprintf((char *)(info+8), 260, "Button %u", i-DI_BUTTON0);
 }
 COM(IDirectInputDevice8A, EnumObjects, 4) {
     if (!a[1]) return 0x80070057;
@@ -169,6 +195,16 @@ COM(IDirectInputDevice8A, EnumObjects, 4) {
     int keyboard = d->kind == 1;
     uint32_t *info = lo_alloc(316, 1); /* DIDEVICEOBJECTINSTANCEA */
     if (!info) return 0x8007000e;
+    if (d->kind == 3) {
+        for (unsigned i = 0; i < DI_OBJECTS; i++) {
+            if (a[3] && !(a[3] & pad_type(i) & 255)) continue;
+            di_pad_info(info, i);
+            uint32_t args[] = {A32(info), a[2]};
+            if (!pe2_callback(a[1], args, 2)) break;
+        }
+        lo_free(info);
+        return 0;
+    }
     for (unsigned i = 0; i < (keyboard ? sizeof di_keys : 11); i++) {
         int axis = !keyboard && i < 3;
         unsigned type = axis ? 1 : 4;
@@ -190,8 +226,31 @@ COM(IDirectInputDevice8A, EnumObjects, 4) {
     lo_free(info);
     return 0;
 }
-COM(IDirectInputDevice8A, GetProperty, 3) { return 0; }
-COM(IDirectInputDevice8A, SetProperty, 3) { return 0; }
+static uint32_t di_property(uint32_t *a, int set) {
+    didev *d = P(a[0]);
+    /* DIPROP_JOYSTICKID is zero-based. Returning success without writing it
+       can make the game drop the device when it assigns pads to players. */
+    if (d->kind == 3 && a[1] == 15 && !set) {
+        uint32_t *prop = P(a[2]);
+        if (!a[2] || prop[0] != 20 || prop[1] != 16) return 0x80070057;
+        prop[4] = 0;
+        return 0;
+    }
+    if (d->kind != 3 || a[1] != 4) return 0; /* DIPROP_RANGE */
+    uint32_t *h = P(a[2]);
+    if (!a[2] || h[0] != 24 || h[1] != 16 || (set && (int32_t)h[4] >= (int32_t)h[5])) return 0x80070057;
+    int matched = 0;
+    for (unsigned i=0; i<DI_AXES; i++) {
+        unsigned offset = d->size ? d->offset[pad_offset(i)] : pad_offset(i);
+        if (h[3] && !(h[3] == 1 && h[2] == offset) && !(h[3] == 2 && (h[2] & 0xffffff) == pad_type(i))) continue;
+        if (set) { d->pad.low[i] = h[4]; d->pad.high[i] = h[5]; }
+        else { h[4] = d->pad.low[i]; h[5] = d->pad.high[i]; }
+        matched = 1;
+    }
+    return matched ? 0 : 0x80070057;
+}
+COM(IDirectInputDevice8A, GetProperty, 3) { return di_property(a, 0); }
+COM(IDirectInputDevice8A, SetProperty, 3) { return di_property(a, 1); }
 COM(IDirectInputDevice8A, Acquire, 1) {
     didev *d = P(a[0]); if (d->acquired) return 1;   /* S_FALSE, no effect: pending motion must survive */
     d->acquired = 1;
@@ -206,6 +265,21 @@ COM(IDirectInputDevice8A, GetDeviceState, 3) {
     if (!d->acquired) return 0x8007000C;           /* DIERR_NOTACQUIRED */
     if (!a[2] || !a[1] || (d->size && a[1] != d->size)) return 0x80070057;
     uint8_t *out = P(a[2]);
+    if (d->kind == 3) {
+        if (!d->size && a[1] != 80 && a[1] != 272) return 0x80070057;
+        xpad p = {0};
+        if (!pe2_di_pad(&p)) return 0x8007001e;
+        uint32_t values[DI_OBJECTS];
+        pad_values(&d->pad, p, values);
+        memset(out, 0, a[1]);
+        if (!d->size) memset(out+32, 0xff, 16);
+        for (unsigned i=0; i<DI_OBJECTS; i++) {
+            unsigned off = pad_offset(i);
+            if (d->size) off = d->offset[off];
+            if (off != UINT32_MAX) memcpy(out+off, values+i, i < DI_BUTTON0 ? 4 : 1);
+        }
+        return 0;
+    }
     if (!d->size && a[1] > (d->kind == 1 ? 256 : 20)) return 0x80070057;
     memset(out, 0, a[1]);
     if (d->kind == 1) {
@@ -246,7 +320,16 @@ COM(IDirectInputDevice8A, GetDeviceData, 5) {
     uint32_t *count = P(a[3]);
     if (!d->acquired) { *count = 0; return 0x8007000C; }
     uint32_t now = (uint32_t)(pe2_clock_ns() / 1000000);
-    if (d->kind == 1) {
+    if (d->kind == 3) {
+        xpad p = {0};
+        if (!pe2_di_pad(&p)) return 0x8007001e;
+        uint32_t values[DI_OBJECTS];
+        pad_values(&d->pad, p, values);
+        for (unsigned i=0; i<DI_OBJECTS; i++) if (values[i] != d->pad.last[i]) {
+            di_queue(d, pad_offset(i), values[i], now);
+            d->pad.last[i] = values[i];
+        }
+    } else if (d->kind == 1) {
         uint8_t sc; int down; uint32_t t, seq;
         while (pe2_dik_pop(&sc, &down, &t, &seq))
             di_queue(d, sc, down ? 0x80 : 0, now);
@@ -286,6 +369,19 @@ COM(IDirectInputDevice8A, SetDataFormat, 2) {
     for (unsigned i = 0; i < f[4]; i++) {
         const uint32_t *o = (const uint32_t *)P(f[5]) + 4*i;
         unsigned type = o[2] & 255, instance = (o[2] >> 8) & 0xffff;
+        if (d->kind == 3) {
+            unsigned j;
+            for (j=0; j<DI_OBJECTS; j++) {
+                if (!(type & pad_type(j) & 255) || map[pad_offset(j)] != UINT32_MAX) continue;
+                if (instance != 0xffff && instance != (pad_type(j) >> 8)) continue;
+                if (o[0] && *(uint32_t *)P(o[0]) != pad_object_guid(j)) continue;
+                if (o[1] >= f[3] || f[3] - o[1] < (j < DI_BUTTON0 ? 4u : 1u)) return 0x80070057;
+                map[pad_offset(j)] = o[1];
+                break;
+            }
+            if (j == DI_OBJECTS && !(o[2] & 0x80000000u)) return 0x80070057;
+            continue;
+        }
         int axis = d->kind == 2 && (type & 3);
         unsigned base = d->kind == 1 || axis ? 0 : 12;
         unsigned limit = d->kind == 1 ? 256 : axis ? 3 : 8;

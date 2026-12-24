@@ -393,6 +393,16 @@ static uint32_t sendKey(uint8_t vk, uint8_t scan, BOOL down) {      // returns t
 /* A key of the on-screen keyboard or its toolbar (ios/TouchController.m). ch is the character typed with it, or 0; vk is 0
    for a character no key has. TranslateMessage makes no characters here, so Ctrl's and Return's are made as well. */
 void daisy_key(int vk, int down, int ch) {
+    if (vk == 1 || vk == 2) {
+        updatePointer(g_active_hwnd, CGPointMake(g_cursor_x, g_cursor_y),
+                      vk == 1 ? (down ? WM_LBUTTONDOWN : WM_LBUTTONUP) : (down ? WM_RBUTTONDOWN : WM_RBUTTONUP));
+        return;
+    }
+    if (vk >= 0x60 && vk <= 0x69) {
+        static const uint8_t keypad[] = {82,79,80,81,75,76,77,71,72,73};
+        sendKey(vk, keypad[vk-0x60], down);
+        return;
+    }
     uint32_t lp = 1;
     for (int code = UIKeyboardHIDUsageKeyboardA; vk && code <= UIKeyboardHIDUsageKeyboardRightAlt; code++) {
         static const struct { uint8_t vk, scan; } marks[] = {{0xbd,12},{0xbb,13},{0xdb,26},{0xdd,27},{0xba,39},{0xde,40},{0xc0,41},{0xdc,43},{0xbc,51},{0xbe,52},{0xbf,53}};

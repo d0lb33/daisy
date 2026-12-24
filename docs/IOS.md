@@ -214,11 +214,20 @@ A new renderer joins by taking its drawables from `daisy_next_drawable` and call
 
 ### Touch controller
 
-New iOS projects from `tools/build_ios.py` include a UIKit controller for XInput games.
+The UIKit pad defaults to XInput. Select the input method at build time with `--touch-input`.
+
+| Mode | Games | What the game receives |
+|---|---|---|
+| `xinput` (default) | PE32 and PE32+ | Player one through XInput |
+| `dinput` | PE32 DirectInput 8 | One gamepad with X, Y, Z and Rz axes, 12 buttons and a POV hat. Touch and the first paired extended controller share it. Triggers act as buttons. Force feedback is unsupported. |
+| `keyboard` | PE32 games with keyboard and mouse controls | Left stick sends WASD, right stick sends keypad directions and D-pad sends arrows. Menu sends Enter, View sends Tab, A sends Space and B sends Escape. X and Y click left and right. LB and RB send Shift and Space. LT and RT send S and W. |
+
+DirectInput mode supports both immediate and buffered reads. Check **Input Log** for a rising read count, then confirm the game actually responds. The game controls its own tutorial text. Keyboard mode shows the pad on the first frame and sends key transitions even if the game never queries a controller.
+
 For an existing generated project, add `ios/TouchController.m` and `ios/PerfMonitor.m` to the app target
 (with ARC) and `DAISY_TOUCH_CONTROLLER=1` to its preprocessor definitions, or
-regenerate the project. The overlay appears when the game first reads player one.
-It does not convert taps to keyboard events. Games that switch prompts based on
+regenerate the project. In gamepad modes the overlay appears when the game first reads player one.
+Games that switch prompts based on
 the last input may need a first D-pad or stick movement.
 
 - Drag either stick to move or look. Double-tap a stick for L3 or R3 and hold
@@ -245,11 +254,11 @@ the last input may need a first D-pad or stick movement.
   draws itself, such as Unity's, need the button. The picture may slide up but
   keeps its size and resolution.
 - **Haptics** taps when a button goes down.
-- **Input Log** shows the player-one read count, packet number, recent
+- In gamepad modes, **Input Log** shows the player-one read count, packet number, recent
   buttons and stick axes. Changes read by the game also go to stderr in the
   session log when diagnostics are enabled. Input logging is off by default.
   Preferences are saved per app.
-- Player one remains connected when the overlay fades or is hidden. A physical
+- In gamepad modes, player one remains connected when the overlay fades or is hidden. A physical
   controller shares that slot. Its buttons work alongside touch, and a moved
   virtual stick takes over its corresponding axis pair until centered.
 

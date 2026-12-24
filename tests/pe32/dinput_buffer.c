@@ -7,7 +7,10 @@ static _Alignas(16) uint8_t guest[16384];
 #define P(x) ((void *)(guest + (uint32_t)(x)))
 #undef PE2_REG
 #define PE2_REG(dll, nm, bytes, ord, fl) static uint64_t n_##dll##_##nm(uint32_t *a)
+#define PE2_TEST_PAD
 #include "../../runtime/client_misc.c"
+static xpad pad;
+int pe2_di_pad(xpad *out) { if (out) *out = pad; return 1; }
 
 uint8_t pe2_mouse_btn[8], pe2_mouse_press[8], pe2_dik[256];
 int32_t pe2_mouse_dx, pe2_mouse_dy, pe2_mouse_dz;
@@ -56,5 +59,46 @@ int main(void) {
     assert(read_one(0, 1).data == 0x80);
     assert(read_one(0, 1).data == 0);
     read_one(0, 0);
+    d->kind = 3;
+    pad_init(&d->pad);
+    uint32_t *prop = P(256);
+    memcpy(prop, (uint32_t[]){20,16,0,0,0xbad}, 20);
+    assert(!n_IDirectInputDevice8A_GetProperty((uint32_t[]){1024,15,256}));
+    assert(prop[4] == 0);
+    prop[0] = 16;
+    assert(n_IDirectInputDevice8A_GetProperty((uint32_t[]){1024,15,256}));
+    uint32_t *caps = P(288);
+    caps[0] = 44;
+    assert(!n_IDirectInputDevice8A_GetCapabilities((uint32_t[]){1024,288}));
+    assert(caps[2] == 0x215 && caps[3] == 4 && caps[4] == 12 && caps[5] == 1);
+    read_one(0, 0);
+    pad = (xpad){.lx = -32768, .ly = 32767, .rx=32767, .b=0x1009, .lt=255};
+    assert(!n_IDirectInputDevice8A_GetDeviceState((uint32_t[]){1024,80,352}));
+    uint32_t *joy = P(352);
+    assert(!joy[0] && !joy[1] && joy[2] == 65535 && joy[5] == 32768);
+    assert(joy[8] == 4500 && joy[9] == UINT32_MAX);
+    assert(guest[352+48] == 128 && guest[352+54] == 128);
+    // Custom positions for a button, the POV and a GUID-selected axis.
+    memcpy(P(128), (uint32_t[]){24,16,1,12,3,160}, 24);
+    *(uint32_t *)P(224) = 0xa36d02e0;
+    memcpy(P(160), (uint32_t[]){0,0,4,0, 0,4,16,0, 224,8,0xffff03,0}, 48);
+    assert(!n_IDirectInputDevice8A_SetDataFormat((uint32_t[]){1024,128}));
+    memcpy(prop, (uint32_t[]){24,16,8,1,-1000,1000}, 24);
+    assert(!n_IDirectInputDevice8A_SetProperty((uint32_t[]){1024,4,256}));
+    assert(!n_IDirectInputDevice8A_GetDeviceState((uint32_t[]){1024,12,352}));
+    assert(joy[0] == 128 && joy[1] == 4500 && (int32_t)joy[2] == -1000);
+    preview = read_one(1,1);
+    actual = read_one(0,1);
+    assert(!memcmp(&preview,&actual,sizeof actual) && actual.offset == 8 && (int32_t)actual.data == -1000);
+    assert(read_one(0,1).offset == 4);
+    assert(read_one(0,1).data == 128);
+    pad = (xpad){0};
+    assert(read_one(0,1).data == 0 && read_one(0,1).data == UINT32_MAX);
+    release = read_one(0,1);
+    assert(release.offset == 0 && !release.data);
+    read_one(0,0);
+    *(uint32_t *)P(196) = 9;
+    assert(n_IDirectInputDevice8A_SetDataFormat((uint32_t[]){1024,128}));
+    puts("PASS: joystick ID, axes, range, POV, triggers, custom format and buffered gamepad events");
     puts("PASS: custom keyboard layout, stable peek and single-event mouse reads");
 }

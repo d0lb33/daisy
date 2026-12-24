@@ -218,6 +218,19 @@ int main(void) {
         assert(![hud hitTest:group.subviews[AKey].center withEvent:nil]);
         [hud wake];
         assert([hud hitTest:a.center withEvent:nil] == a);
+        // Keyboard mode shares a key between the stick and the trigger. Only the
+        // last release should lift it. Losing focus must also release mouse buttons.
+        [hud setValue:@YES forKey:@"touchKeys"];
+        typed_keys[0] = 0;
+        [hud sendKeys:(xpad){.ly=22000}];
+        [hud sendKeys:(xpad){.ly=30000, .rt=255}];
+        [hud sendKeys:(xpad){.rt=255, .b=0x4000}];
+        [hud reset];
+        expectKeys("+57 +1 -1 -57 ", .01);
+        [hud sendKeys:(xpad){.b=0x10}];
+        [hud sendKeys:(xpad){.b=0x2000}];
+        [hud reset];
+        expectKeys("+d -d +1b -1b ", .01);
         puts("Passed UIKit routing, button, stick, combination and cancellation checks");
     }
 }
