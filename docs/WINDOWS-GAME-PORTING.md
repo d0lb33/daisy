@@ -181,9 +181,11 @@ tests/d3d8/build.sh "$work/D8Test"
   --auto --d3d8to9 "$bridge" --arch arm64
 ```
 
-Use the sandboxed wrapper and shader helper described above with the staged test directory as `data`. A passing run prints `D3D8 center ff8000 corner 204080` and exits successfully after presenting. This covers device creation, a fixed-function triangle and back-buffer readback. Games that assemble shaders with D3DX or use other device features need separate testing.
+Use the sandboxed wrapper and shader helper described above with the staged test directory as `data`. A passing run prints `D3D8 light readback and state block OK` and `D3D8 center ff8000 corner 204080`, then exits successfully after presenting. It checks that the bridge can retrieve light properties and restore them through full and partial state blocks. It also checks device creation, a fixed-function triangle and back-buffer readback. Games that assemble shaders with D3DX or use other device features need separate testing.
 
 If video playback works but the first 3D scene fails during shader creation, check whether the bridge loads D3DX dynamically. Stage the matching x86 DirectX redistributables from the game installation in the private copy before conversion. For example, check for both `d3dx9_43.dll` and `D3DCompiler_43.dll` when the bridge requests version 43. Verify the converted module list and test the first 3D scene.
+
+If animated models appear dark while the world renders correctly, check for `SetLight` and `GetLight` in a short `PE2_TRACE_NAT=Light` trace. Some engines read back these lights to build their own vertex shader constants. Compare the diffuse colors and directions with the constants on an affected draw. The light storage test covers this readback path. Full fixed-function light evaluation requires separate testing.
 
 For a PE32 menu that draws but ignores input, use `PE2_INPUTLOG=1` during a short sandboxed test. Check device enumeration, requested data layouts and acquisition. Test a press and release and then a second menu transition. A program can use buffered DirectInput with a preview followed by a one-event read. The two calls must see the same event. Turn off input logging before ordinary play.
 

@@ -58,7 +58,21 @@ typedef struct {
     uint8_t rs[256], tss[8][33], samp[20][14], tex[20], stream[16], streamfreq[16], vsf[256], psf[224], vsi[16], psi[16], vsb[16], psb[16], xf[512], clip[6];
     uint8_t indices, decl, fvf, vs, ps, vp, scissor, material;
 } smask;
-typedef struct { dstate s; smask m; } sblock;
+/* D3DLIGHT9 has the same layout for both guest widths. Light indices are
+   sparse DWORDs. MaxActiveLights limits simultaneous use, not the indices. */
+typedef struct {
+    uint32_t type;
+    float diffuse[4], specular[4], ambient[4], position[3], direction[3];
+    float range, falloff, attenuation[3], theta, phi;
+} d9_light;
+_Static_assert(sizeof(d9_light) == 104, "D3DLIGHT9 layout");
+typedef struct d9_light_entry {
+    struct d9_light_entry *next;
+    uint32_t index;
+    d9_light light;
+    uint8_t enabled, record_light, record_enable;
+} d9_light_entry;
+typedef struct { dstate s; smask m; d9_light_entry *lights; } sblock;
 
 /* D3DPRESENT_PARAMETERS, kept as the 14 dwords of the 32-bit layout. On 64-bit the window handle (dword 7) is
    8 bytes at offset 32, which moves the last six fields up two dwords. */
@@ -81,7 +95,7 @@ typedef struct {
     id<MTLDevice> dev; id<MTLCommandQueue> q; CAMetalLayer *layer;
     id<MTLCommandBuffer> cmd; id<MTLRenderCommandEncoder> enc; uint64_t enc_serial;   /* counts encoders: each starts with nothing bound */
     uint64_t submit; _Atomic uint64_t done; dispatch_semaphore_t inflight;
-    dstate s; sblock *rec;
+    dstate s; sblock *rec; d9_light_entry *lights;
     uint32_t pp[14]; gp hwnd;
     res *bb, *ds_auto, *rt[4], *ds;
     float clear_color[4]; float clear_z; uint32_t clear_stencil; int clear_flags;

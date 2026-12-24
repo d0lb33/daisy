@@ -413,7 +413,15 @@ static const char *DEV_M[] = {"QueryInterface","AddRef","Release","TestCooperati
  "SetPixelShaderConstantB","GetPixelShaderConstantB","DrawRectPatch","DrawTriPatch","DeletePatch","CreateQuery"};
 static uint32_t g_dev_vt;
 
+static void free_lights(d9_light_entry **head) {
+    while (*head) {
+        d9_light_entry *l = *head;
+        *head = l->next;
+        free(l);
+    }
+}
 static void state_defaults(device *d) {
+    free_lights(&d->lights);
     dstate *s = &d->s; memset(s, 0, sizeof *s);
     uint32_t *rs = s->rs;
     rs[7] = d->pp[9] ? 1 : 0; rs[8] = 3; rs[9] = 2; rs[14] = 1; rs[16] = 1; rs[19] = 2; rs[20] = 1; rs[22] = 3; rs[23] = 4;
@@ -994,10 +1002,57 @@ COM(IDirect3DDevice9, SetScissorRect, 2) { DEV; memcpy(ST(d)->scissor, P(a[1]), 
 COM(IDirect3DDevice9, GetScissorRect, 2) { DEV; memcpy(P(a[1]), d->s.scissor, 16); return 0; }
 COM(IDirect3DDevice9, SetMaterial, 2) { DEV; memcpy(ST(d)->material, P(a[1]), 68); if (MK(d)) MK(d)->material = 1; return 0; }
 COM(IDirect3DDevice9, GetMaterial, 2) { DEV; memcpy(P(a[1]), d->s.material, 68); return 0; }
-COM(IDirect3DDevice9, SetLight, 3) { return 0; }
-COM(IDirect3DDevice9, GetLight, 3) { memset(P(a[2]), 0, 104); return 0; }
-COM(IDirect3DDevice9, LightEnable, 3) { return 0; }
-COM(IDirect3DDevice9, GetLightEnable, 3) { *(uint32_t *)P(a[2]) = 0; return 0; }
+/* Engines can read back fixed-function lights to build programmable vertex
+   shader constants, including when fixed-function lighting itself is off. */
+static d9_light_entry *light_entry(d9_light_entry **head, uint32_t index, int create) {
+    for (d9_light_entry *l = *head; l; l = l->next)
+        if (l->index == index) return l;
+    if (!create) return NULL;
+    d9_light_entry *l = calloc(1, sizeof *l);
+    if (!l) return NULL;
+    l->index = index;
+    /* LightEnable on an unassigned index defines a white directional light. */
+    l->light.type = 3;
+    l->light.diffuse[0] = l->light.diffuse[1] = l->light.diffuse[2] = 1;
+    l->light.direction[2] = 1;
+    l->next = *head;
+    *head = l;
+    return l;
+}
+COM(IDirect3DDevice9, SetLight, 3) {
+    DEV;
+    if (!a[2]) return D3DERR_INVALIDCALL;
+    d9_light light;
+    memcpy(&light, P(a[2]), sizeof light);
+    if (light.type < 1 || light.type > 3) return D3DERR_INVALIDCALL;
+    d9_light_entry *l = light_entry(d->rec ? &d->rec->lights : &d->lights, a[1], 1);
+    if (!l) return 0x8007000e;
+    l->light = light;
+    if (d->rec) l->record_light = 1;
+    return D3D_OK;
+}
+COM(IDirect3DDevice9, GetLight, 3) {
+    DEV;
+    d9_light_entry *l = light_entry(&d->lights, a[1], 0);
+    if (!a[2] || !l) return D3DERR_INVALIDCALL;
+    memcpy(P(a[2]), &l->light, sizeof l->light);
+    return D3D_OK;
+}
+COM(IDirect3DDevice9, LightEnable, 3) {
+    DEV;
+    d9_light_entry *l = light_entry(d->rec ? &d->rec->lights : &d->lights, a[1], 1);
+    if (!l) return 0x8007000e;
+    l->enabled = a[2] != 0;
+    if (d->rec) l->record_enable = 1;
+    return D3D_OK;
+}
+COM(IDirect3DDevice9, GetLightEnable, 3) {
+    DEV;
+    d9_light_entry *l = light_entry(&d->lights, a[1], 0);
+    if (!a[2] || !l) return D3DERR_INVALIDCALL;
+    *(uint32_t *)P(a[2]) = l->enabled ? 128 : 0;
+    return D3D_OK;
+}
 COM(IDirect3DDevice9, SetClipPlane, 3) { DEV; if (a[1] < 6) { memcpy(ST(d)->clip[a[1]], P(a[2]), 16); if (MK(d)) MK(d)->clip[a[1]] = 1; } return 0; }
 COM(IDirect3DDevice9, GetClipPlane, 3) { DEV; if (a[1] < 6) memcpy(P(a[2]), d->s.clip[a[1]], 16); return 0; }
 COM(IDirect3DDevice9, SetStreamSource, 5) {
@@ -1055,12 +1110,29 @@ static void sb_apply(device *d, sblock *b, int capture) {
     if (m->vp) { memcpy(dst->vp, src->vp, sizeof dst->vp); memcpy(dst->vpz, src->vpz, 8); }
     if (m->scissor) memcpy(dst->scissor, src->scissor, 16);
     if (m->material) memcpy(dst->material, src->material, 68);
+    for (d9_light_entry *saved = b->lights; saved; saved = saved->next) {
+        d9_light_entry *live = light_entry(&d->lights, saved->index, !capture);
+        if (!live) continue;
+        d9_light_entry *to = capture ? saved : live, *from = capture ? live : saved;
+        if (saved->record_light) to->light = from->light;
+        if (saved->record_enable) to->enabled = from->enabled;
+    }
 }
 static void sb_alive(res *r) { pthread_mutex_lock(&g_dying_lock); r->next = g_blocks; g_blocks = r; pthread_mutex_unlock(&g_dying_lock); }
 COM(IDirect3DDevice9, CreateStateBlock, 3) {
-    DEV; res *r = res_new(K_SB); sblock *b = calloc(1, sizeof *b); r->sb = b;
+    DEV;
+    sblock *b = calloc(1, sizeof *b);
+    if (!b) return 0x8007000e;
     memset(&b->m, 1, sizeof b->m);
+    if (a[1] == 1 || a[1] == 3) { /* D3DSBT_ALL or D3DSBT_VERTEXSTATE */
+        for (d9_light_entry *l = d->lights; l; l = l->next) {
+            d9_light_entry *saved = light_entry(&b->lights, l->index, 1);
+            if (!saved) { free_lights(&b->lights); free(b); return 0x8007000e; }
+            saved->record_light = saved->record_enable = 1;
+        }
+    }
     sb_apply(d, b, 1);
+    res *r = res_new(K_SB); r->sb = b;
     sb_alive(r);
     PUTOBJ(a[2], r->obj); return 0;
 }
@@ -1075,7 +1147,11 @@ COM(D3DStateBlock, Release, 1) {
     while (n && !atomic_compare_exchange_weak(&r->ref, &n, n - 1)) {}
     if (n == 1) {
         pthread_mutex_lock(&g_dying_lock);
-        for (res **pp = &g_blocks; *pp; pp = &(*pp)->next) if (*pp == r) { *pp = r->next; free(r->sb); r->sb = 0; spare(r); break; }
+        for (res **pp = &g_blocks; *pp; pp = &(*pp)->next) if (*pp == r) {
+            *pp = r->next;
+            free_lights(&((sblock *)r->sb)->lights);
+            free(r->sb); r->sb = 0; spare(r); break;
+        }
         pthread_mutex_unlock(&g_dying_lock);
     }
     return n ? n - 1 : 0;

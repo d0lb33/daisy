@@ -21,6 +21,47 @@ int _fltused = 0x9875;
 
 static int __stdcall window_proc(Ptr w, U msg, U wp, int lp) { return DefWindowProcA(w, msg, wp, lp); }
 
+/* Some D3D8 engines use the device as storage for shader lighting. Check
+   the actual bridge and device methods, including an index beyond the
+   simultaneous hardware light count. */
+static int lights(Ptr dev) {
+    static U input[26] = { [0] = 3, [1] = 0x3f800000, [3] = 0x3f000000,
+                           [16] = 0xbf800000, [25] = 0x3e800000 };
+    U output[26], enabled = 0, block = 0;
+    CHECK(METHOD(dev, 44, U,Ptr)(dev, 17, input));
+    CHECK(METHOD(dev, 47, U,Ptr)(dev, 17, &enabled));
+    if (enabled) return 2;
+    CHECK(METHOD(dev, 46, U,U)(dev, 17, 1));
+    CHECK(METHOD(dev, 46, U,U)(dev, 3, 1));
+    CHECK(METHOD(dev, 45, U,Ptr)(dev, 3, output));
+    if (output[0] != 3 || output[1] != 0x3f800000 || output[18] != 0x3f800000) return 3;
+    CHECK(METHOD(dev, 57, U,Ptr)(dev, 1, &block)); /* D3DSBT_ALL */
+    CHECK(METHOD(dev, 46, U,U)(dev, 17, 0));
+    CHECK(METHOD(dev, 44, U,Ptr)(dev, 17, output));
+    CHECK(METHOD(dev, 54, U)(dev, block));
+    CHECK(METHOD(dev, 56, U)(dev, block));
+    CHECK(METHOD(dev, 47, U,Ptr)(dev, 17, &enabled));
+    if (!enabled) return 4;
+    CHECK(METHOD(dev, 45, U,Ptr)(dev, 17, output));
+    for (U i = 0; i < 26; i++) if (input[i] != output[i]) return 5;
+    /* Recording just the enable flag must not overwrite changed properties. */
+    CHECK(METHOD(dev, 52)(dev)); /* BeginStateBlock */
+    CHECK(METHOD(dev, 46, U,U)(dev, 17, 0));
+    CHECK(METHOD(dev, 53, Ptr)(dev, &block));
+    CHECK(METHOD(dev, 47, U,Ptr)(dev, 17, &enabled));
+    if (!enabled) return 6;
+    input[1] = 0x3e800000;
+    CHECK(METHOD(dev, 44, U,Ptr)(dev, 17, input));
+    CHECK(METHOD(dev, 54, U)(dev, block));
+    CHECK(METHOD(dev, 56, U)(dev, block));
+    CHECK(METHOD(dev, 47, U,Ptr)(dev, 17, &enabled));
+    CHECK(METHOD(dev, 45, U,Ptr)(dev, 17, output));
+    if (enabled || output[1] != input[1]) return 7;
+    CHECK(METHOD(dev, 46, U,U)(dev, 3, 0));
+    printf("D3D8 light readback and state block OK\n");
+    return 0;
+}
+
 static int test(void) {
     Ptr inst = GetModuleHandleA(0);
     Class c = {3, window_proc, 0, 0, inst, 0, 0, 0, 0, "d8probe"};
@@ -31,6 +72,8 @@ static int test(void) {
     if (!api || METHOD(api, 4)(api) < 1) return 3;
     Params pp = {128, 128, 22, 1, 0, 1, w, 1, 0, 0, 1, 0, 0};
     CHECK(METHOD(api, 15, U,U,Ptr,U,Params *,Ptr *)(api, 0, 1, w, 0x20, &pp, &dev));
+    int failure = lights(dev);
+    if (failure) { printf("light test failed %d\n", failure); return 10 + failure; }
     CHECK(METHOD(dev, 50, U,U)(dev, 137, 0)); /* lighting off */
     CHECK(METHOD(dev, 50, U,U)(dev, 22, 1));  /* cull none */
     CHECK(METHOD(dev, 36, U,Ptr,U,U,float,U)(dev, 0, 0, 1, 0xff204080, 1.0f, 0));
