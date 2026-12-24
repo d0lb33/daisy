@@ -212,6 +212,10 @@ tools/perf_report.py Current.log --symbols MyGame-Unsigned.ipa.symbols
 
 A new renderer joins by taking its drawables from `daisy_next_drawable` and calling `daisy_gpu_ran` and `daisy_frame_shown` (`ios/PerfMonitor.h`). `tests/ios/test_perf.py` runs the monitor and the report on a program whose slow frames have known causes.
 
+### Asset mods
+
+New projects include **Settings → Manage Mods** for PE32 and PE32+. See [package layouts, launch recovery and compatibility](IOS-MODS.md). Regenerate older projects once to include the runtime and settings. The game ZIP stays separate.
+
 ### Touch controller
 
 The UIKit pad defaults to XInput. Select the input method at build time with `--touch-input`.
@@ -221,6 +225,8 @@ The UIKit pad defaults to XInput. Select the input method at build time with `--
 | `xinput` (default) | PE32 and PE32+ | Player one through XInput |
 | `dinput` | PE32 DirectInput 8 | One gamepad with X, Y, Z and Rz axes, 12 buttons and a POV hat. Touch and the first paired extended controller share it. Triggers act as buttons. Force feedback is unsupported. |
 | `keyboard` | PE32 games with keyboard and mouse controls | Left stick sends WASD, right stick sends keypad directions and D-pad sends arrows. Menu sends Enter, View sends Tab, A sends Space and B sends Escape. X and Y click left and right. LB and RB send Shift and Space. LT and RT send S and W. |
+
+For a PE32 game that pauses on Escape, add `--touch-menu-escape` to send a timed Escape press from the virtual Menu button. Physical controller mappings stay unchanged.
 
 DirectInput mode supports both immediate and buffered reads. Check **Input Log** for a rising read count, then confirm the game actually responds. The game controls its own tutorial text. Keyboard mode shows the pad on the first frame and sends key transitions even if the game never queries a controller.
 

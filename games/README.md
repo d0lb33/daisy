@@ -11,7 +11,7 @@ Build presets and test results for this fork. Each entry identifies where it ran
 
 | Game | Settings | Verified | Still to test |
 |---|---|---|---|
-| The Simpsons: Hit & Run (32-bit, Direct3D 8) | [simpsons-hit-and-run.args](simpsons-hit-and-run.args) | ARM64 Mac and iPhone Duo simulator reached the first outdoor objective. The virtual DirectInput pad selected New Game, dismissed the tutorial, moved and jumped. | Physical iPhone and iPad, paired controller, driving and later missions |
+| The Simpsons: Hit & Run (32-bit, Direct3D 8) | [simpsons-hit-and-run.args](simpsons-hit-and-run.args) | ARM64 Mac and iPhone Duo simulator reached the first outdoor objective. The virtual DirectInput pad selected New Game, dismissed the tutorial, moved, jumped and paused. Tested menu taps and [Xbox icons](../docs/IOS-MODS.md#controller-button-icons) through the first interaction. | Physical iPhone and iPad, paired controller, driving and later missions |
 
 The PC tutorial still displays keyboard prompts. On the tested controller layout, use **A** to confirm, the **left stick** to move and **Y** to jump. Tap the keyboard icon for keys such as F1. See the [DirectInput settings](../docs/IOS.md#touch-controller).
 
@@ -52,6 +52,8 @@ Start with a private copy of a working PC installation containing `Simpsons.exe`
 ```
 
 Use the recipes captured during Mac play. Keep game files and recipes private. For a simulator build use `--sdk iphonesimulator --build` in a separate output directory and omit `--ipa` and `--game-zip`.
+
+The preset maps virtual Menu to Escape for pause and resume. On the Duo simulator, tapping the arrows selected New Game and Load Game, and tapping Options opened its submenu. The iOS host forwards mouse messages through subclassed window procedures. For controller prompts use the [Controller Button Icons conversion](../docs/IOS-MODS.md#controller-button-icons) with `--action-a`. A interacts and Y jumps with the tested PC bindings. The tutorial still contains keyboard text.
 
 ## Add or update a game
 

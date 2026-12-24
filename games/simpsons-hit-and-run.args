@@ -7,5 +7,6 @@ Hit & Run
 --device-family
 universal
 --external-data
+--touch-menu-escape
 --touch-input
 dinput

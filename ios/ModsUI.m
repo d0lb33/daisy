@@ -1,0 +1,193 @@
+#import "ModsUI.h"
+#import "Mods.h"
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+
+@interface DaisyModList : UITableViewController <UIDocumentPickerDelegate>
+@property DaisyMods *mods;
+@property NSArray *ids;
+@property NSDictionary *conflicts;
+@property (copy) dispatch_block_t finish;
+@end
+
+@implementation DaisyModList
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Mods";
+    if (self.finish) self.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(done)];
+    [self refresh:nil];
+}
+- (void)done { [self dismissViewControllerAnimated:YES completion:self.finish]; }
+- (void)refresh:(NSError *)error {
+    NSMutableArray *ids = self.mods.order.mutableCopy;
+    for (NSString *uid in [self.mods.installed.allKeys sortedArrayUsingSelector:@selector(compare:)])
+        if (![ids containsObject:uid]) [ids addObject:uid];
+    self.ids = ids;
+    self.conflicts = self.mods.conflicts;
+    [self.tableView reloadData];
+    if (error) {
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Mod change failed" message:error.localizedDescription
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:a animated:YES completion:nil];
+    }
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return section ? self.ids.count : 2; }
+- (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
+    return section ? [NSString stringWithFormat:@"Installed · %lu enabled",(unsigned long)self.mods.order.count] : nil;
+}
+- (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
+    if (!section) return self.finish ? @"Changes apply when you play." :
+        @"Save your game, close the app from the app switcher and reopen it to apply changes.";
+    return self.ids.count ? @"The first enabled mod wins conflicts. Tap a name to reorder or remove it." :
+        @"Import an asset ZIP or .daisymod from Files. New mods start disabled.";
+}
+- (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    UIListContentConfiguration *item = c.defaultContentConfiguration;
+    if (!path.section) {
+        item.text = path.row ? @"Import Mod" : @"Profile";
+        item.secondaryText = path.row ? @"ZIP or .daisymod" : self.mods.profile;
+        item.image = [UIImage systemImageNamed:path.row ? @"square.and.arrow.down" : @"person.crop.circle"];
+        c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else {
+        NSString *uid = self.ids[path.row];
+        NSDictionary *m = self.mods.installed[uid];
+        UISwitch *toggle = [UISwitch new];
+        toggle.on = path.row < self.mods.order.count;
+        toggle.enabled = !m[@"blocked"];
+        toggle.accessibilityLabel = m[@"name"];
+        toggle.accessibilityIdentifier = uid;
+        [toggle addTarget:self action:@selector(toggle:) forControlEvents:UIControlEventValueChanged];
+        c.accessoryView = toggle;
+        item.text = toggle.on ? [NSString stringWithFormat:@"%ld. %@",(long)path.row+1,m[@"name"]] : m[@"name"];
+        NSMutableArray *lines = [NSMutableArray array];
+        if ([m[@"version"] length]) [lines addObject:[@"v" stringByAppendingString:m[@"version"]]];
+        if (m[@"blocked"]) [lines addObject:m[@"blocked"]];
+        NSArray *hits = self.conflicts[uid];
+        if (hits.count) [lines addObject:[NSString stringWithFormat:@"%lu conflicts · %@",(unsigned long)hits.count,hits.firstObject]];
+        if (m[@"blocked"] || hits.count) item.secondaryTextProperties.color = UIColor.systemOrangeColor;
+        if ([m[@"description"] length]) [lines addObject:m[@"description"]];
+        item.secondaryTextProperties.numberOfLines = 0;
+        item.secondaryText = [lines componentsJoinedByString:@"\n"];
+    }
+    c.contentConfiguration = item;
+    return c;
+}
+- (void)toggle:(UISwitch *)toggle {
+    NSMutableArray *order = self.mods.order.mutableCopy;
+    if (toggle.on) [order addObject:toggle.accessibilityIdentifier];
+    else [order removeObject:toggle.accessibilityIdentifier];
+    NSError *e = nil;
+    [self.mods setOrder:order error:&e];
+    [self refresh:e];
+}
+- (void)createProfile {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"New profile" message:@"Copy the current load order."
+                                                       preferredStyle:UIAlertControllerStyleAlert];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *f){ f.placeholder = @"Name"; }];
+    __weak UIAlertController *weak = a;
+    [a addAction:[UIAlertAction actionWithTitle:@"Create" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+        NSError *e = nil;
+        [self.mods selectProfile:weak.textFields.firstObject.text create:YES error:&e];
+        [self refresh:e];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [table deselectRowAtIndexPath:path animated:YES];
+    if (!path.section && path.row) {
+        UTType *custom = [UTType typeWithFilenameExtension:@"daisymod"] ?: UTTypeData;
+        UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
+            initForOpeningContentTypes:@[UTTypeZIP,custom] asCopy:NO];
+        picker.delegate = self;
+        [self presentViewController:picker animated:YES completion:nil];
+        return;
+    }
+    NSString *uid = path.section ? self.ids[path.row] : nil;
+    NSDictionary *m = uid ? self.mods.installed[uid] : nil;
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:m[@"name"] ?: @"Profiles"
+        message:uid ? m[@"blocked"] ?: [NSString stringWithFormat:@"%lu files · Removal affects all profiles.",(unsigned long)[m[@"files"] count]] : nil
+        preferredStyle:UIAlertControllerStyleAlert];
+    if (uid) {
+        for (NSInteger delta=-1; delta<=1; delta+=2) {
+            NSInteger to = path.row + delta;
+            if (path.row >= self.mods.order.count || to < 0 || to >= (NSInteger)self.mods.order.count) continue;
+            [a addAction:[UIAlertAction actionWithTitle:delta<0 ? @"Move Up" : @"Move Down" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){
+                NSMutableArray *order = self.mods.order.mutableCopy;
+                [order exchangeObjectAtIndex:path.row withObjectAtIndex:to];
+                NSError *e = nil; [self.mods setOrder:order error:&e]; [self refresh:e];
+            }]];
+        }
+        [a addAction:[UIAlertAction actionWithTitle:@"Remove Mod" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x){
+            NSError *e = nil; [self.mods remove:uid error:&e]; [self refresh:e];
+        }]];
+    } else {
+        for (NSString *name in self.mods.profiles)
+            [a addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){
+                NSError *e = nil; [self.mods selectProfile:name create:NO error:&e]; [self refresh:e];
+            }]];
+        [a addAction:[UIAlertAction actionWithTitle:@"New Profile" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){ [self createProfile]; }]];
+        if (self.mods.profiles.count > 1)
+            [a addAction:[UIAlertAction actionWithTitle:@"Delete Current Profile" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x){
+                NSError *e = nil; [self.mods deleteProfile:self.mods.profile error:&e]; [self refresh:e];
+            }]];
+    }
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+    UINavigationController *nav = self.navigationController;
+    nav.view.userInteractionEnabled = NO;
+    nav.modalInPresentation = YES;
+    self.title = @"Importing…";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        BOOL access = [url startAccessingSecurityScopedResource];
+        NSError *coordError = nil;
+        __block NSError *error = nil;
+        DaisyMods *next = [[DaisyMods alloc] initWithRoot:self.mods.root];
+        [[NSFileCoordinator new] coordinateReadingItemAtURL:url options:0 error:&coordError byAccessor:^(NSURL *file) {
+            [next install:file error:&error];
+        }];
+        if (access) [url stopAccessingSecurityScopedResource];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            nav.view.userInteractionEnabled = YES;
+            nav.modalInPresentation = self.finish != nil;
+            self.title = @"Mods";
+            self.mods = next;
+            [self refresh:error ?: coordError];
+        });
+    });
+}
+@end
+
+UIViewController *daisy_mod_controller(NSURL *root) {
+    DaisyModList *list = [[DaisyModList alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    list.mods = [[DaisyMods alloc] initWithRoot:root];
+    return list;
+}
+
+/* Recovery stays accessible even if a replacement crashes the guest on boot. */
+void daisy_mod_launch(UIViewController *host, NSURL *root, dispatch_block_t start) {
+    DaisyMods *mods = [[DaisyMods alloc] initWithRoot:root];
+    if (!mods.order.count || daisy_mod_root()) { start(); return; }
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:mods.profile
+        message:mods.order.count == 1 ? @"1 mod enabled" : [NSString stringWithFormat:@"%lu mods enabled",(unsigned long)mods.order.count] preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"Play" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){ start(); }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Manage Mods" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){
+        DaisyModList *list = (DaisyModList *)daisy_mod_controller(root);
+        list.finish = ^{ daisy_mod_launch(host,root,start); };
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:list];
+        nav.modalInPresentation = YES;
+        [host presentViewController:nav animated:YES completion:nil];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Play Without Mods" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){
+        daisy_mod_skip_once();
+        start();
+    }]];
+    [host presentViewController:a animated:YES completion:nil];
+}

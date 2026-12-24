@@ -46,7 +46,7 @@ static NSString *hexOf(CC_SHA256_CTX *ctx) {
 }
 
 /* ---- zip: stored and deflated entries, ZIP64, read with pread from the original file ---- */
-typedef struct { uint64_t offset, packed, size; uint16_t method, flags; } zentry;
+typedef struct { uint64_t offset, packed, size; uint16_t method, flags; uint32_t crc; BOOL strict; } zentry;
 static uint16_t u16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static uint32_t u32(const uint8_t *p) { return u16(p) | (uint32_t)u16(p + 2) << 16; }
 static uint64_t u64(const uint8_t *p) { return u32(p) | (uint64_t)u32(p + 4) << 32; }
@@ -60,7 +60,26 @@ static BOOL readAt(int fd, void *buf, size_t n, uint64_t off) {
     return YES;
 }
 
-static NSDictionary<NSString *, NSData *> *readDirectory(int fd, NSError **error) {
+/* Never sanitize unsafe names into usable ones. Only central-directory names
+   validated here are used for extraction, never names in local headers. */
+static BOOL safeModName(NSString *name) {
+    if (!name.length || [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 512 ||
+        [name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound ||
+        [name rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@":*?\"<>|"]].location != NSNotFound) return NO;
+    NSArray *parts = [name componentsSeparatedByString:@"/"];
+    if (parts.count > 32) return NO;
+    for (NSString *part in parts) {
+        if (!part.length || [part hasSuffix:@"."] || [part hasSuffix:@" "] ||
+            [part lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 255) return NO;
+        NSString *stem = [part componentsSeparatedByString:@"."].firstObject;
+        if ([@[@"con",@"prn",@"aux",@"nul"] containsObject:stem] ||
+            (stem.length == 4 && ([stem hasPrefix:@"com"] || [stem hasPrefix:@"lpt"]) &&
+             [stem characterAtIndex:3] >= '0' && [stem characterAtIndex:3] <= '9')) return NO;
+    }
+    return YES;
+}
+
+static NSDictionary<NSString *, NSData *> *readDirectory(int fd, BOOL strict, NSError **error) {
     struct stat st;
     if (fstat(fd, &st)) { *error = fail(1, @"Could not read the zip: %s", strerror(errno)); return nil; }
     uint64_t end = (uint64_t)st.st_size;
@@ -78,6 +97,11 @@ static NSDictionary<NSString *, NSData *> *readDirectory(int fd, NSError **error
         if (!readAt(fd, z64, 56, u64(loc + 8)) || u32(z64) != 0x06064b50) { *error = bad; return nil; }
         count = u64(z64 + 32); size = u64(z64 + 40); off = u64(z64 + 48);
     }
+    if (strict && (size > (16u << 20) || count > 10000)) {
+        *error = fail(10, @"Mod ZIP directory exceeds 10,000 entries or 16 MiB."); return nil;
+    }
+    uint64_t budget = 1u << 30, packedBudget = 2u << 30;
+    NSMutableSet *seen = strict ? [NSMutableSet set] : nil;
     if (size > (1u << 30) || off > end || size > end - off) { *error = bad; return nil; }
     NSMutableData *cd = [NSMutableData dataWithLength:(NSUInteger)size];
     if (size && !readAt(fd, cd.mutableBytes, (size_t)size, off)) { *error = bad; return nil; }
@@ -103,6 +127,25 @@ static NSDictionary<NSString *, NSData *> *readDirectory(int fd, NSError **error
         NSString *name = [[NSString alloc] initWithBytes:p + 46 length:nl encoding:NSUTF8StringEncoding]
             ?: [[NSString alloc] initWithBytes:p + 46 length:nl encoding:
                 CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingDOSLatinUS)];
+        if (strict) {
+            z.strict = YES;
+            z.crc = u32(p+16);
+            name = keyFor(name);
+            BOOL dir = [name hasSuffix:@"/"];
+            NSString *path = dir ? [name substringToIndex:name.length-1] : name;
+            mode_t kind = u16(p+40) & S_IFMT;
+            if (!safeModName(path) || memchr(p+46, 0, nl) || [seen containsObject:path] ||
+                (kind && kind != (dir ? S_IFDIR : S_IFREG)) || (dir && z.size) ||
+                (z.flags & ~0x80e) || (z.method != 0 && z.method != 8) ||
+                z.offset >= off || z.packed > off-z.offset || z.packed > packedBudget ||
+                z.size > (512u << 20) || z.size > budget) {
+                *error = fail(10, @"Unsafe, duplicate, oversized or unsupported mod ZIP entry (%llu).", (unsigned long long)i+1);
+                return nil;
+            }
+            [seen addObject:path];
+            budget -= z.size;
+            packedBudget -= z.packed;
+        }
         if (name.length && ![name hasSuffix:@"/"]) out[keyFor(name)] = [NSData dataWithBytes:&z length:sizeof z];
         p += 46 + nl + xl + cl;
     }
@@ -135,13 +178,47 @@ static NSString *readEntry(int fd, const zentry *z, Sink sink) {
         do {
             s.next_out = out.mutableBytes; s.avail_out = IO_CHUNK;
             r = inflate(&s, Z_NO_FLUSH);
-            if (r != Z_OK && r != Z_STREAM_END && r != Z_BUF_ERROR) { why = @"is damaged in the zip"; break; }
+            if (r != Z_OK && r != Z_STREAM_END && (r != Z_BUF_ERROR || (z->strict && s.avail_in))) { why = @"is damaged in the zip"; break; }
             size_t got = IO_CHUNK - s.avail_out;
             if (got && !sink(out.bytes, got)) { left = 0; break; }
         } while (r != Z_STREAM_END && (s.avail_in || !s.avail_out));
     }
+    if (z->strict && z->method == 8 && (r != Z_STREAM_END || left || s.avail_in))
+        why = @"has an incomplete or oversized compressed stream";
     if (z->method == 8) inflateEnd(&s);
     return why;
+}
+
+/* Caller owns a newly-created UUID folder and discards it on any failure. */
+BOOL daisy_unpack_mod(NSURL *archive, NSURL *folder, NSError **error) {
+    int fd = open(archive.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) { *error = fail(10, @"Cannot open mod ZIP (%s).", strerror(errno)); return NO; }
+    NSDictionary *entries = readDirectory(fd, YES, error);
+    NSError *failure = nil;
+    BOOL ok = entries != nil;
+    for (NSString *path in entries) @autoreleasepool {
+        const zentry *z = [entries[path] bytes];
+        NSURL *url = [folder URLByAppendingPathComponent:path];
+        if (![NSFileManager.defaultManager createDirectoryAtURL:url.URLByDeletingLastPathComponent
+                                      withIntermediateDirectories:YES attributes:nil error:&failure]) { ok = NO; break; }
+        int dest = open(url.fileSystemRepresentation, O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW, 0600);
+        if (dest < 0) { failure = fail(10, @"Could not create %@ (%s).", path, strerror(errno)); ok = NO; break; }
+        __block uint64_t remaining = z->size;
+        __block uLong crc = crc32(0, NULL, 0);
+        __block BOOL failed = NO;
+        NSString *why = readEntry(fd,z,^BOOL(const void *bytes, size_t n) {
+            if (n > remaining || write(dest,bytes,n) != (ssize_t)n) { failed = YES; return NO; }
+            remaining -= n;
+            crc = crc32(crc, bytes, (uInt)n);
+            return YES;
+        });
+        if (close(dest) || why || failed || remaining || crc != z->crc) {
+            failure = fail(10, @"%@ %@.", path, why ?: @"failed extraction or CRC verification"); ok = NO; break;
+        }
+    }
+    if (failure) *error = failure;
+    close(fd);
+    return ok;
 }
 
 static NSString *readPlain(int fd, Sink sink) {
@@ -299,7 +376,7 @@ static NSString *listOf(NSArray<NSString *> *names) {
         zip = open(source.fileSystemRepresentation, O_RDONLY);
         if (zip < 0) { *error = fail(3, @"Could not open %@: %s", source.lastPathComponent, strerror(errno)); return NO; }
         fcntl(zip, F_NOCACHE, 1);
-        NSDictionary *entries = readDirectory(zip, error);
+        NSDictionary *entries = readDirectory(zip, NO, error);
         if (!entries) { close(zip); return NO; }
         [have addEntriesFromDictionary:entries];
     }

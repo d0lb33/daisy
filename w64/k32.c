@@ -298,6 +298,7 @@ K(lstrcmpiA, int, const char *a, const char *b) { return strcasecmp(a, b); }
 K(GetFullPathNameA, uint32_t, const char *n, uint32_t c, char *b, char **fp) { char t[1100]; int k = w64_fullpath(n, t, 1100); if (!b || c <= (uint32_t)k) return k + 1; strcpy(b, t); if (fp) { char *r = strrchr(b, '\\'); *fp = r ? r + 1 : b; } return k; }
 K(LCMapStringW, int, uint32_t l, uint32_t f, const uint16_t *s, int n, uint16_t *o, int c) { if (n < 0) { n = 0; while (s[n]) n++; n++; } if (!c) return n; if (c < n) { err(122); return 0; } for (int i = 0; i < n && i < c; i++) o[i] = s[i] < 128 ? (f & 0x100 ? tolower(s[i]) : f & 0x200 ? toupper(s[i]) : s[i]) : s[i]; return n; }
 /* files: C:\daisy is the program's folder (W64_ROOT, default the current directory); handles are 0x100 + descriptor */
+#include "../runtime/ModFS.h"
 static int hpath(const char *w, char *o, int n) { const char *r = getenv("W64_ROOT"); int k; if (!strncmp(w, "\\\\?\\", 4)) w += 4; if (!strncmp(w, "\\\\.\\", 4)) w += 4;
     /* "<the game folder or the current folder>/C:/daisy/..." - a Mac folder with a Windows path joined on (the .NET class
        library put the Mac current folder in front of "C:/daisy/x" it took for relative: Jenga's settings.json): the
@@ -307,7 +308,17 @@ static int hpath(const char *w, char *o, int n) { const char *r = getenv("W64_RO
             if (m > 1 && !strncmp(w, pre[i], m) && w[m] == '/' && isalpha((unsigned char)w[m + 1]) && w[m + 2] == ':' && (w[m + 3] == '/' || w[m + 3] == '\\')) { w += m + 1; break; } } }
     /* the NUL device (Luanti opens io.input("NUL") unprotected: a failed open is an uncaught Lua error) */
     if (!strcasecmp(w, "NUL") || !strcasecmp(w, "NUL:")) { if (n < 10) { err(206); return 0; } strcpy(o, "/dev/null"); return 1; }
-    if ((!strncasecmp(w, "C:\\daisy", 8) || !strncasecmp(w, "C:/daisy", 8)) && !w[8]) k = snprintf(o, n, "%s", r ? r : "."); else if (!strncasecmp(w, "C:\\daisy\\", 9) || !strncasecmp(w, "C:/daisy/", 9)) k = snprintf(o, n, "%s/%s", r ? r : ".", w + 9); else k = snprintf(o, n, "%s", w[0] && w[1] == ':' ? w + 2 : w); if (k < 0 || k >= n) { err(206); return 0; } for (char *q = o; *q; q++) if (*q == '\\') *q = '/'; return 1; }
+    if ((!strncasecmp(w, "C:\\daisy", 8) || !strncasecmp(w, "C:/daisy", 8)) && !w[8]) k = snprintf(o, n, "%s", r ? r : "."); else if (!strncasecmp(w, "C:\\daisy\\", 9) || !strncasecmp(w, "C:/daisy/", 9)) k = snprintf(o, n, "%s/%s", r ? r : ".", w + 9); else k = snprintf(o, n, "%s", w[0] && w[1] == ':' ? w + 2 : w); if (k < 0 || k >= n) { err(206); return 0; } for (char *q = o; *q; q++) if (*q == '\\') *q = '/';
+#ifdef DAISY_MODS
+    char *to = daisy_mod_path(o);
+    if (to) {
+        k = snprintf(o, n, "%s", to);
+        free(to);
+        if (k < 0 || k >= n) { err(206); return 0; }
+    }
+#endif
+    return 1;
+}
 int w64_hpath(const char *w, char *o, int n) { return hpath(w, o, n); }
 static int wide(const uint16_t *w, char *o, int n) { if (!w || !w_KERNEL32_WideCharToMultiByte(65001, 0, w, -1, (uint8_t *)o, n, 0, 0)) { err(206); return 0; } return 1; }
 /* the Mac's errno as the Win32 error the same failure gives on Windows (a program branches on these: 3 makes the
@@ -653,7 +664,7 @@ K(AttachConsole, int, uint32_t p) { err(6); return 0; }
 /* Windows wildcards are only * and ? (fnmatch also read [ ] as a set and a backslash as an escape: "Save [1].sav"
    matched nothing); entries come back sorted by name, case-blind, as NTFS lists them (readdir's order is the disk's,
    and programs that take the first match took a different file than on Windows) */
-typedef struct { int kind; DIR *d; char pat[256], dir[1024]; char **names; int n, at; } fobj;
+typedef struct { int kind; DaisyModDir *d; char pat[256], dir[1024]; char **names; int n, at; } fobj;
 static int wmatch(const char *p, const char *s) {
     const char *star = 0, *ss = 0;
     while (*s) { if (*p == '?' || tolower((unsigned char)*p) == tolower((unsigned char)*s)) { p++; s++; } else if (*p == '*') { star = p++; ss = s; } else if (star) { p = star + 1; s = ++ss; } else return 0; }
@@ -662,14 +673,14 @@ static int wmatch(const char *p, const char *s) {
     if (*p == '.' && !p[1]) return 1;
     return !*p; }
 static int ncmp(const void *a, const void *b) { return strcasecmp(*(char *const *)a, *(char *const *)b); }
-static void flist(fobj *f) { struct dirent *e; int cap = 0; while ((e = readdir(f->d))) { if (!wmatch(f->pat, e->d_name)) continue; if (f->n == cap) { cap = cap ? cap * 2 : 64; f->names = realloc(f->names, sizeof *f->names * (size_t)cap); } f->names[f->n++] = strdup(e->d_name); } if (f->n) qsort(f->names, (size_t)f->n, sizeof *f->names, ncmp); }
-static int fnext(fobj *f, uint8_t *o, int w) { while (f->at < f->n) { const char *name = f->names[f->at++]; struct { const char *d_name; } ee = { name }, *e = &ee; char p[2048]; struct stat s; snprintf(p, 2048, "%s/%s", f->dir, e->d_name); if (stat(p, &s)) continue; memset(o, 0, w ? 592 : 320); uint32_t a = sattr(&s), hi = (uint32_t)(s.st_size >> 32), lo = (uint32_t)s.st_size; uint64_t t[3] = {ft(s.st_ctime), ft(s.st_atime), ft(s.st_mtime)}; memcpy(o, &a, 4); memcpy(o + 4, t, 24); memcpy(o + 28, &hi, 4); memcpy(o + 32, &lo, 4); if (w) w_KERNEL32_MultiByteToWideChar(65001, 0, (uint8_t *)e->d_name, -1, (uint16_t *)(o + 44), 260); else strncpy((char *)o + 44, e->d_name, 259); return 1; } err(18); return 0; }
-static uint64_t ffirst(const char *n, uint8_t *o, int w) { char p[1024]; if (!hpath(n, p, 1024)) return ~0ull; fobj *f = calloc(1, sizeof *f); char *s = strrchr(p, '/'); snprintf(f->pat, 256, "%s", s ? s + 1 : p); if (s) { *s = 0; snprintf(f->dir, 1024, "%s", s == p ? "/" : p); } else strcpy(f->dir, ".");   /* "C:\*" is "/*": the directory is the root, not "" */ if (!strcmp(f->pat, "*.*")) strcpy(f->pat, "*"); f->d = opendir(f->dir); if (!f->d) { free(f); err(3); return ~0ull; } flist(f); if (!fnext(f, o, w)) { for (int i = 0; i < f->n; i++) free(f->names[i]); free(f->names); closedir(f->d); free(f); err(2); return ~0ull; } return (uint64_t)f; }
+static void flist(fobj *f) { struct dirent *e; int cap = 0; while ((e = daisy_mod_next(f->d))) { if (!wmatch(f->pat, e->d_name)) continue; if (f->n == cap) { cap = cap ? cap * 2 : 64; f->names = realloc(f->names, sizeof *f->names * (size_t)cap); } f->names[f->n++] = strdup(e->d_name); } if (f->n) qsort(f->names, (size_t)f->n, sizeof *f->names, ncmp); }
+static int fnext(fobj *f, uint8_t *o, int w) { while (f->at < f->n) { const char *name = f->names[f->at++]; struct { const char *d_name; } ee = { name }, *e = &ee; char p[2048]; struct stat s; snprintf(p, 2048, "%s/%s", f->dir, e->d_name); if (daisy_mod_stat(p, &s)) continue; memset(o, 0, w ? 592 : 320); uint32_t a = sattr(&s), hi = (uint32_t)(s.st_size >> 32), lo = (uint32_t)s.st_size; uint64_t t[3] = {ft(s.st_ctime), ft(s.st_atime), ft(s.st_mtime)}; memcpy(o, &a, 4); memcpy(o + 4, t, 24); memcpy(o + 28, &hi, 4); memcpy(o + 32, &lo, 4); if (w) w_KERNEL32_MultiByteToWideChar(65001, 0, (uint8_t *)e->d_name, -1, (uint16_t *)(o + 44), 260); else strncpy((char *)o + 44, e->d_name, 259); return 1; } err(18); return 0; }
+static uint64_t ffirst(const char *n, uint8_t *o, int w) { char p[1024]; if (!hpath(n, p, 1024)) return ~0ull; fobj *f = calloc(1, sizeof *f); char *s = strrchr(p, '/'); snprintf(f->pat, 256, "%s", s ? s + 1 : p); if (s) { *s = 0; snprintf(f->dir, 1024, "%s", s == p ? "/" : p); } else strcpy(f->dir, ".");   /* "C:\*" is "/*": the directory is the root, not "" */ if (!strcmp(f->pat, "*.*")) strcpy(f->pat, "*"); f->d = daisy_mod_open(f->dir); if (!f->d) { free(f); err(3); return ~0ull; } flist(f); if (!fnext(f, o, w)) { for (int i = 0; i < f->n; i++) free(f->names[i]); free(f->names); daisy_mod_close(f->d); free(f); err(2); return ~0ull; } return (uint64_t)f; }
 K(FindFirstFileA, uint64_t, const char *n, uint8_t *o) { return ffirst(n, o, 0); }
 K(FindFirstFileW, uint64_t, const uint16_t *n, uint8_t *o) { char b[1024]; return wide(n, b, 1024) ? ffirst(b, o, 1) : ~0ull; }
 K(FindNextFileA, int, fobj *f, uint8_t *o) { return fnext(f, o, 0); }
 K(FindNextFileW, int, fobj *f, uint8_t *o) { return fnext(f, o, 1); }
-K(FindClose, int, fobj *f) { for (int i = 0; i < f->n; i++) free(f->names[i]); free(f->names); closedir(f->d); free(f); return 1; }
+K(FindClose, int, fobj *f) { for (int i = 0; i < f->n; i++) free(f->names[i]); free(f->names); daisy_mod_close(f->d); free(f); return 1; }
 K(GetFullPathNameW, uint32_t, const uint16_t *n, uint32_t c, uint16_t *o, uint16_t **fp) { char b[1024], t[1100]; if (!wide(n, b, 1024)) return 0; int k = w64_fullpath(b, t, 1100); if (!o || c <= (uint32_t)k) return k + 1; w_KERNEL32_MultiByteToWideChar(65001, 0, (uint8_t *)t, -1, o, c); if (fp) { uint16_t *r = o; for (uint16_t *q = o; *q; q++) if (*q == '\\') r = q + 1; *fp = r; } return k; }
 K(GetTempPathW, uint32_t, uint32_t n, uint16_t *o) { char t[200]; int k = tmpw(t, sizeof t); if (!o || (uint32_t)k + 1 > n) return k + 1; return w_KERNEL32_MultiByteToWideChar(65001, 0, (uint8_t *)t, -1, o, n) - 1; }
 K(GetCurrentDirectoryW, uint32_t, uint32_t n, uint16_t *o) { return w_KERNEL32_MultiByteToWideChar(65001, 0, (uint8_t *)w64_cwdwin(), -1, o, n) - 1; }

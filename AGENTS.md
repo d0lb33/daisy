@@ -22,6 +22,7 @@ A successful port should be reproducible from a clean checkout, a private game d
 | Guest translation, imports and memory layout | `pe2mac/`, `runtime/arm64/glue.c`, `runtime/k32_core.c`, `w64/` |
 | Xcode projects, SDK selection, build identity and export | `tools/build_ios.py`, `tools/ios_shaderlib.py`, `tools/package_ios.py` |
 | Launch, writable data and crash evidence | `ios/AppHost.m`, `ios/AppHost64.m`, `ios/seed_data.m`, `ios/Diagnostics.m` |
+| Asset overrides, profiles and adapters | `docs/IOS-MODS.md`, `runtime/ModFS.h`, `ios/Mods.m`, `ios/ModPackage.m`, `ios/ModsUI.m`, `tests/ios/test_mods.py` |
 | Slim apps, game zip and first-launch import | `tools/game_data.py`, `ios/game_import.m`, `ios/ImportUI.m` |
 | Unity and D3D11 shaders for iOS | `tools/unity_shaders.py`, `tools/build_dx11lib.py`, `tools/convert_learned_stages.py`, `pe2mac/dxbc.py` |
 | Addresses a 64-bit game reserves | `w64/k32.c` (`VirtualAlloc`), `w64/vm_free.h`, `tools/unity_regions.py` |

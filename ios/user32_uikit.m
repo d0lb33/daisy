@@ -1021,6 +1021,16 @@ NATIVE(user32, DefWindowProcA, 4) {
     if (w && a[1] == WM_CLOSE) destroyWindowImpl(w);
     return 0;
 }
+/* A subclass often consumes only a few messages. Forward the rest (including
+   mouse movement) to the previous guest procedure, just as on the Mac. */
+NATIVE(user32, CallWindowProcA, 5) {
+    if (!a[0]) return 0;
+    if (a[0] == pe2_native_addr("user32.dll", "DefWindowProcA") ||
+        a[0] == pe2_native_addr("user32.dll", "DefWindowProcW"))
+        return n_user32_DefWindowProcA(a + 1);
+    return (uint32_t)pe2_callback(a[0], a + 1, 4);
+}
+NATIVE(user32, CallWindowProcW, 5) { return n_user32_CallWindowProcA(a); }
 NATIVE(user32, DefWindowProcW, 4) { return n_user32_DefWindowProcA(a); }
 
 NATIVE(user32, ShowWindow, 2) {

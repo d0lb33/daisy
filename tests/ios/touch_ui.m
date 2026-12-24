@@ -151,6 +151,17 @@ int main(void) {
         expectKeys("+58 '58 -58 -10 ", .4);
         assert(!keys[@"Shift"].selected);
         assert(daisy_slide(100,300,669) == 0 && daisy_slide(400,300,669) == 250 && daisy_slide(660,300,669) == 369 && daisy_slide(660,669,669) == 0);
+        // An opt-in PC pause key consumes Menu and emits one timed Escape per press.
+        [hud setValue:@YES forKey:@"_menuEscape"];
+        UIControl *menu = group.subviews[Start];
+        assert([menu beginTrackingWithTouch:(id)touch withEvent:nil]);
+        dispatchInput(hud, menu, UIControlEventValueChanged);
+        dispatchInput(hud, menu, UIControlEventValueChanged);
+        assert(!(readPad().b & 16));
+        [menu endTrackingWithTouch:(id)touch withEvent:nil];
+        dispatchInput(hud, menu, UIControlEventValueChanged);
+        expectKeys("+1b -1b ", .3);
+        [hud setValue:@NO forKey:@"_menuEscape"];
         // A short, still tap on a stick reaches the game; a second one is L3, and a push is a push
         DaisyKey *stick = [DaisyKey new];
         stick.part = Left; stick.frame = CGRectMake(0,0,120,120);

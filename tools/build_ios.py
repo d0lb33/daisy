@@ -322,7 +322,7 @@ def write_manifest(outdir, app_name, bundle_id, exe_name, regs, jobs, steam_appi
 
 
 def write_info_plist(outdir, app_name, bundle_id, steam_appid, display_name=None, build_number=1,
-                     app_version="1.0", touch_input="xinput"):
+                     app_version="1.0", touch_input="xinput", menu_escape=False):
     plist = {
         "CFBundleDevelopmentRegion": "$(DEVELOPMENT_LANGUAGE)",
         "CFBundleDisplayName": display_name or app_name,
@@ -363,6 +363,14 @@ def write_info_plist(outdir, app_name, bundle_id, steam_appid, display_name=None
             "UIInterfaceOrientationPortraitUpsideDown",
         ],
     }
+    plist["UTImportedTypeDeclarations"] = [{
+        "UTTypeIdentifier": "local.daisy.asset-mod",
+        "UTTypeDescription": "DAISY asset mod",
+        "UTTypeConformsTo": ["public.zip-archive"],
+        "UTTypeTagSpecification": {"public.filename-extension": ["daisymod"]},
+    }]
+    if menu_escape:
+        plist["DaisyMenuEscape"] = True
     if touch_input != "xinput":
         plist["DaisyTouchInput"] = touch_input
     if steam_appid:
@@ -478,7 +486,7 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
         "CODE_SIGN_STYLE": "Automatic",
         "CURRENT_PROJECT_VERSION": str(build_number),
         "ENABLE_DEBUG_DYLIB": "NO",
-        "GCC_PREPROCESSOR_DEFINITIONS": ["$(inherited)", "DAISY_TOUCH_CONTROLLER=1", "DAISY_IOS_DIAGNOSTICS=1"] + list(
+        "GCC_PREPROCESSOR_DEFINITIONS": ["$(inherited)", "DAISY_TOUCH_CONTROLLER=1", "DAISY_MODS=1", "DAISY_IOS_DIAGNOSTICS=1"] + list(
             preproc_defs if preproc_defs is not None else ["PE2_IOS_GDI=1", "DAISY_EXTERNAL_GUEST_WINDOW=1"]
         ),
         "HEADER_SEARCH_PATHS": hdr_paths,
@@ -1013,6 +1021,9 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         (os.path.join(ios_dir, "PerfMonitor.m"), "-O2"),
         (os.path.join(ios_dir, "seed_data.m"), ""),
         (os.path.join(ios_dir, "game_import.m"), "-O2"),
+        (os.path.join(ios_dir, "Mods.m"), "-O2"),
+        (os.path.join(ios_dir, "ModPackage.m"), "-O2"),
+        (os.path.join(ios_dir, "ModsUI.m"), "-O2"),
         (os.path.join(ios_dir, "ImportUI.m"), ""),
     ]
     for p in thk_outputs:
@@ -1123,6 +1134,7 @@ def main():
     p.add_argument("outdir", help="Output build directory for lifted objects and generated .xcodeproj")
     p.add_argument("exe", help="Main Windows executable filename inside gamedir")
     p.add_argument("dlls", nargs="*", help="Additional DLLs to lift, or --auto to discover automatically")
+    p.add_argument("--touch-menu-escape", action="store_true", help="Send Escape for the virtual Menu button (PE32)")
     p.add_argument("--touch-input", choices=["xinput", "dinput", "keyboard"], default="xinput",
                    help="Touch pad output. PE32 also supports a DirectInput gamepad or WASD and mouse buttons")
     p.add_argument("--d3d8to9", metavar="DLL", help="Stage a supplied D3D8-to-9 bridge in the game copy (PE32 --auto)")
@@ -1198,7 +1210,7 @@ def main():
             p.error("--d3d8to9 requires a PE32 executable and --auto")
         daisy_build.stage_d3d8to9(gamedir, args.d3d8to9)
     if is_pe64(exe_path):
-        if args.touch_input != "xinput":
+        if args.touch_input != "xinput" or args.touch_menu_escape:
             p.error("DirectInput and keyboard touch modes require a PE32 executable")
         link_data(outdir, gamedir)
         env, _ = xcode_env("iphoneos")
@@ -1326,7 +1338,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
     movies_dir_name = os.path.basename(os.path.abspath(args.movies_dir)) if args.movies_dir else "Films"
     manifest_c = write_manifest(outdir, app_name, bundle_id, exe_basename, regs, jobs, steam_appid, movies_dir_name)
     write_info_plist(outdir, app_name, bundle_id, steam_appid, args.display_name, args.build_number, args.app_version,
-                     touch_input=args.touch_input)
+                     touch_input=args.touch_input, menu_escape=args.touch_menu_escape)
 
     resources = game_resources(args, gamedir, outdir, app_name, [r[3] for r in regs])
     library = args.shader_library
@@ -1367,7 +1379,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
         if guest_api and f == "steam_ios.m":
             continue
         if f.endswith((".c", ".m")) and f not in IOS32_SKIP:
-            flags = "-O2" if f in ("gdi_uikit.m", "game_import.m", "PerfMonitor.m") else ""
+            flags = "-O2" if f in ("gdi_uikit.m", "game_import.m", "PerfMonitor.m", "Mods.m", "ModPackage.m") else ""
             if guest_api and f == "AppHost.m":
                 flags = "-DDAISY_GUEST_STEAM_API=1"
             sources.append((os.path.join(ios_dir, f), flags))

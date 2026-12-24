@@ -8,6 +8,7 @@
  *  4. Calls w64_init(), w64_prepare(), w64_load() for every bundled DLL, and w64_run() for the main EXE.
  *  5. Forwards hardware keyboard presses and provides the root view/VC for w64/user32.m UIKit windows & alerts.
  */
+#import "Mods.h"
 #import <UIKit/UIKit.h>
 #ifdef DAISY_IOS_DIAGNOSTICS
 #import "Diagnostics.h"
@@ -140,6 +141,9 @@ static void *guest64ThreadMain(void *arg) {
                           err.localizedDescription ?: @"unknown error"]);
             return NULL;
         }
+#ifdef DAISY_MODS
+        daisy_mod_start(gameRoot());
+#endif
         setenv("W64_ROOT", dataDir.fileSystemRepresentation, 1);
         if (daisy64_ios_sub && daisy64_ios_sub[0]) setenv("W64_SUB", daisy64_ios_sub, 0);
         if (daisy64_ios_args && daisy64_ios_args[0]) setenv("W64_ARGS", daisy64_ios_args, 0);

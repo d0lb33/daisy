@@ -550,9 +550,13 @@ static const int modifierKeys[] = {0x11, 0x10, 0x12};
 @end
 
 // A settings list with fixed rows: each group is a title, its cells and a note.
+#ifdef DAISY_MODS
+#import "Mods.h"
+#import "ModsUI.h"
+#endif
 @interface DaisySettings : UITableViewController
 @property NSArray<NSArray *> *groups;
-@property UITableViewCell *share;
+@property UITableViewCell *share, *mods;
 @end
 @implementation DaisySettings
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return self.groups.count; }
@@ -562,6 +566,10 @@ static const int modifierKeys[] = {0x11, 0x10, 0x12};
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return [self.groups[section][2] length] ? self.groups[section][2] : nil; }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
+#ifdef DAISY_MODS
+    if ([table cellForRowAtIndexPath:path] == self.mods && daisy_mod_root())
+        [self.navigationController pushViewController:daisy_mod_controller(daisy_mod_root()) animated:YES];
+#endif
 #ifdef DAISY_IOS_DIAGNOSTICS
     if ([table cellForRowAtIndexPath:path] == self.share) daisy_logs_share(self.share,self);
 #endif
@@ -591,7 +599,7 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     UISwitch *_show, *_autoHide, *_debug, *_counter, *_haptics, *_rest, *_spin, *_stats, *_metal;
     UISlider *_opacity;
     UISegmentedControl *_lines;
-    BOOL _asleep, _open, _pad, _touchKeys;
+    BOOL _asleep, _open, _pad, _touchKeys, _menuEscape, _menuDown;
     xpad _sent;                      // previous touch state for keyboard transitions
     CGRect _safe;
     NSTimer *_timer, *_fpsTimer;
@@ -686,6 +694,17 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
         [self row:@"Auto-Hide" with:_autoHide], [self row:@"Haptics" with:_haptics]],
         _touchKeys ? @"Left stick moves with WASD. D-pad sends arrows. Menu confirms (Enter), B goes back (Esc). A sends Space, X and Y click left and right. LB holds Shift, RB holds Space. Triggers hold S and W. Right stick uses the number pad." :
         @"Auto-Hide fades the controls 10 seconds after your last touch. Double-tap a stick for L3 or R3."]];
+#ifdef DAISY_MODS
+    if (daisy_mod_root()) {
+        list.mods = [UITableViewCell new];
+        UIListContentConfiguration *item = list.mods.defaultContentConfiguration;
+        item.image = [UIImage systemImageNamed:@"shippingbox"];
+        item.text = @"Manage Mods";
+        list.mods.contentConfiguration = item;
+        list.mods.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        [groups addObject:@[@"Mods", @[list.mods], @""]];
+    }
+#endif
     if (daisy_lines_used()) [groups addObject:@[@"Picture", @[[self row:@"Resolution" with:_lines]],
         @"Auto lowers the resolution when the graphics chip can't keep up and raises it when there is room. The game may pause briefly when it changes."]];
     [groups addObject:@[@"Performance", @[[self row:@"FPS Counter" with:_counter], [self row:@"Performance Details" with:_stats],
@@ -720,6 +739,7 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [NSUserDefaults.standardUserDefaults registerDefaults:@{showKey:@YES,autoKey:@YES,opacityKey:@.84,hapticKey:@YES,restKey:@YES,spinKey:@YES}];
     _touchKeys = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"DaisyTouchInput"] isEqual:@"keyboard"];
+    _menuEscape = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"DaisyMenuEscape"] boolValue];
     _pad = _touchKeys;
     _controls = [UIView new];
     [self addSubview:_controls];
@@ -858,6 +878,7 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     }
 }
 - (void)reset {
+    _menuDown = NO;
     if (_touchKeys) [self sendKeys:(xpad){0}];
     for (int i=0; i<Count; i++) {
         [_keys[i] releaseKey];
@@ -1088,6 +1109,12 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     p.lx=x; p.ly=y;
     touch_stick(_keys[Right].offset.x,_keys[Right].offset.y,&x,&y);
     p.rx=x; p.ry=y;
+    if (_menuEscape) {
+        BOOL down = (p.b & 16) != 0;
+        if (down && !_menuDown) [_keyboard press:0x1b];
+        _menuDown = down;
+        p.b &= ~16;
+    }
     if (_touchKeys) [self sendKeys:p];
     else {
         os_unfair_lock_lock(&padLock);

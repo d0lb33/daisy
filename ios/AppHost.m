@@ -8,6 +8,7 @@
  *  4. Runs the lifted 32-bit Windows executable on a dedicated guest thread while UIKit owns the main thread.
  *  5. Catches ExitProcess / TerminateProcess gracefully via pe2_host_exit so the app displays status & Relaunch.
  */
+#import "Mods.h"
 #import <UIKit/UIKit.h>
 #ifdef DAISY_IOS_DIAGNOSTICS
 #import "Diagnostics.h"
@@ -169,6 +170,9 @@ static void *guestThreadMain(void *arg) {
             return NULL;
         }
 
+#ifdef DAISY_MODS
+        daisy_mod_start(root);
+#endif
         setenv("PE2_ROOT", root.fileSystemRepresentation, 1);
         static BOOL runtimeInitialized = NO;
         if (!runtimeInitialized) {

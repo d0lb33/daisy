@@ -1,5 +1,8 @@
 /* First-launch screen for apps built with --external-data. It offers any zip already in the app's Documents folder (Finder,
  * Files or devicectl can put one there), or opens the system picker for a zip or folder. ios/game_import.m does the work. */
+#ifdef DAISY_MODS
+#import "ModsUI.h"
+#endif
 #import "ImportUI.h"
 #import "game_import.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -241,6 +244,10 @@ static NSString *sizeText(unsigned long long n) {
 @end
 
 void daisy_with_game_files(UIViewController *host, NSURL *root, dispatch_block_t start) {
+#ifdef DAISY_MODS
+    dispatch_block_t launch = start;
+    start = ^{ daisy_mod_launch(host,root,launch); };
+#endif
     if (!daisy_external_data()) { start(); return; }
     DaisyImportController *c = [DaisyImportController new];
     c.files = [[DaisyGameFiles alloc] initWithManifest:manifestURL() root:root];

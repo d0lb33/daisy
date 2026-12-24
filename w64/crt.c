@@ -633,15 +633,16 @@ C(_execv, int64_t, void *a, void *b) { return -1; }
 
 #include <dirent.h>
 #include <fnmatch.h>
-typedef struct { DIR *d; char pat[256], dir[1024]; } ffind;
+#include "../runtime/ModFS.h"
+typedef struct { DaisyModDir *d; char pat[256], dir[1024]; } ffind;
 static int fnext(ffind *h, uint8_t *o, int i32, int wide) { struct dirent *e;
-    while ((e = readdir(h->d))) { if (fnmatch(h->pat, e->d_name, FNM_CASEFOLD | FNM_NOESCAPE)) continue; char f[1300]; struct stat s; snprintf(f, sizeof f, "%s/%s", h->dir, e->d_name); if (stat(f, &s)) continue;
+    while ((e = daisy_mod_next(h->d))) { if (fnmatch(h->pat, e->d_name, FNM_CASEFOLD | FNM_NOESCAPE)) continue; char f[1300]; struct stat s; snprintf(f, sizeof f, "%s/%s", h->dir, e->d_name); if (daisy_mod_stat(f, &s)) continue;
         uint32_t a = S_ISDIR(s.st_mode) ? 0x10 : 0x20; if (!(s.st_mode & 0222)) a |= 1; int64_t t[3] = {s.st_birthtime, s.st_atime, s.st_mtime}; memcpy(o, &a, 4); memcpy(o + 8, t, 24); uint64_t z = s.st_size; memcpy(o + 32, &z, i32 ? 4 : 8); uint8_t *q = o + (i32 ? 36 : 40);
         if (!wide) snprintf((char *)q, 260, "%s", e->d_name); else { void *w64_native_fn(const char *, const char *); ((WINAPI64 int (*)(uint32_t, uint32_t, const char *, int, void *, int))w64_native_fn("KERNEL32.dll", "MultiByteToWideChar"))(65001, 0, e->d_name, -1, q, 260); }
         return 0; }
     errno = ENOENT; return -1; }
 static int64_t ffirst(const char *host, uint8_t *o, int i32, int wide) { ffind *h = calloc(1, sizeof *h); snprintf(h->dir, sizeof h->dir, "%s", host); char *b = strrchr(h->dir, '/'); if (b) { snprintf(h->pat, sizeof h->pat, "%s", b + 1); *b = 0; if (!h->dir[0]) strcpy(h->dir, "/"); } else { snprintf(h->pat, sizeof h->pat, "%s", h->dir); strcpy(h->dir, "."); } if (!strcmp(h->pat, "*.*")) strcpy(h->pat, "*");
-    h->d = opendir(h->dir); if (!h->d) { free(h); errno = ENOENT; return -1; } if (fnext(h, o, i32, wide)) { closedir(h->d); free(h); errno = ENOENT; return -1; } return (int64_t)h; }
+    h->d = daisy_mod_open(h->dir); if (!h->d) { free(h); errno = ENOENT; return -1; } if (fnext(h, o, i32, wide)) { daisy_mod_close(h->d); free(h); errno = ENOENT; return -1; } return (int64_t)h; }
 C(_findfirst64, int64_t, const char *p, void *o) { return ffirst(path(p), o, 0, 0); }
 C(_findfirst64i32, int64_t, const char *p, void *o) { return ffirst(path(p), o, 1, 0); }
 C(_wfindfirst64, int64_t, const uint16_t *p, void *o) { return ffirst(wpath(p), o, 0, 1); }
@@ -650,7 +651,7 @@ C(_findnext64, int, ffind *h, void *o) { return fnext(h, o, 0, 0); }
 C(_findnext64i32, int, ffind *h, void *o) { return fnext(h, o, 1, 0); }
 C(_wfindnext64, int, ffind *h, void *o) { return fnext(h, o, 0, 1); }
 C(_wfindnext64i32, int, ffind *h, void *o) { return fnext(h, o, 1, 1); }
-C(_findclose, int, ffind *h) { if ((int64_t)h == -1 || !h) return -1; closedir(h->d); free(h); return 0; }
+C(_findclose, int, ffind *h) { if ((int64_t)h == -1 || !h) return -1; daisy_mod_close(h->d); free(h); return 0; }
 C(_get_initial_wide_environment, uint16_t **, void) { return *w_msvcrt___p__wenviron(); }
 static int g_nerr64 = 43; static const char *g_errs64[44];
 C(__sys_nerr, int *, void) { return &g_nerr64; }

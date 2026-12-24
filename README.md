@@ -35,6 +35,7 @@ python3 tools/build_ios.py /path/to/game build/MyGame MyGame.exe --auto \
 - For **32-bit or 64-bit** simulator builds use `--sdk iphonesimulator --build`. Use `--sdk both --build` to compile separate native products for device and simulator. PE32 creates two projects under the SDK names. PE32+ creates a single project.
 - Add `--ipa /absolute/path/MyGame.ipa` to a device build to export a verified unsigned ZIP64-capable archive, a SHA-256 checksum and matching debug symbols. Requires Python 3.11+ and Xcode.
 - See [supported games and test results](games/README.md) for L.A. Noire and Lawn Mowing Simulator on iPhone, plus The Simpsons: Hit & Run on the iPhone Duo simulator.
+- [Install asset mods on iPhone and iPad](docs/IOS-MODS.md) from Files. Switch profiles or resolve file conflicts in Settings → Manage Mods. Works with slim and bundled ports.
 - For a 32-bit game that predates XInput, try [DirectInput gamepad mode](docs/IOS.md#touch-controller) with `--touch-input dinput`. Hit & Run also uses the [Direct3D 8 to 9 bridge](docs/WINDOWS-GAME-PORTING.md#direct3d-8-on-pe32).
 - Follow the [Windows game porting guide](docs/WINDOWS-GAME-PORTING.md) for Mac sandbox testing, reusable build options, D3D9 shader recipes, simulator testing, device signing and crash reports. Copy the [port record](docs/PORT-RECORD.md) for each title.
 - The example generates an iPad app. Add `--device-family universal` to include iPhone support.

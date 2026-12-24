@@ -295,8 +295,9 @@ NATIVE(kernel32, GetVolumeInformationA, 8) {
     return 1;
 }
 
+#include "ModFS.h"
 /* --- find --- */
-typedef struct { DIR *d; char *dir; char pat[260]; } findobj;
+typedef struct { DaisyModDir *d; char *dir; char pat[260]; } findobj;
 static int wild(const char *p, const char *s) {
     if (!strcmp(p, "*.*") || !strcmp(p, "*")) return 1;
     for (; *p; p++, s++) {
@@ -308,10 +309,10 @@ static int wild(const char *p, const char *s) {
 }
 static int find_next(findobj *fo, uint8_t *out, int wide) {
     struct dirent *e;
-    while ((e = readdir(fo->d))) {
+    while ((e = daisy_mod_next(fo->d))) {
         if (!wild(fo->pat, e->d_name)) continue;
         char full[2048]; snprintf(full, sizeof full, "%s/%s", fo->dir, e->d_name);
-        struct stat s; if (stat(full, &s)) continue;
+        struct stat s; if (daisy_mod_stat(full, &s)) continue;
         uint32_t *o = (uint32_t *)out; memset(out, 0, wide ? 592 : 320);
         o[0] = attrs_of(&s, e->d_name);
         uint64_t c = ft_of(s.st_birthtimespec), ac = ft_of(s.st_atimespec), m = ft_of(s.st_mtimespec);
@@ -328,10 +329,10 @@ static uint32_t find_first(const char *wp, uint8_t *out, int wide) {
     if (sl) { *sl = 0; fo->dir = strdup(*h ? h : "/"); snprintf(fo->pat, sizeof fo->pat, "%s", sl + 1); }
     else { fo->dir = strdup("."); snprintf(fo->pat, sizeof fo->pat, "%s", h); }
     free(h);
-    fo->d = opendir(fo->dir);
+    fo->d = daisy_mod_open(fo->dir);
     if (trace()) fprintf(stderr, "pe2: FindFirstFile %s -> dir %s pat %s %s\n", wp, fo->dir, fo->pat, fo->d ? "" : "(no dir)");
     if (!fo->d) { host_errno_to_win(); free(fo->dir); free(fo); return 0xffffffff; }
-    if (!find_next(fo, out, wide)) { closedir(fo->d); free(fo->dir); free(fo); set_last_error(2); return 0xffffffff; }
+    if (!find_next(fo, out, wide)) { daisy_mod_close(fo->d); free(fo->dir); free(fo); set_last_error(2); return 0xffffffff; }
     return h_new(H_FIND, fo);
 }
 NATIVE(kernel32, FindFirstFileA, 2) { return find_first(P(a[0]), P(a[1]), 0); }
@@ -339,7 +340,7 @@ NATIVE(kernel32, FindFirstFileExA, 6) { return find_first(P(a[0]), P(a[2]), 0); 
 NATIVE(kernel32, FindFirstFileW, 2) { char *p = w2u(P(a[0])); uint32_t r = find_first(p, P(a[1]), 1); free(p); return r; }
 NATIVE(kernel32, FindNextFileA, 2) { findobj *f = h_get(a[0], H_FIND); if (!f || !find_next(f, P(a[1]), 0)) { set_last_error(18); return 0; } return 1; }
 NATIVE(kernel32, FindNextFileW, 2) { findobj *f = h_get(a[0], H_FIND); if (!f || !find_next(f, P(a[1]), 1)) { set_last_error(18); return 0; } return 1; }
-NATIVE(kernel32, FindClose, 1) { findobj *f = h_get(a[0], H_FIND); if (!f) return 0; closedir(f->d); free(f->dir); free(f); h_close(a[0]); return 1; }
+NATIVE(kernel32, FindClose, 1) { findobj *f = h_get(a[0], H_FIND); if (!f) return 0; daisy_mod_close(f->d); free(f->dir); free(f); h_close(a[0]); return 1; }
 NATIVE(kernel32, FindFirstChangeNotificationA, 3) { return h_new(H_CHANGE, 0); }
 NATIVE(kernel32, FindNextChangeNotification, 1) { return 1; }
 NATIVE(kernel32, FindCloseChangeNotification, 1) { h_close(a[0]); return 1; }

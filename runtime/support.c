@@ -156,8 +156,13 @@ static int resolve_component(const char *dir, char *name, size_t len) {
     return found;
 }
 
+#include "ModFS.h"
 char *win2host(const char *w) {
     char *path = win2host_raw(w);
+#ifdef DAISY_MODS
+    char *redirect = daisy_mod_path(path);
+    if (redirect) { free(path); return redirect; }
+#endif
     struct stat st;
     if (!path || stat(path, &st) == 0) return path;
     size_t root_len = strlen(pe2_root);
