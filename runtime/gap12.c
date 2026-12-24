@@ -11,7 +11,11 @@
 #include <wchar.h>
 #include <spawn.h>
 #include <sys/mount.h>
+#ifdef __wasm__
+#include <sys/vfs.h>
+#else
 #include <CommonCrypto/CommonDigest.h>
+#endif
 
 extern char **environ;
 
@@ -136,6 +140,7 @@ NATIVE(d3d9, D3DPERF_SetOptions, 1) { return 0; }
 /* ---- C runtime (ucrt names) ---- */
 CDECL(msvcrt, mbrlen) { mbstate_t st; memset(&st, 0, sizeof st); return (uint32_t)mbrlen(P(a[0]), a[1], &st); }
 
+#ifndef __wasm__
 /* ---- hashes (CryptCreateHash over CommonCrypto): MD5, SHA-1, SHA-256 ---- */
 typedef struct { uint32_t alg, used; union { CC_MD5_CTX m; CC_SHA1_CTX s1; CC_SHA256_CTX s2; } c; uint8_t out[32]; int done; } cryh;
 static cryh g_h[64];
@@ -168,6 +173,7 @@ NATIVE(advapi32, CryptGetHashParam, 5) {
     memcpy(P(a[2]), h->out, len); *pn = len; return 1;
 }
 NATIVE(advapi32, CryptDestroyHash, 1) { cryh *h = hget(a[0]); if (!h) { set_last_error(6); return 0; } h->used = 0; return 1; }
+#endif
 
 /* ---- display gamma: a straight ramp; a game's brightness slider "succeeds" and leaves the Mac's display as it is ---- */
 NATIVE(gdi32, GetDeviceGammaRamp, 2) { uint16_t *r = P(a[1]); for (int c = 0; c < 3; c++) for (int i = 0; i < 256; i++) r[c * 256 + i] = (uint16_t)(i * 257); return 1; }
@@ -248,6 +254,9 @@ NATIVE(advapi32, LsaFreeMemory, 1) { return 0; }
 
 /* sndPlaySound / PlaySound with a file name (SND_FILENAME, or a plain name for sndPlaySound): the system sound
    player, which plays a .wav once without blocking. A resource or alias name plays nothing. */
+#ifdef __wasm__
+static uint32_t play_file(char *u) { free(u); return 0; }
+#else
 #include <AudioToolbox/AudioToolbox.h>
 static uint32_t play_file(char *u) {
     char *h = win2host(u); free(u); if (!h) return 0;
@@ -257,6 +266,7 @@ static uint32_t play_file(char *u) {
     AudioServicesPlaySystemSoundWithCompletion(id, ^{ AudioServicesDisposeSystemSoundID(id); });
     return 1;
 }
+#endif
 NATIVE(winmm, sndPlaySoundW, 2) { return a[0] && !(a[1] & 4) ? play_file(w2u(P(a[0]))) : 1; }   /* 4 = SND_MEMORY */
 NATIVE(winmm, sndPlaySoundA, 2) { return a[0] && !(a[1] & 4) ? play_file(strdup(P(a[0]))) : 1; }
 NATIVE(winmm, PlaySoundW, 3) { return a[0] && (a[2] & 0x20000) ? play_file(w2u(P(a[0]))) : 1; }  /* SND_FILENAME */

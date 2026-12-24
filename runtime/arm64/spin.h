@@ -7,6 +7,11 @@
    a write is seen through as fast as before. Only a wait that has lasted SPIN_LONG gives the core up, for SPIN_REST
    at a time. A system that wakes the thread late three times running gets no rests for two seconds. */
 #include <mach/mach_time.h>
+#ifdef __wasm__
+#define SPIN_PAUSE() (void)0
+#else
+#define SPIN_PAUSE() __asm__ volatile("wfe")
+#endif
 enum { SPIN_ROUNDS = 200, SPIN_LONG = 60000, SPIN_REST = 100000, SPIN_LATE = 1000000 };   /* rounds, then ns */
 static _Atomic int g_spin_rest = -1; static _Atomic uint64_t g_spin_ns, g_spin_late; static _Atomic uint32_t g_spin_rests;
 int pe2_spin_rest(int on) { g_spin_rest = on; return 1; }
@@ -23,7 +28,7 @@ void a64_spin(cpu_t *c) {
     g_spin_ns += now - last; last = now;
     if (g_spin_rest < 0) { const char *e = getenv("PE2_SPIN_REST"); g_spin_rest = e ? atoi(e) != 0 : TARGET_OS_IPHONE; }
     if (!g_spin_rest || now < none_before) return;
-    if (now - began < SPIN_LONG) { __asm__ volatile("wfe"); return; }
+    if (now - began < SPIN_LONG) { SPIN_PAUSE(); return; }
     mach_wait_until(mach_absolute_time() + (uint64_t)SPIN_REST * tb.denom / tb.numer);
     uint64_t up = SPIN_NS(), late = up - now > SPIN_REST ? up - now - SPIN_REST : 0;
     g_spin_ns += up - now; last = up; g_spin_rests++; g_spin_late += late;

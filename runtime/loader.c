@@ -164,7 +164,7 @@ static int32_t api_bytes(const char *dll, const char *name) {
 int32_t pe2_api_bytes(const char *dll, const char *name) { return api_bytes(dll, name); }
 
 /* import stubs are part of the binary (glue.s), 16 bytes each, below 4 GB like all host code */
-#ifdef __aarch64__
+#ifdef PE2_LIFTED
 /* arm64: an import stub is only an address in the guest's stub range; the dispatcher (runtime/arm64/glue.c) sees a
    branch to it and calls the native directly */
 static uint32_t native_stub(uint32_t i) { if (i >= 16384) fatal("%s", "too many native functions"); return PE2_STUBS + 16 * i; }
@@ -177,7 +177,7 @@ static uint32_t code_at(uint32_t orig) {
     for (const pe2_modreg *r = pe2_modules; r->name; r++) {
         if (orig - r->desc->base >= r->size) continue;
         uint32_t lo = 0, hi = r->desc->count; const pe2_entry *t = r->desc->map;
-#ifdef __aarch64__
+#ifdef PE2_LIFTED
         /* lifted code keeps the original addresses: an entry that exists is its own address */
         while (lo < hi) { uint32_t k = (lo + hi) / 2; if (t[k].orig == orig) return orig; if (t[k].orig < orig) lo = k + 1; else hi = k; }
 #else
@@ -189,7 +189,7 @@ static uint32_t code_at(uint32_t orig) {
     }
     return 0;
 }
-#ifndef __aarch64__
+#ifndef PE2_LIFTED
 /* Before a DWARF unwinder (libunwind, libgcc) reads the stack, every return address on it that names rewritten code
    becomes the original address of that return site, as on Windows; ret maps it back (glue: _pe2_fix_r11). */
 static const pe2_entry **g_rsite; static uint32_t g_nrsite; static pthread_once_t g_rsite_once = PTHREAD_ONCE_INIT;
@@ -261,7 +261,7 @@ static uint32_t missing_stub(const char *dll, const char *name) {
     if (i >= 4096) fatal("%s", "too many unresolved imports");
     snprintf(g_missing[i], 96, "%s!%s", dll, name);
     g_missing_bytes[i] = api_bytes(dll, name);
-#ifdef __aarch64__
+#ifdef PE2_LIFTED
     return PE2_STUBS + 0x40000 + 16 * i;
 #else
     return A32(pe2_missing_tab + 16 * i);
@@ -445,7 +445,7 @@ static const pe2_modreg *find_reg(const char *name) {
    rewritten code (inside this binary's text, like the runtime's own functions), so the runtime tells the two apart
    by each module's range of rewritten code. */
 int pe2_is_program_code(uint64_t a) {
-#ifdef __aarch64__
+#ifdef PE2_LIFTED
     /* arm64: program code is known by its original address, inside a module's image */
     for (const pe2_modreg *r = pe2_modules; r->name; r++) if (a >= r->desc->base && a < (uint64_t)r->desc->base + r->size) return 1;
     return 0;
@@ -763,14 +763,14 @@ uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n) {
     if (!neu) { fprintf(stderr, "pe2: callback to %#x has no rewritten code\n", orig); _exit(73); }
     volatile char here;
     uint64_t sp = ((uint64_t)(uintptr_t)&here - 512) & ~15ull;
-    if (sp >= 0x100000000ull) sp = rd32(pe2_teb + TEB_STACKTOP) - 64;    /* on a native stack: use the thread's */
+    if (PE2_OWN_STACK || sp >= 0x100000000ull) sp = rd32(pe2_teb + TEB_STACKTOP) - 64;    /* on a native stack: use the thread's */
     int g = pe2_guest_enter();
     uint64_t r = pe2_call_game(neu, args, n, sp, ecx, (uint64_t)(uintptr_t)pe2_teb);
     pe2_guest_leave(g);
     return r;
 }
 /* the same call for code that returns a float or double: x87 st0, which the x86-64 ABI reads as a long double */
-#ifdef __aarch64__
+#ifdef PE2_LIFTED
 long double a64_call_game_fp(uint64_t, const uint32_t *, uint32_t, uint64_t, uint64_t, uint64_t);   /* runtime/arm64/glue.c */
 #define pe2_call_game_fp a64_call_game_fp
 #else
@@ -784,14 +784,14 @@ long double pe2_callback_fp(uint32_t orig, const uint32_t *args, uint32_t n) {
     if (!neu) { fprintf(stderr, "pe2: callback to %#x has no rewritten code\n", orig); _exit(73); }
     volatile char here;
     uint64_t sp = ((uint64_t)(uintptr_t)&here - 512) & ~15ull;
-    if (sp >= 0x100000000ull) sp = rd32(pe2_teb + TEB_STACKTOP) - 64;
+    if (PE2_OWN_STACK || sp >= 0x100000000ull) sp = rd32(pe2_teb + TEB_STACKTOP) - 64;
     int g = pe2_guest_enter();
     long double r = pe2_call_game_fp(neu, args, n, sp, ecx, (uint64_t)(uintptr_t)pe2_teb);
     pe2_guest_leave(g);
     return r;
 }
 
-#ifdef __aarch64__
+#ifdef PE2_LIFTED
 void a64_crash_report(int sig, siginfo_t *si, void *uc_);   /* runtime/arm64/glue.c */
 static pthread_t g_game_main; static int g_game_main_set;
 static void crash(int sig, siginfo_t *si, void *uc_) {
@@ -888,7 +888,7 @@ void pe2_init(int argc, char **argv) {
     if (g_nnat > 16384) fatal("%s", "too many natives");
     /* claim the low regions first: with a 4 KB page zero, the kernel is free to place other mappings below 4 GB */
     lo_free(lo_alloc(16, 0));
-#ifndef __aarch64__   /* arm64: the whole guest window is one mapping made before main (runtime/arm64/glue.c) */
+#ifndef PE2_LIFTED   /* arm64: the whole guest window is one mapping made before main (runtime/arm64/glue.c) */
     pe2_claim(0x00010000, PE2_STUBS + PE2_STUBS_SZ);    /* module window + stubs */
     vm_address_t a = PE2_STUBS;
     if (vm_allocate(mach_task_self(), &a, PE2_STUBS_SZ, VM_FLAGS_FIXED) != KERN_SUCCESS) fatal("%s", "cannot map stubs");
@@ -901,7 +901,7 @@ void pe2_init(int argc, char **argv) {
 #endif
     for (uint32_t i = 0; i < g_nnat; i++) { pe2_argbytes[i] = g_nat[i].argbytes | (g_nat[i].flags & PE2_ST0 ? 1u << 31 : 0)
                                                         | (g_nat[i].flags & PE2_ST1 ? 1u << 30 : 0) | (g_nat[i].flags & PE2_SSE ? 1u << 29 : 0); pe2_nomaths[i] = nomaths(&g_nat[i]); }
-#ifndef __aarch64__
+#ifndef PE2_LIFTED
     if ((uint64_t)(uintptr_t)pe2_call_game >= 0x100000000ull) fatal("%s", "host code is above 4 GB (link with -image_base)");
 #else
     if (0)

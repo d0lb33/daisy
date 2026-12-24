@@ -1,5 +1,10 @@
 /* advapi32 (registry), ws2_32/wsock32 (sockets), user32/shell32/dbghelp/psapi pieces the server needs. */
 #include "pe2.h"
+#ifdef __wasm__                              /* only the BSDs keep an address's length in it */
+#define SA_SETLEN(x) (void)0
+#else
+#define SA_SETLEN(x) (x)
+#endif
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -247,7 +252,7 @@ static socklen_t sa_in(uint32_t p, uint32_t len, struct sockaddr_storage *o) {
     memset(o, 0, sizeof *o); if (!p) return 0;
     if (len > sizeof *o) len = sizeof *o;
     memcpy(o, P(p), len); uint16_t fam; memcpy(&fam, P(p), 2);
-    ((struct sockaddr *)o)->sa_family = fam; ((struct sockaddr *)o)->sa_len = len;
+    ((struct sockaddr *)o)->sa_family = fam; SA_SETLEN(((struct sockaddr *)o)->sa_len = len);
     if (getenv("PE2_TRACE_SOCK") && fam == AF_INET) {
         struct sockaddr_in *si = (struct sockaddr_in *)o;
         fprintf(stderr, "sock: addr %s:%u\n", inet_ntoa(si->sin_addr), ntohs(si->sin_port));
@@ -599,8 +604,8 @@ NATIVE(ws2_32, getaddrinfo, 4) {
 NATIVE(ws2_32, freeaddrinfo, 1) { for (uint32_t p = a[0]; p;) { uint32_t n = ((uint32_t *)P(p))[7]; lo_free(P(p)); p = n; } return 0; }
 NATIVE(ws2_32, getnameinfo, 7) {   /* (sa, salen, host, hostlen, serv, servlen, flags) */
     const uint8_t *w = P(a[0]); uint16_t fam; memcpy(&fam, w, 2); struct sockaddr_storage ss = {0}; socklen_t l;
-    if (fam == 2) { struct sockaddr_in *s = (void *)&ss; memcpy((uint8_t *)s + 2, w + 2, 14); s->sin_family = AF_INET; s->sin_len = l = sizeof *s; }
-    else if (fam == 23) { struct sockaddr_in6 *s = (void *)&ss; memcpy((uint8_t *)s + 2, w + 2, 26); s->sin6_family = AF_INET6; s->sin6_len = l = sizeof *s; }
+    if (fam == 2) { struct sockaddr_in *s = (void *)&ss; memcpy((uint8_t *)s + 2, w + 2, 14); s->sin_family = AF_INET; l = sizeof *s; SA_SETLEN(s->sin_len = l); }
+    else if (fam == 23) { struct sockaddr_in6 *s = (void *)&ss; memcpy((uint8_t *)s + 2, w + 2, 26); s->sin6_family = AF_INET6; l = sizeof *s; SA_SETLEN(s->sin6_len = l); }
     else { set_last_error(10047); return 10047; }
     int fl = 0, wf = (int)a[6]; if (wf & 1) fl |= NI_NOFQDN; if (wf & 2) fl |= NI_NUMERICHOST; if (wf & 4) fl |= NI_NAMEREQD; if (wf & 8) fl |= NI_NUMERICSERV; if (wf & 16) fl |= NI_DGRAM;
     int e = getnameinfo((struct sockaddr *)&ss, l, a[2] ? P(a[2]) : 0, a[2] ? a[3] : 0, a[4] ? P(a[4]) : 0, a[4] ? a[5] : 0, fl);

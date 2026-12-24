@@ -228,7 +228,7 @@ static void reg_name(gen *g, char *o, size_t cap, uint32_t tok, int is_dst, cons
     case R_COLOROUT: snprintf(o, cap, "oC%d", n); break;
     case R_DEPTHOUT: snprintf(o, cap, "oDepth"); break;
     case R_SAMPLER: snprintf(o, cap, "s%d", n); break;
-    case R_CONSTBOOL: snprintf(o, cap, "float4(%s)", p->defb_set[n] ? (p->defb[n] ? "1.0" : "0.0") : "0.0"); if (!p->defb_set[n]) snprintf(o, cap, "float4(B[%d] ? 1.0 : 0.0)", n); break;
+    case R_CONSTBOOL: snprintf(o, cap, "float4(%s)", p->defb_set[n] ? (p->defb[n] ? "1.0" : "0.0") : "0.0"); if (!p->defb_set[n]) snprintf(o, cap, "float4(B[%d] != 0u ? 1.0 : 0.0)", n); break;
     case R_LOOP: snprintf(o, cap, "float4(aL)"); break;
     case R_MISC: snprintf(o, cap, n == 0 ? "vPos" : "vFace"); break;
     case R_PRED: snprintf(o, cap, "p0"); break;
@@ -293,7 +293,7 @@ static void store(gen *g, const insn *in, const char *expr) {
     if (t == R_PRED) { sbf(g->b, "    p0%s = (%s)%s;\n", m, e2, m); return; }
     if (in->pred_on) {
         char pz[8]; swz(pz, in->pred.tok); int neg = ((in->pred.tok >> 24) & 0xf) == 13;
-        sbf(g->b, "    { float4 _v = %s; bool4 _p = %s(p0%s != 0.0);\n", e2, neg ? "!" : "", pz);
+        sbf(g->b, SL_GL ? "    { float4 _v = %s; bool4 _p = %s(p0%s, float4(0.0));\n" : "    { float4 _v = %s; bool4 _p = %s(p0%s != 0.0);\n", e2, SL_GL ? (neg ? "equal" : "notEqual") : neg ? "!" : "", pz);
         for (int i = 0; i < 4; i++) if (((in->dst.tok >> 16) >> i) & 1) sbf(g->b, "      if (_p.%c) %s.%c = _v.%c;\n", SW[i], d, SW[i], SW[i]);
         sbf(g->b, "    }\n");
         return;
@@ -301,6 +301,12 @@ static void store(gen *g, const insn *in, const char *expr) {
     sbf(g->b, "    %s%s = (%s)%s;\n", d, m, e2, m);
 }
 
+/* a component by component choice, `no` or `yes`, by comparing two float4 expressions */
+static void choose(char *o, size_t cap, const char *no, const char *yes, const char *x, const char *cmp, const char *y) {
+    if (!SL_GL) { snprintf(o, cap, "select(%s, %s, %s %s %s)", no, yes, x, cmp, y); return; }
+    const char *f = !strcmp(cmp, "<") ? "lessThan" : !strcmp(cmp, "<=") ? "lessThanEqual" : !strcmp(cmp, ">") ? "greaterThan" : !strcmp(cmp, ">=") ? "greaterThanEqual" : !strcmp(cmp, "==") ? "equal" : !strcmp(cmp, "!=") ? "notEqual" : 0;
+    if (f) snprintf(o, cap, "mix(%s, %s, %s(%s, float4(%s)))", no, yes, f, x, y); else snprintf(o, cap, "%s", no);
+}
 static const char *cmp_op(int c) { return c == 1 ? ">" : c == 2 ? "==" : c == 3 ? ">=" : c == 4 ? "<" : c == 5 ? "!=" : c == 6 ? "<=" : "false&&"; }
 
 /* sample sampler `sn` at float4 coords `co`; mode 0 plain, 1 projected, 2 bias (w), 3 lod (w), 4 grad */
@@ -308,6 +314,21 @@ static void sample(gen *g, char *o, size_t cap, int sn, const char *co, int mode
     int ty = g->p->samp_type[sn]; if (!ty) ty = g->key->samp_kind[sn] ? g->key->samp_kind[sn] : 2;
     int depth = (g->key->depth_mask >> sn) & 1;
     char c[512];
+    if (SL_GL) {                               /* a sampler holds its texture here, and says its level in the function's name */
+        if (depth && ty == 2) {
+            if (mode == 1) snprintf(o, cap, "float4(textureLod(s%d, float3((%s).xy, (%s).z) / (%s).w, 0.0))", sn, co, co, co);
+            else snprintf(o, cap, "float4(textureLod(s%d, (%s).xyz, 0.0))", sn, co);
+            return;
+        }
+        const char *w = ty == 3 || ty == 4 ? "xyz" : "xy";
+        if (mode == 1) snprintf(c, sizeof c, "(%s).%s / (%s).w", co, w, co); else snprintf(c, sizeof c, "(%s).%s", co, w);
+        if (mode == 3) snprintf(o, cap, "srgb_in(textureLod(s%d, %s, (%s).w), %d)", sn, c, co, sn);
+        else if (!g->p->ps) snprintf(o, cap, "srgb_in(textureLod(s%d, %s, 0.0), %d)", sn, c, sn);
+        else if (mode == 4) snprintf(o, cap, "srgb_in(textureGrad(s%d, %s, (%s).%s, (%s).%s), %d)", sn, c, gx, w, gy, w, sn);
+        else if (mode == 2) snprintf(o, cap, "srgb_in(texture(s%d, %s, (%s).w + drv.lodbias[%d].%c), %d)", sn, c, co, sn / 4, SW[sn % 4], sn);
+        else snprintf(o, cap, "srgb_in(texture(s%d, %s, drv.lodbias[%d].%c), %d)", sn, c, sn / 4, SW[sn % 4], sn);
+        return;
+    }
     if (depth && ty == 2) {
         /* hardware shadow map: compare against z (projected) */
         if (mode == 1) snprintf(o, cap, "float4(s%d.sample_compare(ss%d, (%s).xy / (%s).w, saturate((%s).z / (%s).w)))", sn, sn, co, co, co, co);
@@ -347,8 +368,8 @@ static void emit_insn(gen *g, int k, int depth) {
     case 9: src(g, a, sizeof a, &S[0]); src(g, b, sizeof b, &S[1]); snprintf(e, sizeof e, "float4(dot(%s, %s))", a, b); store(g, in, e); return;
     case 10: src(g, a, sizeof a, &S[0]); src(g, b, sizeof b, &S[1]); snprintf(e, sizeof e, "min(%s, %s)", a, b); store(g, in, e); return;
     case 11: src(g, a, sizeof a, &S[0]); src(g, b, sizeof b, &S[1]); snprintf(e, sizeof e, "max(%s, %s)", a, b); store(g, in, e); return;
-    case 12: src(g, a, sizeof a, &S[0]); src(g, b, sizeof b, &S[1]); snprintf(e, sizeof e, "select(float4(0.0), float4(1.0), %s < %s)", a, b); store(g, in, e); return;
-    case 13: src(g, a, sizeof a, &S[0]); src(g, b, sizeof b, &S[1]); snprintf(e, sizeof e, "select(float4(0.0), float4(1.0), %s >= %s)", a, b); store(g, in, e); return;
+    case 12: src(g, a, sizeof a, &S[0]); src(g, b, sizeof b, &S[1]); choose(e, sizeof e, "float4(0.0)", "float4(1.0)", a, "<", b); store(g, in, e); return;
+    case 13: src(g, a, sizeof a, &S[0]); src(g, b, sizeof b, &S[1]); choose(e, sizeof e, "float4(0.0)", "float4(1.0)", a, ">=", b); store(g, in, e); return;
     case 14: case 78: srcx(g, a, sizeof a, &S[0]); snprintf(e, sizeof e, "float4(exp2(%s))", a); store(g, in, e); return;
     case 15: case 79: srcx(g, a, sizeof a, &S[0]); snprintf(e, sizeof e, "float4(d3d_log(%s))", a); store(g, in, e); return;
     case 16: src(g, a, sizeof a, &S[0]); snprintf(e, sizeof e, "d3d_lit(%s)", a); store(g, in, e); return;
@@ -377,7 +398,7 @@ static void emit_insn(gen *g, int k, int depth) {
         if (in->op == 26) {
             src(g, a, sizeof a, &S[1]);
             int neg = ((S[1].tok >> 24) & 0xf) == 13;
-            sbf(g->b, "    if (%s(%s).x != 0.0) {\n", neg ? "!" : "", a);
+            sbf(g->b, "    if (%s(%s).x != 0.0) {\n", neg ? "0.0 == " : "", a);
         } else sbf(g->b, "    {\n");
         sbf(g->b, "    do {\n");
         emit_body(g, at + 1, end, depth + 1);
@@ -412,20 +433,20 @@ static void emit_insn(gen *g, int k, int depth) {
     case 36: src(g, a, sizeof a, &S[0]); snprintf(e, sizeof e, "float4((%s).xyz * d3d_rsq(dot((%s).xyz, (%s).xyz)), (%s).w * d3d_rsq(dot((%s).xyz, (%s).xyz)))", a, a, a, a, a, a); store(g, in, e); return;
     case 37: srcx(g, a, sizeof a, &S[0]); snprintf(e, sizeof e, "float4(cos(%s), sin(%s), 0.0, 0.0)", a, a); store(g, in, e); return;
     case 46: src(g, a, sizeof a, &S[0]); store(g, in, a); return;
-    case 88: src(g, a, sizeof a, &S[0]); src(g, b, sizeof b, &S[1]); src(g, c, sizeof c, &S[2]); snprintf(e, sizeof e, "select(%s, %s, %s >= 0.0)", c, b, a); store(g, in, e); return;
+    case 88: src(g, a, sizeof a, &S[0]); src(g, b, sizeof b, &S[1]); src(g, c, sizeof c, &S[2]); choose(e, sizeof e, c, b, a, ">=", "0.0"); store(g, in, e); return;
     case 80:
         src(g, a, sizeof a, &S[0]); src(g, b, sizeof b, &S[1]); src(g, c, sizeof c, &S[2]);
-        if (p->ps && p->major == 1 && p->minor < 4) snprintf(e, sizeof e, "select(%s, %s, bool4((%s).w > 0.5))", c, b, a);
-        else snprintf(e, sizeof e, "select(%s, %s, %s > 0.5)", c, b, a);
+        if (p->ps && p->major == 1 && p->minor < 4) snprintf(e, sizeof e, SL_GL ? "mix(%s, %s, bool4((%s).w > 0.5))" : "select(%s, %s, bool4((%s).w > 0.5))", c, b, a);
+        else choose(e, sizeof e, c, b, a, ">", "0.5");
         store(g, in, e); return;
     case 90: src(g, a, sizeof a, &S[0]); src(g, b, sizeof b, &S[1]); srcx(g, c, sizeof c, &S[2]); snprintf(e, sizeof e, "float4(dot((%s).xy, (%s).xy) + %s)", a, b, c); store(g, in, e); return;
     case 91: src(g, a, sizeof a, &S[0]); snprintf(e, sizeof e, "dfdx(%s)", a); store(g, in, e); return;
     case 92: src(g, a, sizeof a, &S[0]); snprintf(e, sizeof e, "dfdy(%s)", a); store(g, in, e); return;
-    case 94: src(g, a, sizeof a, &S[0]); src(g, b, sizeof b, &S[1]); snprintf(e, sizeof e, "select(float4(0.0), float4(1.0), %s %s %s)", a, cmp_op(in->ctrl), b); store(g, in, e); return;
+    case 94: src(g, a, sizeof a, &S[0]); src(g, b, sizeof b, &S[1]); choose(e, sizeof e, "float4(0.0)", "float4(1.0)", a, cmp_op(in->ctrl), b); store(g, in, e); return;
     case 65: {                                                      /* texkill */
         char r[96]; reg_name(g, r, sizeof r, in->dst.tok, 0, 0);
-        if (p->major >= 2) sbf(g->b, "    if (any(%s < 0.0)) discard_fragment();\n", r);
-        else sbf(g->b, "    if (any(%s.xyz < 0.0)) discard_fragment();\n", r);
+        if (p->major >= 2) sbf(g->b, SL_GL ? "    if (any(lessThan(%s, float4(0.0)))) discard_fragment();\n" : "    if (any(%s < 0.0)) discard_fragment();\n", r);
+        else sbf(g->b, SL_GL ? "    if (any(lessThan(%s.xyz, float3(0.0)))) discard_fragment();\n" : "    if (any(%s.xyz < 0.0)) discard_fragment();\n", r);
         return;
     }
     case 66: {                                                      /* texld (ps2+: dst, coord, sampler) / tex (ps1) */
@@ -533,7 +554,12 @@ static void emit_body(gen *g, int from, int to, int depth) {
 }
 
 /* ---------- shared prelude ---------- */
-static const char *PRELUDE =
+static const char *PRELUDE = SL_GL ? SL_GLSL_PRELUDE
+"float d3d_rcp(float x) { return x == 1.0 ? 1.0 : 1.0 / x; }\n"
+"float d3d_rsq(float x) { float a = abs(x); return a == 1.0 ? 1.0 : inversesqrt(a); }\n"
+"float d3d_log(float x) { float a = abs(x); return a == 0.0 ? uintBitsToFloat(0xff800000u) : log2(a); }\n"
+"float4 d3d_lit(float4 s) { float4 d = float4(1.0, 0.0, 0.0, 1.0); if (s.x > 0.0) { d.y = s.x; if (s.y > 0.0) d.z = pow(s.y, clamp(s.w, -127.9961, 127.9961)); } return d; }\n"
+"float4 srgb_in(float4 c, int s) { return ((drv.misc.y >> s) & 1u) != 0u ? float4(s2l(c.rgb), c.a) : c; }\n" :
 "#include <metal_stdlib>\nusing namespace metal;\n"
 "struct Drv { float4 pixofs; float4 fogcolor; float4 fogparams; float4 alphatest; float4 clip[6]; uint4 misc; float4 lodbias[4]; float4 bumpmat[16]; float4 ffmisc; };\n"
 "static inline float d3d_rcp(float x) { return x == 1.0 ? 1.0 : 1.0 / x; }\n"
@@ -573,9 +599,9 @@ static int vs3_pos_reg(prog *p) {
 
 static void declare_temps(gen *g) {
     prog *p = g->p;
-    sbf(g->b, "    float4 r0 = 0.0, r1 = 0.0, r2 = 0.0, r3 = 0.0, r4 = 0.0, r5 = 0.0, r6 = 0.0, r7 = 0.0;\n");
-    for (int i = 8; i < 32; i++) if (p->temps_used >> i & 1) sbf(g->b, "    float4 r%d = 0.0;\n", i);
-    sbf(g->b, "    float4 a0f = 0.0; int4 a0 = 0; int aL = 0; float4 p0 = 0.0; (void)a0f; (void)a0; (void)aL; (void)p0;\n");
+    sbf(g->b, "    float4 r0 = float4(0.0), r1 = float4(0.0), r2 = float4(0.0), r3 = float4(0.0), r4 = float4(0.0), r5 = float4(0.0), r6 = float4(0.0), r7 = float4(0.0);\n");
+    for (int i = 8; i < 32; i++) if (p->temps_used >> i & 1) sbf(g->b, "    float4 r%d = float4(0.0);\n", i);
+    sbf(g->b, "    float4 a0f = float4(0.0); int4 a0 = int4(0); int aL = 0; float4 p0 = float4(0.0);%s\n", SL_GL ? "" : " (void)a0f; (void)a0; (void)aL; (void)p0;");
     for (int i = 0; i < 256; i++) if (p->defc_set[i])
         sbf(g->b, "    const float4 D%d = float4(%.9g, %.9g, %.9g, %.9g);\n", i, p->defc[i][0], p->defc[i][1], p->defc[i][2], p->defc[i][3]);
     for (int i = 0; i < 16; i++) if (p->defi_set[i]) sbf(g->b, "    const int4 DI%d = int4(%d, %d, %d, %d);\n", i, p->defi[i][0], p->defi[i][1], p->defi[i][2], p->defi[i][3]);
@@ -599,6 +625,8 @@ int attr_slot_for(int usage, int index) {
     default: return -1;
     }
 }
+/* the size of C[] in GLSL: what the code can read, as shader_info gives the device */
+static int vs_consts(prog *p) { return p->uses_rel_c || p->max_const > 251 ? 256 : p->max_const + 5; }
 static char *gen_vs(prog *p, const shader_key *key, const vlink *pslink) {
     sb b = {0}; gen g = {p, &b, key, 0, ""};
     sbf(&b, "%s", PRELUDE);
@@ -618,6 +646,15 @@ static char *gen_vs(prog *p, const shader_key *key, const vlink *pslink) {
     for (int i = 0; pslink && i < pslink->n; i++) {
         int found = 0; for (int j = 0; j < nall; j++) if (all[j].usage == pslink->usage[i] && all[j].index == pslink->index[i]) found = 1;
         if (!found && nall < 48) { all[nall].usage = pslink->usage[i]; all[nall].index = pslink->index[i]; all[nall].reg[0] = 0; nall++; }
+    }
+    if (SL_GL) {                               /* the program's own numbers for inputs; 16 is all WebGL has */
+        for (int i = 0; i < nall; i++) { char vn[16]; vary_name(vn, sizeof vn, all[i].usage, all[i].index); sbf(&b, "out float4 V_%s;\n", vn); }
+        sbf(&b, SL_GLSL_VS "out float V_fog;\nout float4 V_clip;\nuniform float4 C[%d];\nuniform int4 I[16];\nuniform uint B[16];\nuniform uint bgra;\n", vs_consts(p));
+        for (int i = 0; i < 16; i++) if (p->vin[i].used && attr_slot_for(p->vin[i].usage, p->vin[i].index) >= 0) sbf(&b, "layout(location = %d) in float4 A%d;\n", i, i);
+        for (int s = 0; s < 4; s++) if (p->samp_used >> s & 1) sbf(&b, "uniform sampler2D s%d;\n", s);
+        sbf(&b, "void main() {\n");
+        declare_temps(&g);
+        goto body;
     }
     sbf(&b, "struct V2F {\n    float4 pos [[position]];\n");
     for (int i = 0; i < nall; i++) { char vn[16]; vary_name(vn, sizeof vn, all[i].usage, all[i].index); sbf(&b, "    float4 %s [[user(%s)]];\n", vn, vn); }
@@ -639,15 +676,16 @@ static char *gen_vs(prog *p, const shader_key *key, const vlink *pslink) {
     for (int s = 0; s < 4; s++) if (p->samp_used >> s & 1) sbf(&b, ", texture2d<float> s%d [[texture(%d)]], sampler ss%d [[sampler(%d)]]", s, s, s, s);
     sbf(&b, ") {\n    V2F out;\n");
     declare_temps(&g);
+body:
     for (int i = 0; i < 16; i++) {
         if (!p->vin[i].used) continue;
-        if (attr_slot_for(p->vin[i].usage, p->vin[i].index) >= 0) sbf(&b, "    float4 v%d = in.v%d;\n", i, i);
+        if (attr_slot_for(p->vin[i].usage, p->vin[i].index) >= 0) sbf(&b, SL_GL ? "    float4 v%d = ((bgra >> %d) & 1u) != 0u ? A%d.zyxw : A%d;\n" : "    float4 v%d = in.v%d;\n", i, i, i, i);
         else sbf(&b, "    float4 v%d = float4(0.0, 0.0, 0.0, 1.0);\n", i);
     }
-    if (p->major >= 3) { for (int i = 0; i < 16; i++) if (p->vout[i].used) sbf(&b, "    float4 o%d = 0.0;\n", i); }
+    if (p->major >= 3) { for (int i = 0; i < 16; i++) if (p->vout[i].used) sbf(&b, "    float4 o%d = float4(0.0);\n", i); }
     else {
-        sbf(&b, "    float4 oPos = float4(0.0, 0.0, 0.0, 1.0); float oFog = 1.0; float oPts = 1.0; float4 oD0 = 0.0, oD1 = 0.0; (void)oPts;\n");
-        for (int i = 0; i < 8; i++) sbf(&b, "    float4 oT%d = 0.0;\n", i);
+        sbf(&b, "    float4 oPos = float4(0.0, 0.0, 0.0, 1.0); float oFog = 1.0; float oPts = 1.0; float4 oD0 = float4(0.0), oD1 = float4(0.0);%s\n", SL_GL ? "" : " (void)oPts;");
+        for (int i = 0; i < 8; i++) sbf(&b, "    float4 oT%d = float4(0.0);\n", i);
     }
     emit_body(&g, 0, p->nins, 0);
     if (p->major >= 3) {
@@ -658,8 +696,14 @@ static char *gen_vs(prog *p, const shader_key *key, const vlink *pslink) {
     }
     for (int i = 0; i < nall; i++) {
         char vn[16]; vary_name(vn, sizeof vn, all[i].usage, all[i].index);
-        if (all[i].reg[0]) sbf(&b, "    out.%s = %s;\n", vn, all[i].reg);
-        else sbf(&b, "    out.%s = float4(0.0);\n", vn);
+        const char *at = SL_GL ? "V_" : "out.";
+        if (all[i].reg[0]) sbf(&b, "    %s%s = %s;\n", at, vn, all[i].reg);
+        else sbf(&b, "    %s%s = float4(0.0);\n", at, vn);
+    }
+    if (SL_GL) {
+        sbf(&b, "    V_fog = oFog;\n    V_clip = oPos;\n");
+        if (key->points) sbf(&b, "    gl_PointSize = max(drv.ffmisc.x, 1.0);\n");
+        sbf(&b, SL_GLSL_POSITION "}\n", "oPos", "oPos", "oPos", "oPos", "oPos", "oPos", "oPos"); return b.s;
     }
     sbf(&b, "    out.fog = oFog;\n");
     if (key->points) sbf(&b, "    out.psize = %s;\n", p->writes_pts || p->major >= 3 ? "max(drv.ffmisc.x, 1.0)" : "max(drv.ffmisc.x, 1.0)");
@@ -673,6 +717,38 @@ static char *gen_vs(prog *p, const shader_key *key, const vlink *pslink) {
 static char *gen_ps(prog *p, const shader_key *key) {
     sb b = {0}; gen g = {p, &b, key, 0, ""};
     sbf(&b, "%s", PRELUDE);
+    if (SL_GL) {
+        for (int i = 0; i < 16; i++) if (p->pin[i].used && (p->major >= 3 || i < 2)) {
+            char vn[16]; vary_name(vn, sizeof vn, p->major >= 3 ? p->pin[i].usage : 10, p->major >= 3 ? p->pin[i].index : i); sbf(&b, "in float4 V_%s;\n", vn); }
+        for (int i = 0; i < 8; i++) if (p->major < 3 && (p->tex_used_ps1 >> i & 1)) sbf(&b, "in float4 V_tex%d;\n", i);
+        sbf(&b, "in float V_fog;\nin float4 V_clip;\n");
+        for (int i = 0; i < 4; i++) if (!i || p->colors_written >> i & 1) sbf(&b, "layout(location = %d) out float4 F%d;\n", i, i);
+        sbf(&b, SL_GLSL_PS "uniform float4 C[%d];\nuniform int4 I[16];\nuniform uint B[16];\n", vs_consts(p) > 224 ? 224 : vs_consts(p));
+        for (int s = 0; s < 16; s++) if (p->samp_used >> s & 1) {
+            int ty = p->samp_type[s] ? p->samp_type[s] : key->samp_kind[s] ? key->samp_kind[s] : 2;
+            sbf(&b, "uniform %s s%d;\n", (key->depth_mask >> s & 1) && ty == 2 ? "sampler2DShadow" : ty == 3 ? "samplerCube" : ty == 4 ? "sampler3D" : "sampler2D", s);
+        }
+        sbf(&b, "void main() {\n" SL_GLSL_CLIP);
+        declare_temps(&g);
+        sbf(&b, "    float4 vPos = float4(floor(gl_FragCoord.xy), 0.0, 0.0); float4 vFace = float4(gl_FrontFacing ? 1.0 : -1.0);\n    float tm[3]; tm[0] = 0.0; tm[1] = 0.0; tm[2] = 0.0;\n");
+        if (p->major >= 3) { for (int i = 0; i < 16; i++) if (p->pin[i].used) { char vn[16]; vary_name(vn, sizeof vn, p->pin[i].usage, p->pin[i].index); sbf(&b, "    float4 v%d = V_%s;\n", i, vn); } }
+        else {
+            for (int i = 0; i < 2; i++) if (p->pin[i].used) sbf(&b, "    float4 v%d = saturate(V_col%d);\n", i, i); else sbf(&b, "    float4 v%d = float4(0.0);\n", i);
+            for (int i = 0; i < 8; i++) {
+                if (p->tex_used_ps1 >> i & 1) sbf(&b, "    float4 tc%d = V_tex%d;\n", i, i); else sbf(&b, "    float4 tc%d = float4(0.0);\n", i);
+                sbf(&b, "    float4 t%d = tc%d;\n", i, i);
+            }
+        }
+        for (int i = 0; i < 4; i++) sbf(&b, "    float4 oC%d = float4(0.0);\n", i);
+        sbf(&b, "    float oDepth = gl_FragCoord.z;\n");
+        emit_body(&g, 0, p->nins, 0);
+        if (p->major < 2) sbf(&b, "    oC0 = r0;\n");
+        if (p->major < 3) sbf(&b, SL_GLSL_FOG, "oC0", "oC0");
+        sbf(&b, SL_GLSL_ALPHA_TEST, "oC0"); sbf(&b, "    if (drv.alphatest.z != 0.0) oC0.rgb = l2s(oC0.rgb);\n");
+        for (int i = 0; i < 4; i++) if (!i || p->colors_written >> i & 1) sbf(&b, "    F%d = oC%d;\n", i, i);
+        if (p->writes_depth) sbf(&b, "    gl_FragDepth = saturate(oDepth);\n");
+        sbf(&b, "}\n"); return b.s;
+    }
     sbf(&b, "struct PSIn {\n    float4 pos [[position]];\n");
     int ninp = 0;
     if (p->major >= 3) {

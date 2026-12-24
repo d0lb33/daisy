@@ -1,7 +1,9 @@
 /* IDirect3D9: the adapter object. Reports a Shader Model 3 class card (shaped like a 2005 GeForce 7800) backed by
    the Mac's Metal device. Device creation lives in d3d9_device.m. */
+#ifndef __wasm__
 #import <Metal/Metal.h>
 #import <CoreGraphics/CoreGraphics.h>
+#endif
 #include <TargetConditionals.h>
 #include "pe2.h"
 #include <stdio.h>
@@ -20,7 +22,9 @@ static uint32_t g_d3d_vt;
 uint32_t pe2_d3d9_obj;
 NATIVE(d3d9, Direct3DCreate9, 1) {
     if (!g_d3d_vt) g_d3d_vt = com_vtable("IDirect3D9", D3D9_M, 17);
+#ifndef __wasm__
     if (!MTLCreateSystemDefaultDevice()) { fprintf(stderr, "pe2: no Metal device\n"); return 0; }
+#endif
     pe2_d3d9_obj = LO32(com_new(g_d3d_vt, 16));
     return d9_p(pe2_d3d9_obj);   /* the program's pointer to it (arm64 64-bit: inside the object window) */
 }

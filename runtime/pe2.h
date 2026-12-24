@@ -5,14 +5,32 @@
 #include <string.h>
 #include <strings.h>
 
+/* the program's code is C made from it (pe2mac/lift_a64.py), known by its original addresses and run on a stack of its own */
+#if defined(__aarch64__) || defined(__wasm__)
+#define PE2_LIFTED 1
+#endif
+#ifdef __wasm__
+#define PE2_OWN_STACK 1                      /* a browser's own stack is below 4 GB too, where the check on its address passes */
+#define PE2_NATIVES "pe2nat"
+#else
+#define PE2_OWN_STACK 0
+#define PE2_NATIVES "__DATA,pe2nat"
+#endif
+
 #ifdef DAISY_W64
 #include "../d9compat.h"
 #else
 /* Address layout (all game-visible memory is below 4 GB; the host binary is linked at 0xA0000000) */
+#ifdef __wasm__                                 /* a browser gives 2 GB: the program's is the first, the runtime's own the second */
+#define PE2_STUBS      0x0f000000u
+#define PE2_HEAP_LO    0x10000000u
+#define PE2_HEAP_HI    0x40000000u
+#else
 #define PE2_STUBS      0x1f000000u   /* import/native stubs, 32 bytes each */
-#define PE2_STUBS_SZ   0x00100000u
 #define PE2_HEAP_LO    0x20000000u   /* low heap + VirtualAlloc + stacks + TEBs */
 #define PE2_HEAP_HI    0x9f000000u
+#endif
+#define PE2_STUBS_SZ   0x00100000u
 
 #ifdef __aarch64__
 /* arm64 macOS maps nothing below 4 GB, so guest memory is a 4 GB window at pe2_mem (4 GB aligned: the low 32 bits of
@@ -46,7 +64,12 @@ typedef uint32_t gp;                         /* an argument, or an address the p
 #define SH_FREE(p) lo_free(p)
 #define RDPTR(p) (*(const uint32_t *)(p))   /* a pointer field inside a program struct */
 
-typedef struct { uint32_t orig, pad; uint64_t neu; } pe2_entry;
+#ifdef __wasm__
+#define PE2_CODE uintptr_t             /* what a constant may hold there; the rest of the entry stays as it is */
+#else
+#define PE2_CODE uint64_t
+#endif
+typedef struct { uint32_t orig, pad; PE2_CODE neu; } pe2_entry;
 typedef struct { uint32_t base, count; const pe2_entry *map, *fix; uint64_t nfix; const pe2_entry *ret; uint64_t nret; } pe2_moddesc;   /* emitted by the rewriter; ret = return sites (DWARF-unwound modules) */
 typedef struct { const char *name; const pe2_moddesc *desc; uint32_t size; const char *rel; } pe2_modreg;   /* emitted by the build; rel = its file below the program's folder (bin/engine.dll) */
 const char *pe2_module_rel(const char *name);   /* that path with Windows separators, or the name itself */
@@ -59,7 +82,7 @@ typedef struct { const char *dll, *name; pe2_fn fn; uint32_t argbytes; uint32_t 
    = 4*N); use CDECL for caller-cleans. The return value is edx:eax. */
 #define PE2_REG(dll, nm, bytes, ord, fl)                                                                         \
     static uint64_t n_##dll##_##nm(uint32_t *a);                                                                 \
-    __attribute__((used, section("__DATA,pe2nat"))) static const pe2_native r_##dll##_##nm =                     \
+    __attribute__((used, section(PE2_NATIVES))) static const pe2_native r_##dll##_##nm =                     \
         {#dll ".dll", #nm, n_##dll##_##nm, bytes, ord, fl};                                                      \
     static uint64_t n_##dll##_##nm(uint32_t *a)
 /* flags: 2 weak, 4 pops st0 into TEB_ARG0, 8 also st1 into TEB_ARG1, 16 data (the loader takes the address fn returns),

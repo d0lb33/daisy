@@ -64,8 +64,12 @@ void a64_unimpl(cpu_t *c, greg_t addr, const char *what) __attribute__((noreturn
 void a64_trap(cpu_t *c, greg_t addr, int kind) __attribute__((noreturn));
 /* a block of lifted code, in the form its module was made in */
 #ifdef A64_PINNED_REGS
+#ifdef __wasm__
+#include "../wasm/pinned.h"
+#else
 #define A64_AFP 1
 #include "pinned.h"
+#endif
 #else
 typedef void (*a64_blk)(cpu_t *);
 #endif
@@ -85,7 +89,7 @@ uint64_t a64_rdtsc(void);
 void a64_fx(cpu_t *c, int op);                           /* rare x87 operations, out of line */
 
 /* ---------------------------------------------------------------- memory */
-#ifdef GUEST64
+#if defined(GUEST64) || defined(__wasm__)   /* (in a browser guest memory starts at address 0) */
 #define MEM(a) ((uint8_t *)(uintptr_t)(a))
 #else
 #define MEM(a) (M + (uint32_t)(a))
@@ -200,7 +204,7 @@ static inline uint32_t f_all(uint32_t op, fv_t res, fv_t a, fv_t b, uint32_t cf)
     return f_cf(op, res, a, b, cf) | f_pf(op, res) << 2 | f_af(op, res, a, b) << 4 | f_zf(op, res) << 6 |
            f_sf(op, res) << 7 | f_of(op, res, a, b, cf) << 11;
 }
-#ifdef A64_PINNED_REGS
+#if defined(A64_PINNED_REGS) && !defined(__wasm__)
 /* from our code into the program's, until it returns to an address that is not its own */
 static inline void a64_enter(cpu_t *c, a64_blk f) {
     uint64_t fp = a64_fpcr(); a64_fpmode(fp | A64_AH);
@@ -310,6 +314,8 @@ static inline void a64_ulock(void) {
     while (__atomic_exchange_n(&a64_ulock_v, me, __ATOMIC_ACQUIRE))
 #if defined(__aarch64__)
         while (__atomic_load_n(&a64_ulock_v, __ATOMIC_RELAXED)) __builtin_arm_yield();
+#elif defined(__wasm__)                /* a browser has no such hint */
+        while (__atomic_load_n(&a64_ulock_v, __ATOMIC_RELAXED)) { }
 #else   /* the same lifted C compiled for an Intel Mac (Linux programs on x86-64) */
         while (__atomic_load_n(&a64_ulock_v, __ATOMIC_RELAXED)) __builtin_ia32_pause();
 #endif

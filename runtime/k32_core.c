@@ -269,9 +269,24 @@ NATIVE(kernel32, DeleteCriticalSection, 1) {
     }
     return 0;
 }
+#ifdef __wasm__
+/* A browser's thread cannot give up its processor. A program that lets go of a lock, gives way and takes it again would
+ * keep everyone else out: Hit & Run's frame does this to let its loading thread in. So giving way after letting go of a
+ * lock another thread waits for lasts until that thread has it, or two milliseconds. */
+static _Atomic uint32_t g_cswait[4096], g_csgot[4096]; static __thread uint32_t t_csleft;
+#define CSN(cs) ((cs)[4] & 4095)
+static void cs_block(uint32_t *cs, pthread_mutex_t *m) { uint32_t n = CSN(cs); g_cswait[n]++; pthread_mutex_lock(m); g_cswait[n]--; g_csgot[n]++; emscripten_futex_wake(&g_csgot[n], 8); }
+static void give_way(void) {
+    uint32_t n = t_csleft; if (!n) return;
+    t_csleft = 0; uint32_t was = g_csgot[n]; if (g_cswait[n]) emscripten_futex_wait(&g_csgot[n], was, 2);
+}
+#else
+#define cs_block(cs, m) pthread_mutex_lock(m)
+#define give_way() sched_yield()
+#endif
 NATIVE(kernel32, EnterCriticalSection, 1) {
     uint32_t *cs = P(a[0]); pthread_mutex_t *m = cs_mutex(cs);
-    if (pthread_mutex_trylock(m)) { double t0 = secs(); pthread_mutex_lock(m); t_idle += secs() - t0; }
+    if (pthread_mutex_trylock(m)) { double t0 = secs(); cs_block(cs, m); t_idle += secs() - t0; }
     cs[3] = *teb32(TEB_TID); cs[2]++; cs[1]++; return 0;
 }
 NATIVE(kernel32, TryEnterCriticalSection, 1) {
@@ -279,7 +294,11 @@ NATIVE(kernel32, TryEnterCriticalSection, 1) {
     cs[3] = *teb32(TEB_TID); cs[2]++; cs[1]++; return 1;
 }
 NATIVE(kernel32, LeaveCriticalSection, 1) {
-    uint32_t *cs = P(a[0]); cs[1]--; if (--cs[2] == 0) cs[3] = 0; pthread_mutex_unlock(cs_mutex(cs)); return 0;
+    uint32_t *cs = P(a[0]); cs[1]--; if (--cs[2] == 0) cs[3] = 0; pthread_mutex_unlock(cs_mutex(cs));
+#ifdef __wasm__
+    t_csleft = CSN(cs);
+#endif
+    return 0;
 }
 
 /* ---------------- waitable objects ---------------- */
@@ -490,7 +509,7 @@ NATIVE(kernel32, GetThreadContext, 2) {
             for (unsigned i = 0; i < sizeof r / sizeof *r; i++) { uint32_t v = (uint32_t)r[i].v; memcpy(c + r[i].off, &v, 4); }
         }
     } else { uint32_t lim = o->teb ? ((const uint32_t *)o->teb)[TEB_STACKLIM / 4] : 0; memcpy(c + 0xc4, &lim, 4); }
-#elif defined(__aarch64__)
+#elif defined(PE2_LIFTED)
     uint32_t g[9]; int pe2_guest_regs(const void *cpu, uint32_t out[9]);
     if (ts->cpu && pe2_guest_regs(ts->cpu, g)) {
         static const int off[9] = {0xb0, 0xac, 0xa8, 0xa4, 0xc4, 0xb4, 0xa0, 0x9c, 0xb8};   /* eax ecx edx ebx esp ebp esi edi eip */
@@ -530,7 +549,7 @@ NATIVE(kernel32, GetCurrentThreadId, 0) { return *teb32(TEB_TID); }
 NATIVE(kernel32, GetThreadId, 1) { if (a[0] == 0xfffffffeu) return *teb32(TEB_TID); wobj *o = h_get(a[0], H_THREAD); return o && o->teb ? ((uint32_t *)o->teb)[TEB_TID / 4] : 0; }
 NATIVE(kernel32, GetCurrentProcess, 0) { return 0xffffffff; }
 NATIVE(kernel32, GetCurrentProcessId, 0) { return (uint32_t)getpid(); }
-NATIVE(kernel32, Sleep, 1) { if (a[0] == 0) sched_yield(); else { double t0 = secs(); prio_self(); usleep(a[0] * 1000); t_idle += secs() - t0; } return 0; }
+NATIVE(kernel32, Sleep, 1) { if (a[0] == 0) give_way(); else { double t0 = secs(); prio_self(); usleep(a[0] * 1000); t_idle += secs() - t0; } return 0; }
 /* APCs: a routine queued for this thread (ReadFileEx/WriteFileEx completions, QueueUserAPC on itself) runs when the
    thread next waits alertably, as on Windows. TrackMania Nations Forever reads its packs with ReadFileEx and waits in
    SleepEx; without these its completion never came and it logged "ReadAll failed" forever. */
@@ -551,7 +570,7 @@ int pe2_apc_run(void) {          /* runs every queued routine; 1 when any ran (t
 }
 NATIVE(kernel32, SleepEx, 2) {
     if (a[1] && pe2_apc_run()) return 0xc0;
-    if (a[0] == 0) sched_yield(); else if (a[0] != 0xffffffffu || !a[1]) usleep(a[0] == 0xffffffffu ? 1000000 : a[0] * 1000);
+    if (a[0] == 0) give_way(); else if (a[0] != 0xffffffffu || !a[1]) usleep(a[0] == 0xffffffffu ? 1000000 : a[0] * 1000);
     else while (!pe2_apc_run()) usleep(1000);   /* INFINITE and alertable: until a routine runs */
     return a[1] && pe2_apc_run() ? 0xc0 : 0;
 }
@@ -559,7 +578,7 @@ NATIVE(kernel32, QueueUserAPC, 3) {   /* (fn, thread, data): this thread only; a
     if (a[1] != 0xfffffffeu && n_kernel32_GetThreadId((uint32_t[]){a[1]}) != *teb32(TEB_TID)) { set_last_error(50); return 0; }
     return pe2_apc_queue(a[0], &a[2], 1);
 }
-NATIVE(kernel32, SwitchToThread, 0) { sched_yield(); return 1; }
+NATIVE(kernel32, SwitchToThread, 0) { give_way(); return 1; }
 NATIVE(kernel32, DuplicateHandle, 7) {
     uint32_t src = a[1];
     if (src == 0xfffffffe) { wobj *o = calloc(1, sizeof *o); o->teb = pe2_teb; o->ts = pe2_ts_self(); o->exitcode = 259; src = h_new(H_THREAD, o); }
@@ -764,7 +783,7 @@ NATIVE(user32, DisableProcessWindowsGhosting, 0) { return 0; }
    then run below them, and the native's return gives the stack pointer back). Before this the arm64 handlers were
    handed host addresses cut to 32 bits. */
 typedef struct { uint32_t rec[20], ctx[180], disp, ptrs[2], node[2]; } seh32;
-#if defined(__aarch64__)
+#if defined(PE2_LIFTED)
 uint32_t a64_guest_alloca(uint32_t n); void a64_handler_call(void);
 #define SEH32(name) seh32 *name = P(a64_guest_alloca(sizeof(seh32))); memset(name, 0, sizeof(seh32))
 #define SEH32_HANDLER_CALL() a64_handler_call()    /* a handler that catches does not return (glue.c, lvl_dead) */

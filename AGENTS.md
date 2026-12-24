@@ -28,7 +28,8 @@ A successful port should be reproducible from a clean checkout, a private game d
 | Slim apps, game zip and first-launch import | `tools/game_data.py`, `ios/game_import.m`, `ios/ImportUI.m` |
 | Unity and D3D11 shaders for iOS | `tools/unity_shaders.py`, `tools/build_dx11lib.py`, `tools/convert_learned_stages.py`, `pe2mac/dxbc.py` |
 | Addresses a 64-bit game reserves | `w64/k32.c` (`VirtualAlloc`), `w64/vm_free.h`, `tools/unity_regions.py` |
-| D3D9, Metal and audio | `runtime/d3d9_device.m`, `runtime/d3d9_draw.m`, `runtime/d3d9_shader.c`, `runtime/d3d9_ff.c`, `runtime/dsound.c` |
+| D3D9, Metal and audio | `runtime/d3d9_device.m`, `runtime/d3d9_draw.m`, `runtime/d3d9_common.h` and `runtime/d3d9_drawstate.h` (shared with WebGL), `runtime/d3d9_shader.c`, `runtime/d3d9_ff.c`, `runtime/dsound.c` |
+| WebAssembly build for a browser (experiment) | `docs/WEB.md`, `tools/build_web.py`, `tools/serve_web.py`, `runtime/wasm/` |
 | Performance HUD, frame logs and their report | `ios/PerfMonitor.m`, `tools/perf_report.py` |
 | Virtual pad, physical controllers and pointer input | `ios/TouchController.m`, `ios/TouchState.h`, `ios/user32_uikit.m`, `w64/xpad_state.h` |
 

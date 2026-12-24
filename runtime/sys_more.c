@@ -566,6 +566,7 @@ NATIVE(advapi32, RegDeleteKeyExW, 4) { pe2_fn f = pe2_native_fn("advapi32.dll", 
 
 /* ---------------- bcrypt: ECDSA P-256 signature checks (the Inno Setup tools verify their own files with them)
    on the system's Security framework; random numbers; key generation and signing are not available ---------------- */
+#ifndef __wasm__
 #include <Security/Security.h>
 typedef struct { uint32_t magic, kind; SecKeyRef key; uint8_t blob[72]; } bkey;   /* kind: 1 algorithm provider (ECDSA P-256), 2 RNG, 3 public key */
 #define BMAGIC 0x42435259u
@@ -609,6 +610,9 @@ NATIVE(bcrypt, BCryptExportKey, 7) {
     if (a[4] < 72) return 0xc0000023u;   /* STATUS_BUFFER_TOO_SMALL */
     memcpy(P(a[3]), k->blob, 72); return 0;
 }
+#else
+NATIVE(bcrypt, BCryptGenRandom, 4) { arc4random_buf(P(a[1]), a[2]); return 0; }
+#endif
 
 /* ---------------- what C runtimes (MSVC) and helper DLLs use ---------------- */
 static uint64_t callnat(const char *dll, const char *name, uint32_t *args) {
@@ -928,7 +932,7 @@ NATIVE(kernelbase, WaitOnAddress, 4) {   /* (address, compare address, size 1/2/
 }
 NATIVE(kernelbase, WakeByAddressSingle, 1) { pthread_mutex_lock(&g_woa_l); pthread_cond_broadcast(&g_woa_c); pthread_mutex_unlock(&g_woa_l); return 0; }
 NATIVE(kernelbase, WakeByAddressAll, 1) { pthread_mutex_lock(&g_woa_l); pthread_cond_broadcast(&g_woa_c); pthread_mutex_unlock(&g_woa_l); return 0; }
-#define SYNCH_SET(nm, bytes) __attribute__((used, section("__DATA,pe2nat"))) static const pe2_native r_synch_##nm = \
+#define SYNCH_SET(nm, bytes) __attribute__((used, section(PE2_NATIVES))) static const pe2_native r_synch_##nm = \
     {"api-ms-win-core-synch-l1-2-0.dll", #nm, n_kernelbase_##nm, bytes, 0, 0};
 SYNCH_SET(WaitOnAddress, 16) SYNCH_SET(WakeByAddressSingle, 4) SYNCH_SET(WakeByAddressAll, 4)
 /* thread-pool timers and waits: a host thread with its own TEB calls the program back, like CreateTimerQueueTimer */

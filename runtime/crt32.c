@@ -31,7 +31,7 @@ typedef uint16_t wc;
 /* a native under a name that is not a C identifier (C++ names, data) */
 #define PE2_REGN(dll, id, str, bytes, fl)                                                                        \
     static uint64_t n_##dll##_##id(uint32_t *a);                                                                 \
-    __attribute__((used, section("__DATA,pe2nat"))) static const pe2_native r_##dll##_##id =                     \
+    __attribute__((used, section(PE2_NATIVES))) static const pe2_native r_##dll##_##id =                     \
         {#dll ".dll", str, n_##dll##_##id, bytes, 0, fl};                                                        \
     static uint64_t n_##dll##_##id(uint32_t *a)
 #define CRT(nm) CDECL(msvcrt, nm)
@@ -1593,7 +1593,7 @@ THISCALL(ti_ne2, "??9type_info@@QBEHABV0@@Z", 1) { return strcmp((char *)P(ecx()
 THISCALL(ti_before, "?before@type_info@@QBEHABV1@@Z", 1) { return strcmp((char *)P(ecx() + 8), (char *)P(a[0] + 8)) < 0; }
 THISCALL(ti_before2, "?before@type_info@@QBE_NABV1@@Z", 1) { return strcmp((char *)P(ecx() + 8), (char *)P(a[0] + 8)) < 0; }
 
-#ifndef __aarch64__
+#ifndef PE2_LIFTED
 /* setjmp/longjmp: runtime/glue.s, called straight from the program's code (data imports: the import table gets the
    glue's own address). The arm64 pair lives in runtime/arm64/glue.c, which can reach the emulated registers. */
 void pe2_setjmp32(void), pe2_longjmp32(void);

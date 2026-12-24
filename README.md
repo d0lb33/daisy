@@ -138,6 +138,7 @@ The translator, the Windows runtime and the Mac app come from DAISY, up to versi
 | [Porting guide](docs/WINDOWS-GAME-PORTING.md) | From a Windows install to a signed app, step by step |
 | [iPhone and iPad](docs/IOS.md) | Build options, signing, Steam, touch controls, settings and logs |
 | [Mods](docs/IOS-MODS.md) | Installing and making asset mods |
+| [In a browser](docs/WEB.md) (experimental) | 32-bit games as WebAssembly on a web page |
 | [ARM64 engine](docs/ARM64.md) | How the translation works and how it is tested |
 | [Unity](docs/UNITY.md) | How Unity games are handled |
 | [DAISY for macOS](docs/DAISY.md) | The Mac app and the other converters |

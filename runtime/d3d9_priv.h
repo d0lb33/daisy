@@ -1,8 +1,10 @@
 /* Shared between d3d9_device.m (objects, state, resources) and d3d9_draw.m (pipelines and draws). MRC, no ARC. */
 #pragma once
+#ifndef __wasm__
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATransaction.h>
+#endif
 #include "pe2.h"
 #include "d3d9_shader.h"
 #include <stdatomic.h>
@@ -14,17 +16,29 @@
 #define S_FALSE 1
 
 enum { CV_NONE, CV_565, CV_1555, CV_X1555, CV_4444, CV_888 };
+#ifdef __wasm__                /* wasm/d3d9_web.c: WebGL names are numbers */
+typedef struct { uint32_t d3d, gl, layout, type; uint8_t bpp, block, cv, depth, stencil; } fmtinfo;
+#else
 typedef struct { uint32_t d3d; MTLPixelFormat mtl; uint8_t bpp, block, cv, depth, stencil; MTLTextureSwizzleChannels sw; uint8_t has_sw; } fmtinfo;
+#endif
 
 enum { K_SURF = 1, K_TEX, K_CUBE, K_VOL, K_VB, K_IB, K_DECL, K_VS, K_PS, K_QUERY, K_SB, K_SWAP, K_VOLUME };
+#ifdef __wasm__
+typedef struct backing { uint8_t *mem; uint32_t buf, size, lo, hi; } backing;   /* lo to hi: written since the last copy to buf */
+#else
 typedef struct backing { uint8_t *mem; id<MTLBuffer> buf; uint32_t size; uint64_t last_use, retired; struct backing *next; } backing;
+#endif
 typedef struct res res;
 struct res {
     int kind; uint32_t obj; _Atomic uint32_t ref;
     int dying; uint64_t held; res *next;     /* released: queued, last seen bound at this sweep, the queue's or the spares' link */
     uint32_t fmt, usage, pool, w, h, d, levels, faces;
     const fmtinfo *fi;
+#ifdef __wasm__
+    uint32_t tex; uint8_t *stale; _Atomic uint32_t any_stale;      /* levels written since they were last sent to tex */
+#else
     id<MTLTexture> tex, view;
+#endif
     uint32_t *sub_obj;
     uint8_t **shadow; uint32_t *pitch, *slice;
     uint8_t gpu_dirty;
@@ -90,6 +104,17 @@ static inline void pp_out(uint32_t *d, const uint32_t *s, gp hwnd) {
     memcpy(d, s, 56); (void)hwnd;
 #endif
 }
+#ifdef __wasm__
+typedef struct {
+    uint32_t obj;
+    dstate s; sblock *rec; d9_light_entry *lights;
+    uint32_t pp[14]; gp hwnd;
+    res *bb, *ds_auto, *rt[4], *ds;
+    int in_scene;
+    uint32_t next_id, swap;
+    uint64_t draws; uint32_t n_up, n_tex, n_prog; uint64_t up_bytes; double t_shader, t_wait, t_draw, t_upload;
+} device;
+#else
 typedef struct {
     uint32_t obj;
     id<MTLDevice> dev; id<MTLCommandQueue> q; CAMetalLayer *layer;
@@ -109,12 +134,15 @@ typedef struct {
     uint32_t n_pass, n_up, n_tex; uint64_t up_bytes;   /* render passes, uploads and textures made in this frame */
     uint32_t n_pipe, n_skip; double t_shader, t_pipe, t_upload, t_wait, t_draw;   /* what held up the game's thread since the last report */
 } device;
+#endif
 extern device *g_dev;
 
+#ifndef __wasm__
 void cmd_begin(device *d);
 void enc_end(device *d);
 void cmd_commit(device *d, int wait);
 void begin_pass(device *d);
+#endif
 res *res_new(int kind);
 float f_of(uint32_t u);
 uint32_t u_of(float f);

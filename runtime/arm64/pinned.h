@@ -83,6 +83,7 @@ typedef uint8_t a64_v __attribute__((vector_size(16)));
 
 /* ---------------------------------------------------------------- blocks and the way to them */
 typedef A64_BLOCK void (*a64_blk)(A64_PARAMS);
+#define A64_FN A64_BLOCK void              /* how the lifter declares a block */
 A64_BLOCK void a64_leave(A64_PARAMS);     /* to c->eip, wherever that is (A64_DISPATCHER) */
 /* where each address of the program leads, for returns and indirect calls. One table for all threads: a pair is read and
    written whole (16 aligned bytes, one ldp or stp, are atomic from the A13 and the M1 on) */

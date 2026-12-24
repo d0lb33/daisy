@@ -55,6 +55,7 @@ static void set_win_err(char *err, size_t cap, const char *msg) {
     if (err && cap) snprintf(err, cap, "%s", msg);
 }
 
+#ifndef __wasm__
 static int find_own_image(uint64_t *out_lo, uint64_t *out_hi) {
     const struct mach_header_64 *h = (const struct mach_header_64 *)&_mh_execute_header;
     intptr_t slide = 0;
@@ -178,6 +179,9 @@ __attribute__((constructor(101))) static void window_init(void) {
 }
 #endif
 
+#endif   /* (in a browser all memory is the window: address 0 is where it starts, and nothing has to be mapped) */
+
+#ifndef __wasm__
 uint32_t pe2_a32_bad(const void *p) {
     static int said;
     if (said++ < 8) {
@@ -187,6 +191,8 @@ uint32_t pe2_a32_bad(const void *p) {
     }
     return (uint32_t)(uintptr_t)p;
 }
+
+#endif
 
 /* ---------------------------------------------------------------- the block map */
 static uint32_t *g_keys; static a64_blk *g_fns; static uint64_t g_cap;
@@ -501,6 +507,9 @@ void a64_cpuid(cpu_t *c) {
 uint64_t a64_rdtsc(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }   /* a 1 GHz counter */
 void a64_fx(cpu_t *c, int op) { (void)op; a64_unimpl(c, 0, "x87 operation"); }
 
+#ifdef __wasm__   /* a fault ends the page's worker with the browser's own report (runtime/wasm/web_host.c) */
+void a64_crash_report(int sig, siginfo_t *si, void *uc_) { (void)si; (void)uc_; fprintf(stderr, "pe2: signal %d\n", sig); if (t_cpu) dump(t_cpu); }
+#else
 void a64_crash_report(int sig, siginfo_t *si, void *uc_) {
     _STRUCT_ARM_THREAD_STATE64 *s = &((ucontext_t *)uc_)->uc_mcontext->__ss;
     uint64_t pc = __darwin_arm_thread_state64_get_pc(*s);
@@ -522,3 +531,4 @@ void a64_crash_report(int sig, siginfo_t *si, void *uc_) {
     else { Dl_info di; if (dladdr((void *)(uintptr_t)pc, &di) && di.dli_sname) fprintf(stderr, "pe2: in %s\n", di.dli_sname); }
     if (t_cpu) dump(t_cpu);    /* the registers as of the last block exit, or about now */
 }
+#endif

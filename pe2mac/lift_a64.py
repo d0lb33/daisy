@@ -300,7 +300,7 @@ class Lifter:
         self.pinned = True
         self.precise = self.bits == 64
         self.xpassed = {f'xmm{k}' for k in range(6 if self.bits == 64 else 8)}
-        self.PROTO = self.HEAD = 'A64_BLOCK void {}(A64_PARAMS)'
+        self.PROTO = self.HEAD = 'A64_FN {}(A64_PARAMS)'
         self.LOAD, self.SYNC, self.RELOAD = 'A64_LOCALS', 'A64_SYNC', 'A64_RELOAD'
         self.SYNC0, self.RELOAD0 = self.SYNC, self.RELOAD
 
@@ -2013,7 +2013,7 @@ class Lifter:
             if self.bits == 32:
                 f.write(gen + f'#include "{prefix}.h"\n#include "pe2.h"\n' + decls(self.B(r) for r in order) + 'static const pe2_entry map[] = {\n')
                 for r in order:
-                    f.write(f'    {{{r + pe.base:#x}u, 0, (uint64_t)(uintptr_t){self.B(r)}}},\n')
+                    f.write(f'    {{{r + pe.base:#x}u, 0, (PE2_CODE)(uintptr_t){self.B(r)}}},\n')
                 f.write(f'}};\nconst pe2_moddesc {prefix}_mod = {{{pe.base:#x}u, {len(order)}u, map, 0, 0}};\n')
             else:
                 f.write(gen + f'#include "{prefix}.h"\n' + decls(self.B(r) for r in order) + 'static const a64_entry64 map[] = {\n')
@@ -3452,7 +3452,7 @@ def lift(path, prefix, outdir, base=None):
         rw.discover()
         lf = Lifter(rw, 32)
         lf.pin()                         # runtime/arm64/glue.c
-        lf.safepoints = True             # runtime/arm64/glue.c and k32_core.c: the collector's stop
+        lf.safepoints = os.environ.get('DAISY_A64_SAFEPOINTS', '1') != '0'   # runtime/arm64/glue.c and k32_core.c: the collector's stop
     lf.rests = True                      # runtime/arm64/spin.h
     files = lf.emit(prefix, outdir)
     return rw.pe, rw, lf, files

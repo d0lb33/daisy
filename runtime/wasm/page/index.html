@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Transplant</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; --bg: #0d0f12; --panel: #171a1f; --line: #2a2f37; --text: #e8eaed; --dim: #9aa2ad; --go: #f5c518; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; overflow: hidden; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 15px; font-weight: 600; margin: 0; }
+  #status { color: var(--dim); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  main { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; position: relative; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; outline: none; background: #000; image-rendering: auto; }
+  main.off canvas { visibility: hidden; }
+  .panel { position: absolute; width: min(480px, calc(100% - 32px)); background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 24px; }
+  .panel h2 { margin: 0 0 6px; font-size: 20px; }
+  .panel p { margin: 0 0 16px; color: var(--dim); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; }
+  button { font: inherit; font-weight: 600; color: var(--text); background: #242932; border: 1px solid var(--line); border-radius: 7px; padding: 8px 14px; cursor: pointer; }
+  button:hover { background: #2d333d; } button:focus-visible { outline: 2px solid var(--go); outline-offset: 2px; }
+  button.go { background: var(--go); border-color: var(--go); color: #17130a; } button.go:hover { background: #ffd43b; }
+  button.small { padding: 4px 10px; font-weight: 500; }
+  progress { width: 100%; height: 8px; accent-color: var(--go); }
+  [hidden] { display: none !important; }
+  :fullscreen { background: #000; }
+</style>
+<header><h1 id="name">Transplant</h1><div id="status" role="status"></div><button class="small" id="log" hidden>Save log</button><button class="small" id="full" hidden>Full screen</button></header>
+<main id="stage" class="off">
+  <canvas id="screen" width="800" height="600" tabindex="0" aria-label="The game"></canvas>
+  <section class="panel" id="panel">
+    <h2 id="heading">Loading</h2>
+    <p id="words"></p>
+    <progress id="bar" max="1" value="0" hidden></progress>
+    <div class="row" id="ask" hidden>
+      <button class="go" id="local" hidden>Copy from this computer</button>
+      <button id="zip">Choose a zip</button>
+      <button id="folder">Choose the folder</button>
+    </div>
+    <div class="row" id="ready" hidden><button class="go" id="play">Play</button><button id="forget">Remove game files</button></div>
+    <input type="file" id="zipfile" accept=".zip" hidden><input type="file" id="dirfiles" webkitdirectory hidden>
+  </section>
+</main>
+<script src="game.js"></script>
+<script src="page.js"></script>
+</html>

@@ -2,7 +2,7 @@
    size-class allocator on top for HeapAlloc/malloc-style requests. */
 #include "pe2.h"
 #include <mach/mach.h>
-#ifndef __aarch64__
+#ifndef PE2_LIFTED
 #include <mach/mach_vm.h>
 #endif
 #include <pthread.h>
@@ -15,7 +15,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 typedef struct { uint32_t start, len; } range;
 static range *g_free; static uint32_t g_nfree, g_capfree;
 
-#ifndef __aarch64__
+#ifndef PE2_LIFTED
 static void dump_low_map(void) {
     mach_vm_address_t addr = 0; mach_vm_size_t size;
     vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt; mach_port_t obj;
@@ -31,7 +31,7 @@ static void dump_low_map(void) {
 /* Release reservations that hold no pages (SM_EMPTY: e.g. the gaps a system library leaves between its segments
    when the 4 GB page zero is gone) inside [lo, hi). Real mappings are never touched. */
 void pe2_claim(uint32_t lo, uint32_t hi) {
-#ifdef __aarch64__
+#ifdef PE2_LIFTED
     (void)lo; (void)hi; return;          /* arm64: the window is ours alone, mapped before main */
 #else
     mach_vm_address_t addr = lo; mach_vm_size_t size;
@@ -48,7 +48,7 @@ void pe2_claim(uint32_t lo, uint32_t hi) {
 }
 
 static void reserve_region(void) {
-#ifdef __aarch64__
+#ifdef PE2_LIFTED
     /* the heap window is already mapped and zero (runtime/arm64/glue.c): all of it is free */
     g_capfree = 1 << 16; g_free = malloc(sizeof(range) * g_capfree);
     g_free[0] = (range){PE2_HEAP_LO, PE2_HEAP_HI - PE2_HEAP_LO}; g_nfree = 1;
@@ -113,10 +113,12 @@ static void clear_pages(uint8_t *p, size_t size) {
     size -= head;
 
     size_t whole = size & ~mask;
+#ifndef __wasm__                         /* (a browser maps nothing: the pages are cleared as they stand) */
     if (whole && mmap(p, whole, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0) != MAP_FAILED) {
         p += whole;
         size -= whole;
     }
+#endif
     memset(p, 0, size);
 }
 
