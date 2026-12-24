@@ -15,6 +15,15 @@ if ARCH not in ('x86_64', 'arm64', 'universal'): raise SystemExit(f'daisy64: --a
 # while it runs. That is translation at run time, which DAISY does not do: such a program is refused by name here, and its
 # managed code takes the ahead-of-time route (docs/MANAGED.md) instead.
 if '--jit' in sys.argv: raise SystemExit('daisy64: refused: this program needs a run-time code generator (its engine writes machine code while it runs), which DAISY does not ship')
+cache = os.environ.get('DAISY_MAC64_CACHE')
+if cache:
+    if ARCH != 'arm64' or '--plugin' in sys.argv or opt('--post') or '--unity-aot' in sys.argv:
+        sys.exit('DAISY_MAC64_CACHE supports plain native ARM64 Mac apps only')
+    if not os.path.isabs(cache) or os.path.lexists(cache):
+        sys.exit('DAISY_MAC64_CACHE needs a fresh absolute directory outside the input and build trees')
+    for parent in (folder, opt('--top') or folder, H + '/build', os.environ.get('DAISY_OUT')):
+        if parent and os.path.commonpath([os.path.realpath(cache), os.path.realpath(parent)]) == os.path.realpath(parent):
+            sys.exit('Keep DAISY_MAC64_CACHE outside the input and build trees')
 if ARCH == 'universal':
     # both builds into the same output folder (the program's files are copied once; the second copy has nothing
     # new), each one's binary kept aside, then one binary with both: Apple silicon runs the arm64 half, Intel the other
@@ -277,6 +286,8 @@ script = f'''cd {R} && rm -f bin && clang -arch x86_64 -O1 -g -fdebug-prefix-map
 A={name}.app; rm -rf $A; mkdir -p $A/Contents/MacOS $A/Contents/Resources; cp bin $A/Contents/MacOS/{name}; cp -R Resources/* $A/Contents/Resources/ 2>/dev/null
 printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>{name}</string><key>CFBundleIdentifier</key><string>daisy.{name}</string><key>CFBundleName</key><string>{name}</string><key>CFBundlePackageType</key><string>APPL</string><key>NSHighResolutionCapable</key>{retina}</dict></plist>' > $A/Contents/Info.plist; codesign -s - -f $A 2>/dev/null; ls -la $A/Contents/MacOS | tail -1'''
 top = opt('--top') or folder; sub = os.path.relpath(folder, top); sub = '' if sub == '.' else sub
+if cache and (_lj or _cefb or _steam):
+    sys.exit('DAISY_MAC64_CACHE does not support extra runtime bridges')
 if host == 'local':   # build on this Mac: the app and the program's files go to DAISY_OUT (default build/run/app_<name>)
     L = os.path.abspath(os.environ.get('DAISY_OUT') or f'{H}/build/run/app_{name}'); os.makedirs(L + '/data', exist_ok=True)
     for d in ('src', 'Resources'): shutil.rmtree(f'{L}/{d}', ignore_errors=True)
@@ -324,6 +335,9 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
             sdone += os.path.getsize(f); progress('compile', sdone, stot)
             if r.returncode: bad += [l for l in (r.stdout + r.stderr).splitlines() if 'error' in l][:5] or [f'{f}: compile failed']
     if bad: print('\n'.join(bad[:20])); sys.exit('compile failed')
+    if cache:
+        import rebuild_mac64
+        rebuild_mac64.capture(cache, name, regs, srcs)
     objs = ['obj/' + f.replace('/', '_') + '.o' for f in srcs]
     lk = ['-Wl,-no_pie', '-Wl,-no_fixup_chains', '-Wl,-w', '-Wl,-no_compact_unwind', '-Wl,-pagezero_size,0x10000', '-Wl,-image_base,0x100000000'] if ARCH == 'x86_64' else ['-Wl,-w']
     r = subprocess.run(['clang', '-arch', ARCH, '-g', f'-Wl,-oso_prefix,{L}/'] + lk + [

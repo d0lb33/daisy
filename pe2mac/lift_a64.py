@@ -2874,7 +2874,10 @@ class Disc64:
         self.insns, self.entries, self.problems = {}, set(), defaultdict(list)
         self.seen = {}                      # decoded instructions by their bytes (Slim64)
         self.import_targets = ()
-        self.code = [(va, va + sz) for _, va, sz, _, _, ch in pe.secs if ch & 0x20000000]
+        # Keep virtual padding in the mapped image, but don't descend into it.
+        # A multi-megabyte zero tail decodes as millions of repeated ADDs.
+        self.code = [(va, va + min(sz, raw)) for _, va, sz, raw, _, ch in pe.secs
+                     if ch & 0x20000000 and raw]
 
     def rebase(self, base):
         """move the image to base: every 64-bit relocation gets the difference (the lifted code then holds the new
