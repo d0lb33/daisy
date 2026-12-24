@@ -202,17 +202,44 @@ M(ID3D12Resource2, GetDesc1, uint8_t *, t12 *t, uint8_t *r) { memcpy(r, t->desc,
 M(ID3D12Resource, GetGPUVirtualAddress, uint64_t, t12 *t) { return t->va; }
 M(ID3D12Resource, GetHeapProperties, uint32_t, t12 *t, uint32_t *h, uint32_t *f) { if (h) { uint32_t v[5] = {t->heap, 0, 0, 1, 1}; memcpy(h, v, 20); } if (f) *f = 0; return 0; }
 /* CPU copies into or out of one subresource of a texture, through a staging buffer, finished before returning (the app orders them with its fences) */
-static uint32_t subres12(t12 *t, uint32_t s, const uint32_t *b, void *p, uint32_t rp, uint32_t dp, int wr) { @autoreleasepool { id<MTLTexture> x = t->tex; if (!x || !p) return E_INVALIDARG;
-    uint32_t mips = (uint32_t)x.mipmapLevelCount, lv = s % mips, sl = s / mips, td = x.textureType == MTLTextureType3D; if (!td && sl >= x.arrayLength) return E_INVALIDARG;
-    uint32_t W = mipd(x.width, lv), H = mipd(x.height, lv), Z = td ? mipd(x.depth, lv) : 1, x0 = b ? b[0] : 0, y0 = b ? b[1] : 0, z0 = b ? b[2] : 0, x1 = b ? b[3] : W, y1 = b ? b[4] : H, z1 = b ? b[5] : Z;
-    if (x1 <= x0 || y1 <= y0 || z1 <= z0 || x1 > W || y1 > H || z1 > Z) return E_INVALIDARG; fmtinfo f = fi(RD32(t->desc, 32), 0); uint32_t blk = f.blk ? f.blk : 1, bpp = f.bpp ? f.bpp : 4;
-    uint64_t rows = (y1 - y0 + blk - 1) / blk, rb = (uint64_t)(x1 - x0 + blk - 1) / blk * bpp, img = rp * rows; if (rp < rb) return E_INVALIDARG; if (z1 - z0 > 1 && dp < img) return E_INVALIDARG; if (z1 - z0 > 1) img = dp;
-    id<MTLBuffer> g = [g_dev newBufferWithLength:img * (z1 - z0) options:MTLResourceStorageModeShared]; if (!g) return 0x8007000eu; [g autorelease];
-    for (uint32_t z = 0; wr && z < z1 - z0; z++) memcpy((uint8_t *)g.contents + img * z, (const uint8_t *)p + (uint64_t)dp * z, img);
-    id<MTLCommandBuffer> c = [g12q[0] commandBuffer]; id<MTLBlitCommandEncoder> e = [c blitCommandEncoder]; MTLOrigin o = {x0, y0, z0}; MTLSize sz = {x1 - x0, y1 - y0, z1 - z0};
-    if (wr) [e copyFromBuffer:g sourceOffset:0 sourceBytesPerRow:rp sourceBytesPerImage:img sourceSize:sz toTexture:x destinationSlice:td ? 0 : sl destinationLevel:lv destinationOrigin:o];
-    else [e copyFromTexture:x sourceSlice:td ? 0 : sl sourceLevel:lv sourceOrigin:o sourceSize:sz toBuffer:g destinationOffset:0 destinationBytesPerRow:rp destinationBytesPerImage:img];
-    [e endEncoding]; [c commit]; [c waitUntilCompleted]; for (uint32_t z = 0; !wr && z < z1 - z0; z++) memcpy((uint8_t *)p + (uint64_t)dp * z, (uint8_t *)g.contents + img * z, img); return 0; } }
+/* Guest pitches are distances, not byte counts. There may be no padding after the last row.
+   Keep the Metal buffer tightly packed even when copying a box from a much larger image. */
+static void copyrows12(uint8_t *dst, uint64_t dstpitch, const uint8_t *src, uint64_t srcpitch, uint64_t bytes, uint64_t rows) {
+    if (dstpitch == bytes && srcpitch == bytes) { memcpy(dst, src, bytes * rows); return; }
+    for (uint64_t y = 0; y < rows; y++) memcpy(dst + y * dstpitch, src + y * srcpitch, bytes);
+}
+static uint32_t subres12(t12 *t, uint32_t s, const uint32_t *b, void *p, uint32_t rp, uint32_t dp, int wr) { @autoreleasepool {
+    id<MTLTexture> x = t->tex;
+    if (!x) return E_INVALIDARG;
+    uint32_t mips = (uint32_t)x.mipmapLevelCount, lv = s % mips, sl = s / mips, td = x.textureType == MTLTextureType3D;
+    if (sl >= (td ? 1 : x.arrayLength)) return E_INVALIDARG;
+    uint32_t W = mipd(x.width, lv), H = mipd(x.height, lv), Z = td ? mipd(x.depth, lv) : 1;
+    uint32_t x0 = b ? b[0] : 0, y0 = b ? b[1] : 0, z0 = b ? b[2] : 0, x1 = b ? b[3] : W, y1 = b ? b[4] : H, z1 = b ? b[5] : Z;
+    if (x1 <= x0 || y1 <= y0 || z1 <= z0) return 0;
+    if (!p || x1 > W || y1 > H || z1 > Z) return E_INVALIDARG;
+    fmtinfo f = fi(RD32(t->desc, 32), 0);
+    uint32_t blk = f.blk ? f.blk : 1, bpp = f.bpp ? f.bpp : 4;
+    uint64_t rows = (y1 - y0 + blk - 1) / blk, rb = (uint64_t)(x1 - x0 + blk - 1) / blk * bpp;
+    uint64_t img = rb * rows, depth = z1 - z0;
+    if (rp < rb || (depth > 1 && dp < (rows - 1) * rp + rb)) return E_INVALIDARG;
+    id<MTLBuffer> g = [g_dev newBufferWithLength:img * depth options:MTLResourceStorageModeShared];
+    if (!g) return 0x8007000eu;
+    [g autorelease];
+    uint8_t *stage = g.contents;
+    if (wr) for (uint64_t z = 0; z < depth; z++)
+        copyrows12(stage + z * img, rb, (const uint8_t *)p + z * dp, rp, rb, rows);
+    id<MTLCommandBuffer> c = [g12q[0] commandBuffer];
+    id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
+    MTLOrigin o = {x0, y0, z0};
+    MTLSize sz = {x1 - x0, y1 - y0, depth};
+    if (wr) [e copyFromBuffer:g sourceOffset:0 sourceBytesPerRow:rb sourceBytesPerImage:img sourceSize:sz toTexture:x destinationSlice:sl destinationLevel:lv destinationOrigin:o];
+    else [e copyFromTexture:x sourceSlice:sl sourceLevel:lv sourceOrigin:o sourceSize:sz toBuffer:g destinationOffset:0 destinationBytesPerRow:rb destinationBytesPerImage:img];
+    [e endEncoding]; [c commit]; [c waitUntilCompleted];
+    if (c.status != MTLCommandBufferStatusCompleted) return E_FAIL;
+    if (!wr) for (uint64_t z = 0; z < depth; z++)
+        copyrows12((uint8_t *)p + z * dp, rp, stage + z * img, rb, rb, rows);
+    return 0;
+} }
 M(ID3D12Resource, WriteToSubresource, uint32_t, t12 *t, uint32_t s, const uint32_t *b, const void *p, uint32_t r, uint32_t d) { return subres12(t, s, b, (void *)p, r, d, 1); }
 M(ID3D12Resource, ReadFromSubresource, uint32_t, t12 *t, void *p, uint32_t r, uint32_t d, uint32_t s, const uint32_t *b) { return subres12(t, s, b, p, r, d, 0); }
 M(ID3D12Resource1, GetProtectedResourceSession, uint32_t, t12 *t, const void *i, void **o) { *o = 0; return 0x887a0002u; }
