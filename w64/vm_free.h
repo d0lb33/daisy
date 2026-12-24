@@ -9,6 +9,18 @@
 typedef struct { uint64_t a, e; } vmf_range;
 typedef struct { vmf_range r[VMF_MAX]; int n; uint64_t top; } vmf_map;
 
+#ifdef DAISY_NOT_MAC
+static void vmf_scan(vmf_map *m, uint64_t lo, uint64_t least, FILE *log) {
+    m->n = 0; uint64_t here = (uint64_t)(uintptr_t)&here; m->top = here >> 39 ? 1ull << 47 : 1ull << 39;      /* the two sizes a device's kernel is built for */
+    for (uint64_t at = lo;;) {
+        host_region r; int end = !host_region_at(at, &r); uint64_t stop = end ? m->top : r.start;
+        if (stop > at && stop - at >= least && m->n < VMF_MAX) m->r[m->n++] = (vmf_range){at, stop};
+        if (end) return;
+        if (log && r.end - r.start >= 64 << 20) fprintf(log, "vm: used %#llx-%#llx (%llu MB)\n", (unsigned long long)r.start, (unsigned long long)r.end, (unsigned long long)(r.end - r.start) >> 20);
+        at = r.end;
+    }
+}
+#else
 static uint64_t vmf_top(uint64_t *lo) {
     task_vm_info_data_t t; mach_msg_type_number_t c = TASK_VM_INFO_COUNT;
     return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&t, &c) == KERN_SUCCESS && c >= TASK_VM_INFO_REV1_COUNT ? (*lo < t.min_address ? *lo = t.min_address : 0, t.max_address) : 0;
@@ -32,6 +44,7 @@ static void vmf_scan(vmf_map *m, uint64_t lo, uint64_t least, FILE *log) {
         at = bige = (uint64_t)a + n;
     }
 }
+#endif
 /* What is free in both. */
 static void vmf_both(vmf_map *out, const vmf_map *x, const vmf_map *y, uint64_t least) {
     out->n = 0; out->top = y->top;

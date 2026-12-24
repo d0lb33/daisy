@@ -38,7 +38,30 @@ static void nt_bytes(const char *what, uint64_t s, const void *p, int r) {
     fprintf(stderr, "w64: %s(%#llx) = %d [%s]\n", what, (unsigned long long)s, r, h); fflush(stderr); }
 #define NT(...) do { if (nt2()) { fprintf(stderr, "w64: " __VA_ARGS__); fflush(stderr); } } while (0)
 #define FD(s) ((int)(s) - 0x100)
-static int toM(const uint8_t *w, int n, struct sockaddr_storage *o) { memset(o, 0, sizeof *o); if (!w || n < 2 || n > 128) return 0; uint16_t f; memcpy(&f, w, 2); memcpy((uint8_t *)o + 2, w + 2, n - 2); o->ss_family = f == 23 ? AF_INET6 : f; int l = f == 23 ? 28 : f == AF_UNIX ? (n < (int)sizeof(struct sockaddr_un) ? n : (int)sizeof(struct sockaddr_un)) : 16; o->ss_len = l; return l; }
+#ifdef DAISY_NOT_MAC
+/* Windows took its option numbers from BSD, as the Mac did; Linux has its own */
+#define SS_LEN(o, l) (void)0
+#define SA_LEN(a) ((a)->sa_family == AF_INET6 ? (int)sizeof(struct sockaddr_in6) : (int)sizeof(struct sockaddr_in))
+#define SO_LINGER_SEC SO_LINGER
+#define TCP_KEEPALIVE TCP_KEEPIDLE
+#define SO_NWRITE SO_SNDBUF                      /* (what is still to be sent is not known) */
+#define AF_LINK (-1)
+struct if_data { uint32_t ifi_mtu; };
+static int linux_opt(int fd, int l, int o, void *v, socklen_t *gn, socklen_t sn) {
+    static const int m[][2] = {{4, SO_REUSEADDR}, {8, SO_KEEPALIVE}, {0x10, SO_DONTROUTE}, {0x20, SO_BROADCAST}, {0x80, SO_LINGER}, {0x100, SO_OOBINLINE}, {0x1001, SO_SNDBUF}, {0x1002, SO_RCVBUF}, {0x1003, SO_SNDLOWAT}, {0x1004, SO_RCVLOWAT}, {0x1005, SO_SNDTIMEO}, {0x1006, SO_RCVTIMEO}, {0x1007, SO_ERROR}, {0x1008, SO_TYPE}};
+    if (l == 0xffff) { l = SOL_SOCKET; for (size_t i = 0; i < sizeof m / sizeof *m; i++) if (m[i][0] == o) { o = m[i][1]; break; } }
+    else if (l == 6 && o == 0x10) o = TCP_KEEPIDLE; else if (l == 6 && o == 0x101) o = TCP_KEEPINTVL; else if (l == 6 && o == 0x102) o = TCP_KEEPCNT;
+    return gn ? getsockopt(fd, l, o, v, gn) : setsockopt(fd, l, o, v, sn);
+}
+#define WS_SET(fd, l, o, v, n) linux_opt(fd, l, o, (void *)(v), 0, n)
+#define WS_GET(fd, l, o, v, n) linux_opt(fd, l, o, v, n, 0)
+#else
+#define SS_LEN(o, l) ((o)->ss_len = (l))
+#define SA_LEN(a) ((a)->sa_len)
+#define WS_SET setsockopt
+#define WS_GET getsockopt
+#endif
+static int toM(const uint8_t *w, int n, struct sockaddr_storage *o) { memset(o, 0, sizeof *o); if (!w || n < 2 || n > 128) return 0; uint16_t f; memcpy(&f, w, 2); memcpy((uint8_t *)o + 2, w + 2, n - 2); o->ss_family = f == 23 ? AF_INET6 : f; int l = f == 23 ? 28 : f == AF_UNIX ? (n < (int)sizeof(struct sockaddr_un) ? n : (int)sizeof(struct sockaddr_un)) : 16; SS_LEN(o, l); return l; }
 static void toW(const struct sockaddr_storage *m, socklen_t l, uint8_t *w, int *n) { if (!w || !n) return; uint16_t f = m->ss_family == AF_INET6 ? 23 : m->ss_family; int k = l; if (k > *n) k = *n; if (k > 2) memcpy(w + 2, (uint8_t *)m + 2, k - 2); if (k >= 2) memcpy(w, &f, 2); *n = l; }
 /* events on sockets: one watcher looks at every socket a program asked about */
 #define NS 1024   /* sockets a program may watch with WSAEventSelect/WSAAsyncSelect at once; one more is WSAENOBUFS */
@@ -148,11 +171,11 @@ WS(WSAIoctl, int, uint64_t s, uint32_t c, void *in, uint32_t il, void *out, uint
     if (c == 0xC8000006) { void *f = ext_fn(in, il); if (!f || !out || ol < 8) { g_e = f ? 10014 : 10022; return -1; } memcpy(out, &f, 8); if (ret) *ret = 8; return 0; }   /* SIO_GET_EXTENSION_FUNCTION_POINTER */
     g_e = 10045; return -1; }
 WS(setsockopt, int, uint64_t s, int l, int o, const void *v, int n) { int x = 0; if (v && n >= 4) memcpy(&x, v, 4); else if (v && n) x = *(uint8_t *)v;
-    if (l == 0xffff) { if (o == 0x1005 || o == 0x1006) { struct timeval t = {x / 1000, x % 1000 * 1000}; return rc(setsockopt(FD(s), SOL_SOCKET, o, &t, sizeof t)); } if (o == 0x80) { if (!v || n < 4) { g_e = 10014; return -1; } struct linger g = {((uint16_t *)v)[0], ((uint16_t *)v)[1]}; return rc(setsockopt(FD(s), SOL_SOCKET, SO_LINGER_SEC, &g, sizeof g)); }   /* Windows' linger time is seconds; the Mac's SO_LINGER counts clock ticks */
-        if (o == 4 && x) { int ty = 0; socklen_t tl = 4; if (!getsockopt(FD(s), SOL_SOCKET, SO_TYPE, &ty, &tl) && ty == SOCK_DGRAM) setsockopt(FD(s), SOL_SOCKET, SO_REUSEPORT, &x, 4); }   /* several programs on one multicast port */ if (o == ~4 || o == 0x3000 + 5 || o == 0x3006 || o == 0x700b || o == 0x7010 || o == ~0x80) return 0; return rc(setsockopt(FD(s), SOL_SOCKET, o, &x, 4)); }
-    if (l == 6) { if (o == 3) o = 0x10; else if (o == 17) o = 0x101; else if (o == 16) o = 0x102; return rc(setsockopt(FD(s), 6, o, &x, 4)); }
-    return rc(setsockopt(FD(s), l, o, v, n)); }
-WS(getsockopt, int, uint64_t s, int l, int o, void *v, int *n) { if (l == 0xffff && o == 0x80) { if (!v || !n || *n < 4) { g_e = 10014; return -1; } struct linger g = {0}; socklen_t k = sizeof g; int r = rc(getsockopt(FD(s), SOL_SOCKET, SO_LINGER_SEC, &g, &k)); uint16_t w[2] = {(uint16_t)(g.l_onoff != 0), (uint16_t)g.l_linger}; memcpy(v, w, 4); *n = 4; return r; } if (l == 0xffff && (o == 0x1005 || o == 0x1006)) { struct timeval t; socklen_t k = sizeof t; int r = rc(getsockopt(FD(s), l, o, &t, &k)); int ms = (int)(t.tv_sec * 1000 + t.tv_usec / 1000); memcpy(v, &ms, 4); *n = 4; return r; } int x = 0; socklen_t k = 4; int r = rc(getsockopt(FD(s), l, o, &x, &k)); if (l == 0xffff && o == 0x1007 && x) x = mape(x); if (*n >= 4) { memcpy(v, &x, 4); *n = 4; } else if (*n) { *(uint8_t *)v = x; *n = 1; } return r; }
+    if (l == 0xffff) { if (o == 0x1005 || o == 0x1006) { struct timeval t = {x / 1000, x % 1000 * 1000}; return rc(WS_SET(FD(s), 0xffff, o, &t, sizeof t)); } if (o == 0x80) { if (!v || n < 4) { g_e = 10014; return -1; } struct linger g = {((uint16_t *)v)[0], ((uint16_t *)v)[1]}; return rc(setsockopt(FD(s), SOL_SOCKET, SO_LINGER_SEC, &g, sizeof g)); }   /* Windows' linger time is seconds; the Mac's SO_LINGER counts clock ticks */
+        if (o == 4 && x) { int ty = 0; socklen_t tl = 4; if (!getsockopt(FD(s), SOL_SOCKET, SO_TYPE, &ty, &tl) && ty == SOCK_DGRAM) setsockopt(FD(s), SOL_SOCKET, SO_REUSEPORT, &x, 4); }   /* several programs on one multicast port */ if (o == ~4 || o == 0x3000 + 5 || o == 0x3006 || o == 0x700b || o == 0x7010 || o == ~0x80) return 0; return rc(WS_SET(FD(s), 0xffff, o, &x, 4)); }
+    if (l == 6) { if (o == 3) o = 0x10; else if (o == 17) o = 0x101; else if (o == 16) o = 0x102; return rc(WS_SET(FD(s), 6, o, &x, 4)); }
+    return rc(WS_SET(FD(s), l, o, v, n)); }
+WS(getsockopt, int, uint64_t s, int l, int o, void *v, int *n) { if (l == 0xffff && o == 0x80) { if (!v || !n || *n < 4) { g_e = 10014; return -1; } struct linger g = {0}; socklen_t k = sizeof g; int r = rc(getsockopt(FD(s), SOL_SOCKET, SO_LINGER_SEC, &g, &k)); uint16_t w[2] = {(uint16_t)(g.l_onoff != 0), (uint16_t)g.l_linger}; memcpy(v, w, 4); *n = 4; return r; } if (l == 0xffff && (o == 0x1005 || o == 0x1006)) { struct timeval t; socklen_t k = sizeof t; int r = rc(WS_GET(FD(s), l, o, &t, &k)); int ms = (int)(t.tv_sec * 1000 + t.tv_usec / 1000); memcpy(v, &ms, 4); *n = 4; return r; } int x = 0; socklen_t k = 4; int r = rc(WS_GET(FD(s), l, o, &x, &k)); if (l == 0xffff && o == 0x1007 && x) x = mape(x); if (*n >= 4) { memcpy(v, &x, 4); *n = 4; } else if (*n) { *(uint8_t *)v = x; *n = 1; } return r; }
 WS(getsockname, int, uint64_t s, uint8_t *a, int *n) { struct sockaddr_storage m; socklen_t l = sizeof m; int r = rc(getsockname(FD(s), (void *)&m, &l)); if (!r) toW(&m, l, a, n); return r; }
 WS(getpeername, int, uint64_t s, uint8_t *a, int *n) { struct sockaddr_storage m; socklen_t l = sizeof m; int r = rc(getpeername(FD(s), (void *)&m, &l)); if (!r) toW(&m, l, a, n); return r; }
 typedef struct { uint32_t n; uint64_t s[64]; } wset;
@@ -423,7 +446,7 @@ W64(iphlpapi, GetAdaptersAddresses, uint32_t, uint32_t fam, uint32_t flags, void
         uint64_t sp = a[k].loop ? 1000000000ull : 1000000000ull; memcpy(e + 184, &sp, 8); memcpy(e + 192, &sp, 8);
         if (skipu) continue; uint8_t *up = 0;
         for (struct ifaddrs *i = l; i; i = i->ifa_next) { if (!i->ifa_addr || strcmp(i->ifa_name, a[k].name)) continue; int f = i->ifa_addr->sa_family; if (!((f == AF_INET && want4) || (f == AF_INET6 && want6))) continue;
-            uint8_t *u = at; at += 64; uint8_t *sa = at; at += 32; int sl = f == AF_INET ? 16 : 28; int sl2 = 32; toW((const struct sockaddr_storage *)i->ifa_addr, i->ifa_addr->sa_len, sa, &sl2);
+            uint8_t *u = at; at += 64; uint8_t *sa = at; at += 32; int sl = f == AF_INET ? 16 : 28; int sl2 = 32; toW((const struct sockaddr_storage *)i->ifa_addr, SA_LEN(i->ifa_addr), sa, &sl2);
             v32 = 64; memcpy(u, &v32, 4); memcpy(u + 16, &sa, 8); memcpy(u + 24, &sl, 4); v32 = 4; memcpy(u + 32, &v32, 4); memcpy(u + 36, &v32, 4); v32 = 4; memcpy(u + 40, &v32, 4); v32 = ~0u; memcpy(u + 44, &v32, 4); memcpy(u + 48, &v32, 4); memcpy(u + 52, &v32, 4); u[56] = (uint8_t)prefix(i->ifa_netmask);
             if (up) memcpy(up + 8, &u, 8); else memcpy(e + 24, &u, 8); up = u; } }
     freeifaddrs(l); return 0; }

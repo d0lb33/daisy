@@ -1,6 +1,6 @@
 """The Android build (docs/ANDROID.md): a Windows program built for a shell, run there when a device is given, and the
 unpacking of DXT textures for the phones that cannot read them."""
-import os, shutil, struct, subprocess, sys, tempfile, unittest
+import os, re, shutil, struct, subprocess, sys, tempfile, unittest
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]; sys.path[:0] = [str(ROOT / 'tools')]
 
@@ -66,6 +66,53 @@ class Program(unittest.TestCase):
                 r = subprocess.run(adb + ['shell', f"PE2_TRACE_NAT='*' {d}/boot {d}/libgame.so {d}/root"], capture_output=True, text=True, timeout=60)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr); self.assertIn('SetLastError(0x1234', r.stdout + r.stderr); self.assertIn('SetLastError(0x1235', r.stdout + r.stderr)
             finally: subprocess.run(adb + ['shell', 'rm -r ' + d], capture_output=True)
+
+def windows_program(src, imports, out, include=()):
+    """a 64-bit Windows program from one C file, with clang, lld-link and no SDK; False where this computer lacks them"""
+    import build_android
+    bin_ = build_android.toolchain()[0]; lld = shutil.which('lld-link')
+    if not lld: return False
+    d = Path(out).parent; d.mkdir(exist_ok=True); w = Path(tempfile.mkdtemp(dir=d.parent)); libs = []
+    for dll, names in imports.items():
+        (w / (dll + '.def')).write_text(f'LIBRARY {dll}.dll\nEXPORTS\n' + '\n'.join(names.split()) + '\n'); libs.append(str(w / (dll + '.lib')))
+        subprocess.run([os.path.join(bin_, 'llvm-dlltool'), '-m', 'i386:x86-64', '-d', str(w / (dll + '.def')), '-l', libs[-1]], check=True)
+    subprocess.run([os.path.join(bin_, 'clang'), '-target', 'x86_64-pc-windows-msvc', '-O1', '-w', '-fno-stack-protector', '-mno-stack-arg-probe', *('-I' + str(i) for i in include), '-c', str(src), '-o', str(w / 'p.obj')], check=True)
+    subprocess.run([lld, '/nologo', '/nodefaultlib', '/subsystem:console', '/entry:start', '/dynamicbase', '/out:' + str(out), str(w / 'p.obj'), *libs], check=True); return True
+
+
+@unittest.skipUnless(has_ndk(), "needs Android's SDK and NDK")
+class Program64(unittest.TestCase):
+    """64-bit programs. Set ANDROID_SERIAL to run them too: each says ok or FAIL for what it tries, and ends with code 3."""
+    def play(self, src, imports, shaders=False):
+        try: import capstone
+        except ImportError: self.skipTest('needs Capstone')
+        with tempfile.TemporaryDirectory() as t:
+            exe = Path(t, 'game', src + '.exe'); more = []; inc = []
+            if shaders:
+                if not shutil.which('glslangValidator') or not shutil.which('spirv-opt'): self.skipTest('needs glslang and spirv-tools')
+                for c in ([sys.executable, '-B', str(ROOT / 'tests/ios/dxbc_asm.py'), t + '/dxbc'], [sys.executable, '-B', str(ROOT / 'tools/build_vulkan_lib.py'), t + '/dxbc', t + '/spk']):
+                    r = subprocess.run(c, capture_output=True, text=True); self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('0 not', r.stdout); more = [t + '/spk/shaders.spk']; inc = [t + '/dxbc']
+            if not windows_program(ROOT / 'tests/ios' / (src + '.c'), imports, exe, inc): self.skipTest('needs lld-link')
+            r = subprocess.run([sys.executable, '-B', str(ROOT / 'tools/build_android.py'), str(exe), t + '/out', '--auto', '--shell'], capture_output=True, text=True); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            serial = os.environ.get('ANDROID_SERIAL')
+            if not serial: return
+            import build_android
+            adb = [os.path.join(os.path.dirname(os.path.dirname(build_android.toolchain()[1])), 'platform-tools', 'adb'), '-s', serial]; d = '/data/local/tmp/transplant-test64'; files = '/sdcard/transplant-test64'
+            try:
+                for c in (['shell', f'mkdir -p {d} {files}'], ['push', t + '/out/shell/boot', t + '/out/shell/libgame.so', d], ['push', str(exe), *more, files]): subprocess.run(adb + c, check=True, capture_output=True)
+                r = subprocess.run(adb + ['shell', f'{d}/boot {d}/libgame.so {files}'], capture_output=True, text=True, timeout=120); said = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 3, said); self.assertNotIn('FAIL', said); self.assertGreater(said.count('ok   '), 10, said)
+            finally: subprocess.run(adb + ['shell', f'rm -r {d} {files}'], capture_output=True)
+
+    def test_windows(self):
+        user = 'RegisterClassExW CreateWindowExW DefWindowProcW ShowWindow PeekMessageW GetClientRect DispatchMessageW SendMessageW PostMessageW SetTimer DestroyWindow GetSystemMetrics'
+        lines = [l for l in (ROOT / 'tests/ios/android64.c').read_text().split('\n') if l.startswith('I ')]
+        names = {n for l in lines for n in re.findall(r'(?:\*|\s)(\w+)\((?!\*)', l)} - set(user.split()) - {'int'}
+        self.play('android64', {'kernel32': ' '.join(sorted(names)), 'user32': user, 'msvcrt': '__C_specific_handler'})
+
+    def test_direct3d_11(self):
+        self.play('android_d3d11', {'kernel32': 'GetStdHandle WriteFile ExitProcess Sleep', 'user32': 'GetClientRect CreateWindowExW PeekMessageW RegisterClassExW DefWindowProcW DispatchMessageW', 'd3d11': 'D3D11CreateDeviceAndSwapChain'}, shaders=True)
 
 
 if __name__ == '__main__': unittest.main()

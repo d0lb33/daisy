@@ -25,6 +25,11 @@
 #define WINAPI64
 #endif
 
+#ifdef DAISY_NOT_MAC
+#define A64_THK "a64thk"
+#else
+#define A64_THK "__DATA,a64thk"
+#endif
 /* a thunk: the C function, the entry the dispatcher runs for it, its name (for messages) */
 typedef struct { void *fn; void (*thunk)(cpu_t *); const char *name; } a64_thunk;
 #define A64_REAL(x) (__builtin_classify_type(x) == 8)

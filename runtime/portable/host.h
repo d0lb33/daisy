@@ -69,10 +69,13 @@ static inline int pthread_set_qos_class_self_np(qos_class_t q, int r) { (void)q;
 
 /* ---- the program file's sections: the natives' table is the only one read */
 struct mach_header_64 { int none; }; extern const struct mach_header_64 _mh_execute_header;
-extern const uint8_t __start_pe2nat[] __attribute__((weak)), __stop_pe2nat[] __attribute__((weak));
+#include <string.h>
+#define HOST_SECTION(n) extern const uint8_t __start_##n[] __attribute__((weak, visibility("hidden"))), __stop_##n[] __attribute__((weak, visibility("hidden")));
+HOST_SECTION(pe2nat) HOST_SECTION(w64nat) HOST_SECTION(a64thk)
 static inline uint8_t *getsectiondata(const void *h, const char *seg, const char *sect, unsigned long *sz) {
-    (void)h; (void)seg; if (sect[0] != 'p') { *sz = 0; return 0; }
-    *sz = (unsigned long)(__stop_pe2nat - __start_pe2nat); return (uint8_t *)__start_pe2nat; }
+    (void)h; (void)seg;
+#define HOST_GET(n) if (!strcmp(sect, #n)) { *sz = (unsigned long)(__stop_##n - __start_##n); return (uint8_t *)__start_##n; }
+    HOST_GET(pe2nat) HOST_GET(w64nat) HOST_GET(a64thk) *sz = 0; return 0; }
 static inline uint8_t *getsegmentdata(const void *h, const char *seg, unsigned long *sz) { (void)h; (void)seg; *sz = 0; return 0; }
 static inline const void *_dyld_get_image_header(uint32_t i) { (void)i; return &_mh_execute_header; }
 static inline int _NSGetExecutablePath(char *p, uint32_t *n) { (void)p; (void)n; return -1; }

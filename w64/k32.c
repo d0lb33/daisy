@@ -20,6 +20,14 @@
 #include <malloc/malloc.h>
 extern const w64_mod *w64_main;
 void *w64_module(const char *), *w64_proc(void *, const char *);
+#ifdef DAISY_NOT_MAC                             /* files have no hidden mark here */
+#define ST_FLAGS(s) 0
+#define UF_HIDDEN 0
+#define chflags(p, f) 0
+#else
+#define ST_FLAGS(s) ((s)->st_flags)
+#define host_tmpdir(d, n) confstr(_CS_DARWIN_USER_TEMP_DIR, d, n)
+#endif
 #define K(nm, ret, ...) W64(KERNEL32, nm, ret, __VA_ARGS__)
 static void err(uint32_t e) { *(uint32_t *)(w64_teb() + 0x68) = e; }
 /* handles: 0x100+fd = file; pointers below are objects */
@@ -462,7 +470,7 @@ static int pipe_is(int fd) { return fd >= 0 && fd < 0x10000 - 0x100 && g_pp[fd].
    could otherwise read a program's temporary files, plant a file or link under the name it is about to use, or bind
    a pipe's name first and serve, or read, what the program sends through it. Ends in a slash. */
 const char *w64_tmpdir(void) {
-    static char dir[160]; if (!dir[0] && !confstr(_CS_DARWIN_USER_TEMP_DIR, dir, sizeof dir)) snprintf(dir, sizeof dir, "%s/", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    static char dir[160]; if (!dir[0] && !host_tmpdir(dir, sizeof dir)) snprintf(dir, sizeof dir, "%s/", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
     return dir;
 }
 static void pipe_addr(const char *nm, struct sockaddr_un *a, char *key) {
@@ -619,7 +627,7 @@ K(GetModuleHandleExW, int, uint32_t f, const void *n, void **o) { const w64_mod 
 int w64_wide(const uint16_t *w, char *o, int n) { return wide(w, o, n); }
 /* FILE_ATTRIBUTE_READONLY (1) is a file nobody may write (no write bit); HIDDEN (2) the Mac's own hidden flag;
    DIRECTORY 0x10; NORMAL 0x80 only when nothing else is set, as on Windows */
-static uint32_t sattr(const struct stat *s) { uint32_t a = (S_ISDIR(s->st_mode) ? 0x10 : 0) | (!(s->st_mode & 0222) ? 1 : 0) | (s->st_flags & UF_HIDDEN ? 2 : 0); return a ? a : 0x80; }
+static uint32_t sattr(const struct stat *s) { uint32_t a = (S_ISDIR(s->st_mode) ? 0x10 : 0) | (!(s->st_mode & 0222) ? 1 : 0) | (ST_FLAGS(s) & UF_HIDDEN ? 2 : 0); return a ? a : 0x80; }
 static uint32_t attrs(const char *p) { struct stat s; if (stat(p, &s)) { herrp(p); return ~0u; } return sattr(&s); }
 K(GetFileAttributesW, uint32_t, const uint16_t *n) { char b[1024], p[1024]; return wide(n, b, 1024) && hpath(b, p, 1024) ? attrs(p) : ~0u; }
 K(GetFileAttributesA, uint32_t, const char *n) { char p[1024]; return hpath(n, p, 1024) ? attrs(p) : ~0u; }
@@ -727,11 +735,24 @@ K(FormatMessageW, uint32_t, uint32_t f, void *s, uint32_t e, uint32_t l, uint16_
 K(GetDiskFreeSpaceExW, int, const void *p, uint64_t *a, uint64_t *b, uint64_t *c) { uint64_t v = 8ull << 30; if (a) *a = v; if (b) *b = v * 4; if (c) *c = v; return 1; }
 K(CreateWaitableTimerA, uint64_t, void *s, int m, const void *n) { return mkev(m, 0); }
 /* waitable timers: a Mac timer sets the event when due, then every period */
+#ifdef DAISY_NOT_MAC      /* no timers of the system's own here: a thread for each that is set */
+typedef struct { void *h; uint64_t at, every; _Atomic int stop; } wtimer;
+static struct { void *h; wtimer *t; } g_wt[256]; static pthread_mutex_t g_wtm = PTHREAD_MUTEX_INITIALIZER;
+static void wtstop(void *h) { for (int i = 0; i < 256; i++) if (g_wt[i].h == h) { g_wt[i].t->stop = 1; g_wt[i].h = 0; } }
+static void *wtrun(void *p) { wtimer *t = p; for (;;) { uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (t->at > now) { uint64_t d = t->at - now; if (d > 100000000) d = 100000000; struct timespec s = {0, (long)d}; nanosleep(&s, 0); }   /* sees within a tenth of a second that it was stopped */
+        pthread_mutex_lock(&g_wtm); if (t->stop) { pthread_mutex_unlock(&g_wtm); free(t); return 0; } int due = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= t->at; if (due) { w_KERNEL32_SetEvent(t->h); t->at = t->every ? t->at + t->every : ~0ull; } pthread_mutex_unlock(&g_wtm); } }
+K(SetWaitableTimer, int, void *h, const int64_t *d, int p, void *f, void *a, int r) { pthread_mutex_lock(&g_wtm); wtstop(h); int i = 0; while (i < 256 && g_wt[i].h) i++; if (i == 256) { pthread_mutex_unlock(&g_wtm); err(8); return 0; }
+    int64_t ns; if (*d <= 0) ns = -*d * 100; else { uint64_t now; w_KERNEL32_GetSystemTimeAsFileTime(&now); ns = (*d - (int64_t)now) * 100; if (ns < 0) ns = 0; } ((sobj *)h)->sig = 0;
+    wtimer *t = calloc(1, sizeof *t); t->h = h; t->at = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)ns; t->every = p > 0 ? (uint64_t)p * 1000000 : 0; g_wt[i].h = h; g_wt[i].t = t;
+    pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 128 << 10); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); int bad = pthread_create(&th, &at, wtrun, t); if (bad) { g_wt[i].h = 0; free(t); } pthread_mutex_unlock(&g_wtm); if (bad) err(8); return !bad; }
+#else
 #include <dispatch/dispatch.h>
 static struct { void *h; dispatch_source_t t; } g_wt[256]; static pthread_mutex_t g_wtm = PTHREAD_MUTEX_INITIALIZER;
 static void wtstop(void *h) { for (int i = 0; i < 256; i++) if (g_wt[i].h == h) { dispatch_source_cancel(g_wt[i].t); dispatch_release(g_wt[i].t); g_wt[i].h = 0; } }
 K(SetWaitableTimer, int, void *h, const int64_t *d, int p, void *f, void *a, int r) { pthread_mutex_lock(&g_wtm); wtstop(h); int i = 0; while (i < 256 && g_wt[i].h) i++; if (i == 256) { pthread_mutex_unlock(&g_wtm); err(8); return 0; }
     int64_t ns; if (*d <= 0) ns = -*d * 100; else { uint64_t now; w_KERNEL32_GetSystemTimeAsFileTime(&now); ns = (*d - (int64_t)now) * 100; if (ns < 0) ns = 0; } ((sobj *)h)->sig = 0; dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0)); dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, ns), p > 0 ? (uint64_t)p * 1000000 : DISPATCH_TIME_FOREVER, 100000); dispatch_source_set_event_handler(t, ^{ w_KERNEL32_SetEvent(h); }); g_wt[i].h = h; g_wt[i].t = t; dispatch_resume(t); pthread_mutex_unlock(&g_wtm); return 1; }
+#endif
 void w64_timer_close(void *h) { if ((uint64_t)h > 0x10000) { pthread_mutex_lock(&g_wtm); wtstop(h); pthread_mutex_unlock(&g_wtm); } }
 K(CancelWaitableTimer, int, void *h) { pthread_mutex_lock(&g_wtm); wtstop(h); pthread_mutex_unlock(&g_wtm); return 1; }
 K(SetWaitableTimerEx, int, void *h, const int64_t *d, int p, void *f, void *a, void *c, uint32_t tol) { return w_KERNEL32_SetWaitableTimer(h, d, p, f, a, 0); }
@@ -842,7 +863,7 @@ K(SetFileTime, int, uint64_t h, void *a, void *b, const uint64_t *c) { if (c) { 
    its settings read-only, or clears the flag before it writes, gets what it asked for. */
 K(SetFileAttributesW, int, const uint16_t *n, uint32_t a) { char b[1024], p[1024]; struct stat s; if (!wide(n, b, 1024) || !hpath(b, p, 1024)) return 0; if (stat(p, &s)) { herrp(p); return 0; }
     mode_t m = a & 1 ? s.st_mode & ~0222 : s.st_mode | 0200; if ((m & 07777) != (s.st_mode & 07777) && chmod(p, m & 07777)) { herrp(p); return 0; }
-    uint32_t fl = a & 2 ? s.st_flags | UF_HIDDEN : s.st_flags & ~UF_HIDDEN; if (fl != s.st_flags && chflags(p, fl)) { herrp(p); return 0; } return 1; }
+    uint32_t fl = a & 2 ? ST_FLAGS(&s) | UF_HIDDEN : ST_FLAGS(&s) & ~UF_HIDDEN; if (fl != ST_FLAGS(&s) && chflags(p, fl)) { herrp(p); return 0; } return 1; }
 /* Qt 6 renames (QSaveFile commit) and deletes (QFile::remove, QLockFile) through the handle. Answering 1 without doing it
    left Audacity's settings unwritten and its settings lock in place, so every later start waited on that lock forever. */
 K(SetFileInformationByHandle, int, uint64_t h, int c, void *p, uint32_t n) {

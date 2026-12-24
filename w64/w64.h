@@ -87,11 +87,16 @@ static inline CGRect w64_host_rect(CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
 #endif
 typedef struct { uint64_t base, size, entry, slot; char name[]; } w64_mod;
 typedef struct { const char *dll, *name; void *fn; } w64_native;
+#ifdef DAISY_NOT_MAC
+#define W64_NAT "w64nat"
+#else
+#define W64_NAT "__DATA,w64nat"
+#endif
 #define W64(dll, nm, ret, ...) W64_LINK WINAPI64 ret w_##dll##_##nm(__VA_ARGS__); \
-    __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll##_##nm = {#dll ".dll", #nm, (void *)w_##dll##_##nm}; \
+    __attribute__((used, section(W64_NAT))) static const w64_native r_##dll##_##nm = {#dll ".dll", #nm, (void *)w_##dll##_##nm}; \
     W64_LINK WINAPI64 ret w_##dll##_##nm(__VA_ARGS__)
-#define W64ADDR(dll, nm, sym) __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll##_##nm = {#dll ".dll", #nm, (void *)(sym)};
-#define W64ALIAS(dll, dll2, nm) __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll2##_##nm = {#dll2 ".dll", #nm, (void *)w_##dll##_##nm};
+#define W64ADDR(dll, nm, sym) __attribute__((used, section(W64_NAT))) static const w64_native r_##dll##_##nm = {#dll ".dll", #nm, (void *)(sym)};
+#define W64ALIAS(dll, dll2, nm) __attribute__((used, section(W64_NAT))) static const w64_native r_##dll2##_##nm = {#dll2 ".dll", #nm, (void *)w_##dll##_##nm};
 void w64_seh_init(void); void w64_seh_thread(void); int w64_run(const w64_mod *m, int argc, char **argv);
 #define W64ADDRN(dll, nm, sym, n) W64ADDR(dll, nm, sym)
 #ifdef DAISY_MANAGED
@@ -99,9 +104,9 @@ void w64_seh_init(void); void w64_seh_thread(void); int w64_run(const w64_mod *m
    binds its imports at link time (daisynet) and jumps through it */
 #undef W64ADDR
 #undef W64ALIAS
-#define W64ADDR(dll, nm, sym) __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll##_##nm = {#dll ".dll", #nm, (void *)(sym)}; \
+#define W64ADDR(dll, nm, sym) __attribute__((used, section(W64_NAT))) static const w64_native r_##dll##_##nm = {#dll ".dll", #nm, (void *)(sym)}; \
     __attribute__((weak, used)) void *const p_##dll##_##nm = (void *)(sym);
-#define W64ALIAS(dll, dll2, nm) __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_##dll2##_##nm = {#dll2 ".dll", #nm, (void *)w_##dll##_##nm}; \
+#define W64ALIAS(dll, dll2, nm) __attribute__((used, section(W64_NAT))) static const w64_native r_##dll2##_##nm = {#dll2 ".dll", #nm, (void *)w_##dll##_##nm}; \
     __attribute__((weak, used)) void *const p_##dll2##_##nm = (void *)w_##dll##_##nm;
 #endif
 /* calls into the program's own code; the 32-bit build (w32.h) and arm64 (a64.h) route these through the runtime */

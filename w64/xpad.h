@@ -1,4 +1,8 @@
 #pragma once
+#ifdef DAISY_NOT_MAC
+#include "xpad_state.h"
+uint32_t xstate(uint32_t i, uint32_t *packet, xpad *out, int guide);   /* the app around the game says (runtime/android) */
+#else
 #import <GameController/GameController.h>
 #include <string.h>
 
@@ -25,3 +29,4 @@ static uint32_t xstate(uint32_t i, uint32_t *pkt, xpad *o, int guide) {
         if (i == 0) return daisy_touch_poll(p, pkt, o);
 #endif
         if (memcmp(&p, &last[i], sizeof p)) { last[i] = p; n[i]++; } if (pkt) *pkt = n[i]; if (o) *o = p; return 0; } }
+#endif

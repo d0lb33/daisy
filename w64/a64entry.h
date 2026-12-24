@@ -26,7 +26,7 @@
      static uint64_t run(fn, n, args, marker)          one call into the program; rax back, xmm0 left in t_x0
      a64_end, t_x0                                     the end marker of a call from native code; the last xmm0 */
 #include <signal.h>
-#include <sys/ucontext.h>
+#include "uc.h"
 
 /* the lift-time signature of the program's function at a: bit k set = argument k is floating point. 0 when the lifter
    saw no floating point argument, or a is not a function start it recorded */
@@ -47,18 +47,18 @@ uint64_t a64_fault_call(uint64_t fn, const uint64_t *x, const uint64_t *d) {
 }
 double a64_fault_x0(void) { return t_x0.g[0]; }       /* d0 on return: a double result, or a float in its low half */
 void a64_fault_tramp(void);
-__asm__(".text\n.p2align 2\n.globl _a64_fault_tramp\n_a64_fault_tramp:\n"
+__asm__(".text\n.p2align 2\n.globl " A64_C "a64_fault_tramp\n" A64_C "a64_fault_tramp:\n"
         " stp x29, x30, [sp, #-16]!\n mov x29, sp\n sub sp, sp, #128\n"
         " stp x0, x1, [sp]\n stp x2, x3, [sp, #16]\n stp x4, x5, [sp, #32]\n stp x6, x7, [sp, #48]\n"
         " stp d0, d1, [sp, #64]\n stp d2, d3, [sp, #80]\n stp d4, d5, [sp, #96]\n stp d6, d7, [sp, #112]\n"
-        " mov x0, x16\n mov x1, sp\n add x2, sp, #64\n bl _a64_fault_call\n str x0, [sp]\n bl _a64_fault_x0\n ldr x0, [sp]\n"
+        " mov x0, x16\n mov x1, sp\n add x2, sp, #64\n bl " A64_C "a64_fault_call\n str x0, [sp]\n bl " A64_C "a64_fault_x0\n ldr x0, [sp]\n"
         " add sp, sp, #128\n ldp x29, x30, [sp], #16\n ret\n");
 /* from the fault handler: a jump to the program's code from ours runs as a call from here, then returns where the jump
    would have (x30 still holds the native caller's return address). 1 when the fault was that */
 static int a64_entry_fault(siginfo_t *si, ucontext_t *uc) {
-    uint64_t pc = uc->uc_mcontext->__ss.__pc;
+    uint64_t pc = UC_PC(uc);
     if ((uint64_t)(uintptr_t)si->si_addr != pc || !a64_prog(pc)) return 0;
-    uc->uc_mcontext->__ss.__x[16] = pc; uc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)a64_fault_tramp;
+    UC_X(uc)[16] = pc; UC_PC(uc) = (uint64_t)(uintptr_t)a64_fault_tramp;
     return 1;
 }
 
@@ -69,9 +69,9 @@ static int a64_entry_fault(siginfo_t *si, ucontext_t *uc) {
    calls its comparator once per comparison. The slots are fixed code (no executable memory is made at run time) and
    are never reused: a program has few distinct callbacks. When they run out the pointer stays as it was and the call
    takes the fault path. */
-__asm__(".text\n.p2align 2\n.globl _a64_cbslots\n_a64_cbslots:\n"
+__asm__(".text\n.p2align 2\n.globl " A64_C "a64_cbslots\n" A64_C "a64_cbslots:\n"
         ".set a64cbn, 0\n.rept 4096\n movz x16, #a64cbn\n b La64cb\n.set a64cbn, a64cbn + 1\n.endr\n"
-        "La64cb:\n b _a64_slot_tramp\n");
+        "La64cb:\n b " A64_C "a64_slot_tramp\n");
 _Static_assert(A64_CBN == 4096, "the slot run above is 4096 entries");
 /* a slot's call: x0-x7 and d0-d7 as the native caller left them; the slot's mask (bit k set = argument k is floating
    point) puts each in its Windows position */
@@ -80,11 +80,11 @@ uint64_t a64_slot_call(uint64_t i, const uint64_t *x, const uint64_t *d) {
     uint64_t a[8]; a64_cb_args(a64_cbmask[i], x, d, a);
     return run(a64_cbtgt[i], 8, a, a64_end);
 }
-__asm__(".text\n.p2align 2\n_a64_slot_tramp:\n"
+__asm__(".text\n.p2align 2\n" A64_C "a64_slot_tramp:\n"
         " stp x29, x30, [sp, #-16]!\n mov x29, sp\n sub sp, sp, #128\n"
         " stp x0, x1, [sp]\n stp x2, x3, [sp, #16]\n stp x4, x5, [sp, #32]\n stp x6, x7, [sp, #48]\n"
         " stp d0, d1, [sp, #64]\n stp d2, d3, [sp, #80]\n stp d4, d5, [sp, #96]\n stp d6, d7, [sp, #112]\n"
-        " mov x0, x16\n mov x1, sp\n add x2, sp, #64\n bl _a64_slot_call\n str x0, [sp]\n bl _a64_fault_x0\n ldr x0, [sp]\n"
+        " mov x0, x16\n mov x1, sp\n add x2, sp, #64\n bl " A64_C "a64_slot_call\n str x0, [sp]\n bl " A64_C "a64_fault_x0\n ldr x0, [sp]\n"
         " add sp, sp, #128\n ldp x29, x30, [sp], #16\n ret\n");
 void *a64_cb(void *p) { return a64_cbm(p, 0); }
 /* the slot for (p, mask), made on first use. One address can have two slots when it is called as two types (a typed

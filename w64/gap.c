@@ -205,7 +205,7 @@ W64(msvcrt, _mbspbrk, char *, const char *s, const char *a) { return strpbrk(s, 
 DBH(SymGetModuleInfoW64) DBH(SymGetModuleInfo64) DBH(SymGetOptions) DBH(SymSetSearchPathW) DBH(SymCleanup) DBH(SymUnloadModule64) DBH(SymLoadModuleExW) DBH(MiniDumpWriteDump)
 #ifndef DAISY_W32   /* walks 64-bit interface tables */
 static H uint32_t qisearch(void *o, const int *t, const uint32_t *iid, void **out) { *out = 0; for (; ; t += 4) { const uint32_t *g; memcpy(&g, t, 8); if (!g) return 0x80004002u; if (!memcmp(g, iid, 16)) { *out = (char *)o + t[2]; void **vt = *(void ***)*out; ((H uint32_t (*)(void *))vt[1])(*out); return 0; } } }
-__attribute__((used, section("__DATA,w64nat"))) static const w64_native r_qis = {"shlwapi.dll", "#219", (void *)qisearch}; __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_qis2 = {"shlwapi.dll", "QISearch", (void *)qisearch};
+__attribute__((used, section(W64_NAT))) static const w64_native r_qis = {"shlwapi.dll", "#219", (void *)qisearch}; __attribute__((used, section(W64_NAT))) static const w64_native r_qis2 = {"shlwapi.dll", "QISearch", (void *)qisearch};
 #endif
 W64(d3d12, D3D12SerializeRootSignature, uint32_t, void *a, uint32_t v, void **o, void **e) { *o = 0; return 0x80004001u; }
 
@@ -334,11 +334,11 @@ W64(user32, GetAwarenessFromDpiAwarenessContext, int, void *c) { return 2; }
 /* OLE automation error objects (#200 GetErrorInfo, #201 SetErrorInfo): none is ever pending */
 W64(oleaut32, GetErrorInfo, uint32_t, uint32_t r, void **o) { if (o) *o = 0; return 1; }
 W64(oleaut32, SetErrorInfo, uint32_t, uint32_t r, void *e) { return 0; }
-__attribute__((used, section("__DATA,w64nat"))) static const w64_native ro_oa200 = {"oleaut32.dll", "#200", (void *)w_oleaut32_GetErrorInfo};
-__attribute__((used, section("__DATA,w64nat"))) static const w64_native ro_oa201 = {"oleaut32.dll", "#201", (void *)w_oleaut32_SetErrorInfo};
+__attribute__((used, section(W64_NAT))) static const w64_native ro_oa200 = {"oleaut32.dll", "#200", (void *)w_oleaut32_GetErrorInfo};
+__attribute__((used, section(W64_NAT))) static const w64_native ro_oa201 = {"oleaut32.dll", "#201", (void *)w_oleaut32_SetErrorInfo};
 /* No type libraries ship with DAISY: TYPE_E_CANTLOADLIBRARY, the answer Windows gives for a missing one (#161 LoadTypeLib) */
 W64(oleaut32, LoadTypeLib, uint32_t, const uint16_t *f, void **o) { if (o) *o = 0; return 0x80029C4Au; }
-__attribute__((used, section("__DATA,w64nat"))) static const w64_native ro_oa161 = {"oleaut32.dll", "#161", (void *)w_oleaut32_LoadTypeLib};
+__attribute__((used, section(W64_NAT))) static const w64_native ro_oa161 = {"oleaut32.dll", "#161", (void *)w_oleaut32_LoadTypeLib};
 /* COM calls never cross apartments here, so there is no message filter to keep */
 W64(ole32, CoRegisterMessageFilter, uint32_t, void *n, void **o) { if (o) *o = 0; return 0; }
 

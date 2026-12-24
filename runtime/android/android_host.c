@@ -1,12 +1,16 @@
 /* Android under the runtime: how the program starts, what the app is told and tells it, the screen, sound and the log. The
    program runs on a thread of its own, so it may wait as it does on Windows while the app's thread stays free. */
+#ifndef DAISY_HOST64
 #include "../pe2.h"
+#endif
 #include "../portable/page.h"
 #include "../../ios/TouchState.h"
 #include <AudioToolbox/AudioToolbox.h>
+#ifndef DAISY_HOST64
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
+#endif
 #include <aaudio/AAudio.h>
 #include <android/log.h>
 #include <fcntl.h>
@@ -57,12 +61,17 @@ uint32_t xstate(uint32_t i, uint32_t *packet, xpad *out, int guide) {
     if (packet) *packet = n; if (out) *out = p; return 0;
 }
 /* only when the build asks for it, so a game that knows both kinds does not find two */
+#ifndef DAISY_HOST64
 int pe2_di_pad(xpad *p) { return g_dinput && (!p || !xstate(0, 0, p, 0)); }
+#endif
 
 /* ---- the screen. The app gives a window and takes it back when it is out of sight; the program waits at its next frame
    until there is one again, and its sound with it. */
 static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_c = PTHREAD_COND_INITIALIZER;
 static ANativeWindow *g_win; static int g_new, g_front = 1, g_w, g_h, g_drawing;
+#ifdef DAISY_HOST64
+#include "screen64.h"
+#else
 static EGLDisplay g_dpy; static EGLConfig g_cfg; static EGLContext g_ctx; static EGLSurface g_off, g_on;
 static int has(const char *all, const char *n) { return all && strstr(all, n) != 0; }
 
@@ -138,17 +147,19 @@ double host_gl_show(void) {
     pthread_mutex_unlock(&g_m);
     return secs() - t0;
 }
+#endif
 
 /* ---- sound. The mixers fill buffers for Core Audio's queue; here a thread of the queue's own gives them to AAudio, which
-   takes each as soon as there is room, and asks for them again. */
-struct AudioQueue { AudioQueueOutputCallback cb; void *ud; int rate; AAudioStream *out; AudioQueueBufferRef q[8]; int n; _Atomic int run; pthread_mutex_t m; };
+   takes each as soon as there is room, and asks for them again. AAudio always gets two channels of floats. */
+#define WAITING 64
+struct AudioQueue { AudioQueueOutputCallback cb; void *ud; AudioStreamBasicDescription f; int rate; AAudioStream *out; AudioQueueBufferRef q[WAITING]; int n; _Atomic int run; int turns; pthread_mutex_t m; float *mix; int room; _Atomic uint64_t played; };
 OSStatus AudioQueueNewOutput(const AudioStreamBasicDescription *f, AudioQueueOutputCallback cb, void *ud, void *loop, void *mode, uint32_t flags, AudioQueueRef *out) {
     (void)loop; (void)mode; (void)flags;
-    AudioQueueRef q = calloc(1, sizeof *q); q->cb = cb; q->ud = ud; q->rate = (int)f->mSampleRate; pthread_mutex_init(&q->m, 0); *out = q; return 0;
+    AudioQueueRef q = calloc(1, sizeof *q); q->cb = cb; q->ud = ud; q->f = *f; q->rate = (int)f->mSampleRate; pthread_mutex_init(&q->m, 0); *out = q; return 0;
 }
-OSStatus AudioQueueAllocateBuffer(AudioQueueRef q, uint32_t n, AudioQueueBufferRef *b) { (void)q; *b = malloc(sizeof **b); (*b)->mAudioData = calloc(1, n); (*b)->mAudioDataByteSize = n; return 0; }
+OSStatus AudioQueueAllocateBuffer(AudioQueueRef q, uint32_t n, AudioQueueBufferRef *b) { (void)q; *b = calloc(1, sizeof **b); (*b)->mAudioData = calloc(1, n); (*b)->mAudioDataByteSize = n; return 0; }
 OSStatus AudioQueueEnqueueBuffer(AudioQueueRef q, AudioQueueBufferRef b, uint32_t n, const void *d) {
-    (void)n; (void)d; pthread_mutex_lock(&q->m); int ok = q->n < 8; if (ok) q->q[q->n++] = b; pthread_mutex_unlock(&q->m); return ok ? 0 : -1;
+    (void)n; (void)d; pthread_mutex_lock(&q->m); int ok = q->n < WAITING; if (ok) q->q[q->n++] = b; pthread_mutex_unlock(&q->m); return ok ? 0 : -1;
 }
 static AAudioStream *open_sound(int rate) {
     AAudioStreamBuilder *b; AAudioStream *s = 0; if (AAudio_createStreamBuilder(&b)) return 0;
@@ -160,34 +171,50 @@ static AAudioStream *open_sound(int rate) {
     AAudioStream_requestStart(s); fprintf(stderr, "sound: %d Hz, %d frames at a time, room for %d\n", AAudioStream_getSampleRate(s), burst, room); return s;
 }
 static void close_sound(AudioQueueRef q) { if (q->out) { AAudioStream_requestStop(q->out); AAudioStream_close(q->out); q->out = 0; } }
+static float *stereo(AudioQueueRef q, const void *d, int n) {
+    int ch = (int)q->f.mChannelsPerFrame, bits = (int)q->f.mBitsPerChannel, fl = q->f.mFormatFlags & kAudioFormatFlagIsFloat; if (ch == 2 && fl && bits == 32) return (float *)d;
+    if (n > q->room) q->mix = realloc(q->mix, (size_t)(q->room = n) * 8);
+    for (int i = 0; i < n; i++) for (int c = 0; c < 2; c++) { int at = i * ch + (c < ch ? c : 0); q->mix[2 * i + c] = fl ? ((const float *)d)[at] : bits == 16 ? ((const int16_t *)d)[at] / 32768.f : bits == 8 ? (((const uint8_t *)d)[at] - 128) / 128.f : bits == 32 ? ((const int32_t *)d)[at] / 2147483648.f : 0; }
+    return q->mix;
+}
 static void *sound_main(void *x) {
-    AudioQueueRef q = x; double due = secs(); pthread_setname_np("sound");
-    while (q->run) {
+    AudioQueueRef q = x; double due = secs(); pthread_setname_np("sound"); int me = q->turns;
+#define ON (q->run && q->turns == me)
+    while (ON) {
         if (g_vm) {                                                  /* out of sight: silent, as the program itself waits */
             pthread_mutex_lock(&g_m); int was = 0;
-            while (!g_front && q->run) { if (!was++ && q->out) { AAudioStream_requestPause(q->out); fprintf(stderr, "sound: paused, the app is out of sight\n"); } pthread_cond_wait(&g_c, &g_m); }
+            while (!g_front && ON) { if (!was++ && q->out) { AAudioStream_requestPause(q->out); fprintf(stderr, "sound: paused, the app is out of sight\n"); } pthread_cond_wait(&g_c, &g_m); }
             pthread_mutex_unlock(&g_m); if (was) { if (q->out) AAudioStream_requestStart(q->out); due = secs(); fprintf(stderr, "sound: playing again\n"); }
         }
         pthread_mutex_lock(&q->m); AudioQueueBufferRef b = q->n ? q->q[0] : 0; if (b) { q->n--; memmove(q->q, q->q + 1, q->n * sizeof *q->q); } pthread_mutex_unlock(&q->m);
         if (!b) { usleep(2000); continue; }
-        int n = (int)(b->mAudioDataByteSize / 8), at = 0; double now = secs(); if (due < now - .25) due = now;
-        while (q->out && at < n && q->run) {
-            aaudio_result_t k = AAudioStream_write(q->out, (float *)b->mAudioData + 2 * at, n - at, 250000000);
+        int n = (int)(b->mAudioDataByteSize / q->f.mBytesPerFrame), at = 0; double now = secs(); if (due < now - .25) due = now; const float *d = stereo(q, b->mAudioData, n);
+        while (q->out && at < n && ON) {
+            aaudio_result_t k = AAudioStream_write(q->out, d + 2 * at, n - at, 250000000);
             if (k < 0) { fprintf(stderr, "sound: %s\n", AAudio_convertResultToText(k)); close_sound(q); } else at += k;     /* another output now: headphones, a speaker */
         }
         due += (double)n / q->rate;
         if (at < n) { double left = due - secs(); if (left > 0) usleep((useconds_t)(left * 1e6)); static _Atomic int tries; if (!q->out && !(tries++ % 25)) q->out = open_sound(q->rate); }   /* games time themselves by their sound: it goes on unheard */
-        q->cb(q->ud, q, b);                                          /* fills it again and gives it back */
+        q->played += (uint64_t)n; q->cb(q->ud, q, b);                /* fills it again and gives it back */
     }
-    close_sound(q); return 0;
+#undef ON
+    if (!q->run || q->turns == me) close_sound(q);
+    return 0;
 }
 OSStatus AudioQueueStart(AudioQueueRef q, const void *t) {
     (void)t; if (atomic_exchange(&q->run, 1)) return 0;
-    pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 512 << 10); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    q->turns++; pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 512 << 10); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&th, &a, sound_main, q)) { q->run = 0; return -1; }
     return 0;
 }
 OSStatus AudioQueueStop(AudioQueueRef q, bool now) { (void)now; q->run = 0; pthread_mutex_lock(&g_m); pthread_cond_broadcast(&g_c); pthread_mutex_unlock(&g_m); return 0; }
+#ifdef DAISY_HOST64
+OSStatus AudioQueuePause(AudioQueueRef q) { return AudioQueueStop(q, true); }
+OSStatus AudioQueueFreeBuffer(AudioQueueRef q, AudioQueueBufferRef b) { (void)q; free(b->mAudioData); free(b); return 0; }
+OSStatus AudioQueueReset(AudioQueueRef q) { for (;;) { pthread_mutex_lock(&q->m); AudioQueueBufferRef b = q->n ? q->q[--q->n] : 0; pthread_mutex_unlock(&q->m); if (!b) return 0; q->cb(q->ud, q, b); } }
+OSStatus AudioQueueDispose(AudioQueueRef q, bool now) { return AudioQueueStop(q, now); }      /* its thread may be about to look at it: the small record stays */
+OSStatus AudioQueueGetCurrentTime(AudioQueueRef q, void *line, AudioTimeStamp *t, void *gap) { (void)line; (void)gap; t->mSampleTime = (double)q->played; t->mFlags = kAudioTimeStampSampleTimeValid; return 0; }
+#endif
 
 /* ---- the log: a file the app can share. The runtime writes straight into it, so a crash report is there even when the
    process is gone the next moment; a thread copies it to Android's own log. */
@@ -208,6 +235,9 @@ static void start_log(const char *root) {
 }
 
 /* ---- the program */
+#ifdef DAISY_HOST64
+#include "run64.h"
+#else
 extern const char *pe2_program_exe, *pe2_gamedir_win;
 void pe2_init(int argc, char **argv); void pe2_run(const char *exe);
 void pe2_set_cwd_win(const char *path); void pe2_set_cmdline(const char *exe_win, int argc, char **argv);
@@ -220,12 +250,13 @@ FROM_HOST int host_run(const char *root) {
     host_status("Running"); t_armed = 1; if (!setjmp(t_exit)) pe2_run(pe2_program_exe); t_armed = 0;
     char said[80]; snprintf(said, sizeof said, "The game ended (code %u).", g_code); host_status(said); fflush(0); return (int)g_code;
 }
+#endif
 static void *run_main(void *root) { pthread_setname_np("game"); host_run(root); tell("onEnd", ""); return 0; }
 
 static void j_start(JNIEnv *e, jclass c, jstring root, jstring switches) {
     static char r[512]; (void)c; const char *s = (*e)->GetStringUTFChars(e, root, 0); snprintf(r, sizeof r, "%s", s); (*e)->ReleaseStringUTFChars(e, root, s);
     s = (*e)->GetStringUTFChars(e, switches, 0); char *all = strdup(s), *save = 0; (*e)->ReleaseStringUTFChars(e, switches, s);
-    for (char *p = strtok_r(all, " \n", &save); p; p = strtok_r(0, " \n", &save)) { char *v = strchr(p, '='); if (v && !strncmp(p, "PE2_", 4)) { *v = 0; setenv(p, v + 1, 1); } }
+    for (char *p = strtok_r(all, " \n", &save); p; p = strtok_r(0, " \n", &save)) { char *v = strchr(p, '='); if (v && (!strncmp(p, "PE2_", 4) || !strncmp(p, "W64_", 4) || !strncmp(p, "A64_", 4))) { *v = 0; setenv(p, v + 1, 1); } }
     free(all); start_log(r); const char *in = getenv("PE2_TOUCH_INPUT"); g_dinput = in && !strcmp(in, "dinput");
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 16 << 20); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_create(&t, &a, run_main, r);
@@ -235,6 +266,9 @@ static void j_window(JNIEnv *e, jclass c, jobject surface) {
     pthread_mutex_lock(&g_m); ANativeWindow *was = g_win; g_win = w; g_new = 1; pthread_cond_broadcast(&g_c);
     if (!w) while (g_drawing) pthread_cond_wait(&g_c, &g_m);         /* the window must not be drawn to once this returns */
     pthread_mutex_unlock(&g_m); if (was) ANativeWindow_release(was);
+#ifdef DAISY_HOST64
+    if (w) screen_sized();
+#endif
 }
 static void j_front(JNIEnv *e, jclass c, jboolean on) { (void)e; (void)c; if (!on) { host_release_all(); pthread_mutex_lock(&g_padm); touch_reset(&g_pad); pthread_mutex_unlock(&g_padm); } pthread_mutex_lock(&g_m); g_front = on; pthread_cond_broadcast(&g_c); pthread_mutex_unlock(&g_m); }
 static void j_key(JNIEnv *e, jclass c, jint vk, jint scan, jboolean down, jint ch) { (void)e; (void)c; host_key(vk, scan, down, ch); }
@@ -253,4 +287,6 @@ FROM_HOST int host_attach(JNIEnv *e, jclass app) {
     (*e)->GetJavaVM(e, &g_vm); g_app = (*e)->NewGlobalRef(e, app); return (*e)->RegisterNatives(e, app, all, sizeof all / sizeof *all);
 }
 
+#ifndef DAISY_HOST64
 uint32_t pe2_wic_create(void) { return 0; }                          /* no imaging component yet: runtime/wic.m */
+#endif

@@ -27,13 +27,14 @@ class Log(unittest.TestCase):
 #include <stdlib.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
+#include "uc.h"
 """ + body + """
 static void on(int s, siginfo_t *i, void *uc) { report_frames(uc); _exit(3); }
 __attribute__((noinline)) void inner(int n) { if (n) abort(); }
 __attribute__((noinline)) void middle(int n) { inner(n); __asm__(""); }
 int main(int c, char **v) { struct sigaction a = {0}; a.sa_sigaction = on; a.sa_flags = SA_SIGINFO; sigaction(SIGABRT, &a, 0); middle(c); __asm__(""); return 0; }
 """)
-            subprocess.run(["clang", "-g", "-w", f"{t}/c.c", "-o", f"{t}/c"], check=True)
+            subprocess.run(["clang", "-g", "-w", "-I", str(HERE / "w64"), f"{t}/c.c", "-o", f"{t}/c"], check=True)
             r = subprocess.run([f"{t}/c"], capture_output=True, text=True)
             self.assertEqual(r.returncode, 3, r.stderr)
             at = [hex(0x100000000 + int(x, 16)) for x in re.findall(r" (0x[0-9a-f]+)", r.stderr) if int(x, 16) < 1 << 24]

@@ -336,7 +336,7 @@ C(_purecall, int, void) { fprintf(stderr, "w64: pure virtual call\n"); abort(); 
 static WINAPI64 void *op_new(uint64_t n) { void *p = malloc(n ? n : 1); if (!p) abort(); return p; }
 static WINAPI64 void op_del(void *p) { free(p); }
 static WINAPI64 void ti_dtor(void *p) {}
-#define CXX(id, nm, f) __attribute__((used, section("__DATA,w64nat"))) static const w64_native r_cxx_##id = {"msvcrt.dll", nm, (void *)f};
+#define CXX(id, nm, f) __attribute__((used, section(W64_NAT))) static const w64_native r_cxx_##id = {"msvcrt.dll", nm, (void *)f};
 CXX(1, "??2@YAPEAX_K@Z", op_new) CXX(2, "??_U@YAPEAX_K@Z", op_new) CXX(3, "??3@YAXPEAX@Z", op_del) CXX(4, "??_V@YAXPEAX@Z", op_del) CXX(5, "??1type_info@@UEAA@XZ", ti_dtor)
 S1(abs, int, int) S1(exp2f, float, float) S1(log2f, float, float)
 S1(fabs, double, double) S1(fabsf, float, float)
@@ -782,5 +782,10 @@ W64ADDR(msvcrt, _sys_errlist, g_errlist)
 /* the slow halves of the old getc/putc macros (libvlc): the program's inline code has already counted the buffer
    down, so the stream's count is put back before the real read or write (a macOS FILE starts with the same pointer
    and read count that msvcrt's _ptr and _cnt sit on) */
+#ifdef DAISY_NOT_MAC      /* its FILE keeps its insides to itself: such a program would have read them already */
+C(_filbuf, int, void *p) { return fgetc(F(p)); }
+C(_flsbuf, int, int c, void *p) { return fputc(c, F(p)); }
+#else
 C(_filbuf, int, void *p) { FILE *f = F(p); if (f == p && f->_r < 0) f->_r = 0; return fgetc(f); }
 C(_flsbuf, int, int c, void *p) { FILE *f = F(p); if (f == p && f->_r < 0) f->_r = 0; return fputc(c, f); }
+#endif

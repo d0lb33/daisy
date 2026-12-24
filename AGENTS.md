@@ -32,6 +32,7 @@ A successful port should be reproducible from a clean checkout, a private game d
 | D3D9, Metal and audio | `runtime/d3d9_device.m`, `runtime/d3d9_draw.m`, `runtime/d3d9_common.h` and `runtime/d3d9_drawstate.h` (shared with OpenGL ES and WebGL), `runtime/d3d9_shader.c`, `runtime/d3d9_ff.c`, `runtime/dsound.c` |
 | WebAssembly build for a browser (experiment) | `docs/WEB.md`, `tools/build_web.py`, `tools/serve_web.py`, `runtime/wasm/`, `runtime/portable/` |
 | Android build (experiment) | `docs/ANDROID.md`, `tools/build_android.py`, `runtime/android/`, `runtime/portable/` (Direct3D 9 on OpenGL ES and user32, shared with the browser), `tests/ios/test_android.py` |
+| Android, 64-bit games and Direct3D 11 on Vulkan | `tools/build_android64.py`, `tools/build_vulkan_lib.py`, `pe2mac/dxbc_glsl.py`, `runtime/portable64/`, `runtime/android/host64.c`, `tests/ios/android_d3d11.c` |
 | Leaving the app, coming back, and interrupted sound | `ios/Background.m`, `runtime/Background.h`, `tests/ios/test_background.py` |
 | Performance HUD, frame logs and their report | `ios/PerfMonitor.m`, `tools/perf_report.py` |
 | Virtual pad, physical controllers and pointer input | `ios/TouchController.m`, `ios/TouchState.h`, `ios/user32_uikit.m`, `w64/xpad_state.h` |

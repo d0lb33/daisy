@@ -326,7 +326,7 @@ U(CountClipboardFormats, int, void) { cbsync(); return g_ncb; } U(GetClipboardOw
 #define W32SIG_defsub "void *h, uint32_t m, uint64_t a, int64_t b"
 #define ORD(dl, n, fn) W32_ORD(dl, n, fn, W32SIG_##fn)
 #else
-#define ORD(dl, n, fn) __attribute__((used, section("__DATA,w64nat"))) static const w64_native ro_##dl##_##fn = {#dl ".dll", "#" #n, (void *)fn};
+#define ORD(dl, n, fn) __attribute__((used, section(W64_NAT))) static const w64_native ro_##dl##_##fn = {#dl ".dll", "#" #n, (void *)fn};
 #endif
 typedef WINAPI64 int64_t (*subp)(void *, uint32_t, uint64_t, int64_t, uint64_t, uint64_t); typedef struct sub { struct sub *next; subp p; uint64_t id, ref; } sub;
 static __thread struct { sub *s; w64win *w; } g_sub; static WINAPI64 int64_t defsub(void *h, uint32_t m, uint64_t a, int64_t b) { w64win *w = W(h); if (!w) return 0; sub *s = g_sub.w == w ? g_sub.s : 0; if (s && s->next && 1) { sub *n = s->next; sub *os = g_sub.s; g_sub.s = n; int64_t r = GCALL(int64_t, n->p, 6, h, m, a, b, n->id, n->ref); g_sub.s = os; g_sub.w = w; return r; } return w->subold ? WCALL(w->subold, h, m, a, b) : defp(w, m, a, b); }

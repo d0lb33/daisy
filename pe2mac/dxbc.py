@@ -145,6 +145,7 @@ class Gen:
         if o.type in (ODEPTH, ODGE, ODLE): g.w(f'oDepth = as_type<float>({e});'); return
         if o.type == OMASK: g.w(f'oMask = {e};'); return
         g.w(f'{b}.{"".join(C[k] for k in c)} = {e};')
+    def pick(g, no, yes, a, op, b): return f'select({no}, {yes}, {a} {op} {b})'
     def cond(g, x): return f'{g.src(x.ops[0], [0], "uint")} {"!=" if x.tok >> 18 & 1 else "=="} 0'
     def sig_for(g, sig, reg): return [e for e in sig if e['reg'] == reg]
     # ---- resources
@@ -190,7 +191,7 @@ class Gen:
         elif nm in I: g.put(d, I[nm].format(*a('int')), 'int')
         elif nm in CF or nm in CI or nm in CU:
             T, op = ('float', CF[nm]) if nm in CF else ('int', CI[nm]) if nm in CI else ('uint', CU[nm]); q = a(T)
-            g.put(d, f'select({ty("uint", n)}(0u), {ty("uint", n)}(~0u), {q[0]} {op} {q[1]})', 'uint')
+            g.put(d, g.pick(f'{ty("uint", n)}(0u)', f'{ty("uint", n)}(~0u)', q[0], op, q[1]), 'uint')
         elif nm in S1:
             A = ['float' if nm == 'f32tof16' else 'uint'] * 4; rows = [f'{S1[nm]}({", ".join(g.src(q, [k], A[0]) for q in o[1:])})' for k in c]; T = 'float' if nm == 'f16tof32' else 'uint'
             g.put(d, f'{ty(T, n)}({", ".join(rows)})', T)
@@ -198,7 +199,7 @@ class Gen:
             fl = x.sat or o[1].mod; g.put(d, g.src(o[1], c, 'float' if fl else 'uint'), 'float' if fl else 'uint', x.sat)
         elif nm == 'movc':
             fl = x.sat or o[2].mod or o[3].mod; T = 'float' if fl else 'uint'
-            g.put(d, f'select({g.src(o[3], c, T)}, {g.src(o[2], c, T)}, {g.src(o[1], c, "uint")} != {ty("uint", n)}(0u))', T, x.sat)
+            g.put(d, g.pick(g.src(o[3], c, T), g.src(o[2], c, T), g.src(o[1], c, "uint"), '!=', f'{ty("uint", n)}(0u)'), T, x.sat)
         elif nm in ('itof', 'utof'): g.put(d, f'{ty("float", n)}({g.src(o[1], c, "int" if nm == "itof" else "uint")})', 'float', x.sat)
         elif nm in ('ftoi', 'ftou'): g.put(d, f'd_{nm}({g.src(o[1], c, "float")})', 'uint')
         elif nm == 'ishr': g.put(d, f'{g.src(o[1], c, "int")} >> as_type<{ty("int", n)}>({g.src(o[2], c, "uint")} & 31u)', 'int')
@@ -245,9 +246,9 @@ class Gen:
                 elif nm in ('imul', 'umul'):
                     T = 'int' if nm == 'imul' else 'uint'; e = f'mulhi({s(2, T)}, {s(3, T)})' if j == 0 else f'{s(2, "uint")} * {s(3, "uint")}'
                     if j == 0 and T == 'int': e = f'as_type<{ty("uint", n)}>({e})'
-                elif nm == 'uaddc': e = f'{s(2, "uint")} + {s(3, "uint")}' if j == 0 else f'select({ty("uint", n)}(0u), {ty("uint", n)}(1u), {s(2, "uint")} + {s(3, "uint")} < {s(2, "uint")})'
-                elif nm == 'usubb': e = f'{s(2, "uint")} - {s(3, "uint")}' if j == 0 else f'select({ty("uint", n)}(0u), {ty("uint", n)}(1u), {s(2, "uint")} < {s(3, "uint")})'
-                else: e = f'select({s(4 - j, "uint")}, {s(3 + j, "uint")}, {s(2, "uint")} != 0u)' if False else (f'select({s(3, "uint")}, {s(4, "uint")}, {s(2, "uint")} != {ty("uint", n)}(0u))' if j == 0 else f'select({s(4, "uint")}, {s(3, "uint")}, {s(2, "uint")} != {ty("uint", n)}(0u))')
+                elif nm == 'uaddc': e = f'{s(2, "uint")} + {s(3, "uint")}' if j == 0 else g.pick(f'{ty("uint", n)}(0u)', f'{ty("uint", n)}(1u)', f'{s(2, "uint")} + {s(3, "uint")}', '<', s(2, "uint"))
+                elif nm == 'usubb': e = f'{s(2, "uint")} - {s(3, "uint")}' if j == 0 else g.pick(f'{ty("uint", n)}(0u)', f'{ty("uint", n)}(1u)', s(2, "uint"), '<', s(3, "uint"))
+                else: e = g.pick(s(3 + j, "uint"), s(4 - j, "uint"), s(2, "uint"), '!=', f'{ty("uint", n)}(0u)')
                 g.w(f'{ty("uint", n)} p{k}_{j} = {e};'); res.append((d, f'p{k}_{j}'))
             for d, e in res: g.put(d, e, 'uint')
         elif nm.startswith('sample') and nm not in ('samplepos', 'sampleinfo'):
@@ -477,6 +478,25 @@ def slice_gs(s):
         elif v != n or ir != r or any(i.swz[c] != c for c in bits(o.mask)): return None
     if n != 3 or not src: return None
     return s.isgn, src[0], src[1]
+def points_gs(s):
+    """a geometry shader that makes one strip of triangles from a point, always of the same length or not at all: that length, or 0"""
+    d = {x.name: x.tok >> 11 & 63 for x in s.ins if x.name in ('dcl_inputprimitive', 'dcl_outputtopology')}; at = [k for k, x in enumerate(s.ins) if x.name.startswith('emit')]
+    if d != dict(dcl_inputprimitive=1, dcl_outputtopology=5) or len(at) < 3 or any(o.type == PRIMID for x in s.ins for o in x.ops): return 0
+    flow = ('if', 'else', 'endif', 'loop', 'endloop', 'break', 'breakc', 'continue', 'continuec', 'switch', 'case', 'default', 'endswitch', 'ret', 'retc', 'call', 'callc', 'label', 'cut', 'cut_stream', 'emit_then_cut', 'emit_then_cut_stream')
+    depth = 0
+    for x in s.ins[:at[0]]: depth += (x.name == 'loop') - (x.name == 'endloop')
+    return 0 if depth or any(x.name in flow for x in s.ins[at[0]:at[-1]]) else len(at)
+def copy_gs(s):
+    """whether a geometry shader hands on its three vertices, each made from the one it got and from what is the same for all: slice_gs's
+    kind, but the slice may come from a constant"""
+    out = [[]]; ok = any(x.name == 'dcl_inputprimitive' and x.tok >> 11 & 63 == 3 for x in s.ins)
+    for x in s.ins:
+        if x.name.startswith('dcl_') or x.name in ('ret', 'cut', 'cut_stream'): continue
+        if x.name in ('emit', 'emit_stream'): out.append([]); continue
+        n = len(out) - 1; o = x.ops; ok = ok and bool(o) and x.name not in ('if', 'loop', 'switch', 'retc', 'callc', 'emit_then_cut', 'emit_then_cut_stream') and (o[0].type == 2 or (o[0].type == TEMP and not n))
+        ok = ok and all(q.type != PRIMID and (q.type != INPUT or (o[0].type == 2 and q.idx[0] == (n, None))) for q in o[1:])
+        if ok and o[0].type == 2: out[-1].append((x.name, o[0].idx, o[0].mask, [(q.type, q.swz, q.mod, q.idx[1:] if q.type == INPUT else q.idx, q.val if q.type == IMM else 0) for q in o[1:]]))
+    return ok and len(out) == 4 and not out[3] and out[0] == out[1] == out[2]
 if __name__ == '__main__':
     if sys.argv[1] == '--list':
         for x in Shader(open(sys.argv[2], 'rb').read()).ins: print(x.name)

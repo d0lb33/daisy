@@ -48,7 +48,7 @@ K(QueryDosDeviceW, uint32_t, void *a, void *b, uint32_t n) { err(2); return 0; }
 K(MoveFileExA, int, const char *a, const char *b, uint32_t f) { uint16_t x[1024], y[1024]; int i; for (i = 0; a[i] && i < 1023; i++) x[i] = (uint8_t)a[i]; x[i] = 0; for (i = 0; b && b[i] && i < 1023; i++) y[i] = (uint8_t)b[i]; y[i] = 0; return ((WINAPI64 int (*)(void *, void *, uint32_t))w64_native_fn("KERNEL32.dll", "MoveFileExW"))(x, b ? y : 0, f); }
 K(MoveFileWithProgressW, int, void *a, void *b, void *cb, void *d, uint32_t f) { return ((WINAPI64 int (*)(void *, void *, uint32_t))w64_native_fn("KERNEL32.dll", "MoveFileExW"))(a, b, f); }
 K(CreateToolhelp32Snapshot, void *, uint32_t f, uint32_t p) { return calloc(1, 16); }
-K(GetDynamicTimeZoneInformation, uint32_t, int32_t *o) { memset(o, 0, 432); o[0] = -(int32_t)([NSTimeZone localTimeZone].secondsFromGMT / 60); return 0; }
+K(GetDynamicTimeZoneInformation, uint32_t, int32_t *o) { memset(o, 0, 432); o[0] = -(int32_t)(({ time_t now_ = time(0); struct tm tm_; localtime_r(&now_, &tm_); tm_.tm_gmtoff; }) / 60); return 0; }
 NO(KERNEL32, Module32First, 18, 0) NO(KERNEL32, Module32Next, 18, 0)
 NO(KERNEL32, OpenEventW, 2, 0) NO(KERNEL32, OpenFileMappingW, 2, 0) NO(KERNEL32, FindFirstStreamW, 38, ~0ull) NO(KERNEL32, FindNextStreamW, 38, 0) NO(KERNEL32, GetOverlappedResult, 6, 0)
   NO(KERNEL32, CreateSymbolicLinkW, 1314, 0)  NO(KERNEL32, GetCommState, 6, 0) NO(KERNEL32, SetCommState, 6, 0)
@@ -207,7 +207,7 @@ W64(msvcrt, _yn, double, int n, double x) { return yn(n, x); }
 #endif
 #ifndef DAISY_W32   /* 64-bit C++ names */
 static WINAPI64 void ti_dtor(void *t) {} static WINAPI64 void cxx_term(void) { fprintf(stderr, "w64: terminate\n"); abort(); }
-__attribute__((used, section("__DATA,w64nat"))) static const w64_native r_ti = {"msvcrt.dll", "??1type_info@@UEAA@XZ", (void *)ti_dtor}, r_tm = {"msvcrt.dll", "?terminate@@YAXXZ", (void *)cxx_term};
+__attribute__((used, section(W64_NAT))) static const w64_native r_ti = {"msvcrt.dll", "??1type_info@@UEAA@XZ", (void *)ti_dtor}, r_tm = {"msvcrt.dll", "?terminate@@YAXXZ", (void *)cxx_term};
 #endif
 W64(userenv, GetUserProfileDirectoryW, int, void *t, uint16_t *o, uint32_t *n) { static const char p[] = "C:\\daisy"; if (!o || *n < sizeof p) { *n = sizeof p; err(122); return 0; } for (unsigned i = 0; i < sizeof p; i++) o[i] = p[i]; *n = sizeof p; return 1; }
 NO(winhttp, WinHttpOpen, 12029, 0)

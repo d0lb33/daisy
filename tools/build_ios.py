@@ -865,17 +865,19 @@ def _lift64(job):
     return pfx, msg, cs, asm_path
 
 
-def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_path):
+CEF64 = ("libcef.dll", "chrome_elf.dll")
+
+
+def modules64(gamedir, exe_path, dlls, auto):
+    """The modules to translate, the program last; {name: path}; and those left out as they make code of their own."""
     from pe2mac import pe64
     from anticheat import AC
 
-    print("Detected 64-bit Windows executable (PE32+ / w64).")
-    d3d11 = d3d11_resources(args.d3d11_shaders, args.sdk)   # before the long part
     exe_dir = os.path.dirname(exe_path)
     exe_base = os.path.basename(exe_path).lower()
 
     NATIVE = NATIVE64
-    CEF = ("libcef.dll", "chrome_elf.dll")
+    CEF = CEF64
 
     files = {}
     for f in sorted(os.listdir(exe_dir)):
@@ -914,10 +916,10 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
                 visit(d)
         order.append(f)
 
-    if args.auto or list(args.dlls) == ["--auto"]:
+    if auto or list(dlls) == ["--auto"]:
         visit(exe_base)
     else:
-        for d in args.dlls:
+        for d in dlls:
             dp = find_exe(exe_dir, d) if os.path.exists(os.path.join(exe_dir, d)) else find_exe(gamedir, d)
             dn = os.path.basename(dp).lower()
             if dn in skip:
@@ -927,6 +929,18 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         visit(exe_base)
 
     order = [f for f in order if f != exe_base] + [exe_base]
+    return order, files, cef_out
+
+
+def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_path):
+    from pe2mac import pe64
+
+    print("Detected 64-bit Windows executable (PE32+ / w64).")
+    d3d11 = d3d11_resources(args.d3d11_shaders, args.sdk)   # before the long part
+    order, files, cef_out = modules64(gamedir, exe_path, args.dlls, args.auto)
+    exe_dir = os.path.dirname(exe_path)
+    exe_base = order[-1]
+    CEF = CEF64
     print("64-bit modules:", " ".join(order))
     left = unbuilt64(gamedir, set(order))
     if left:

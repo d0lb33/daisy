@@ -1,8 +1,10 @@
 /* Controllers (XInput on GameController) and game sound (WASAPI, XAudio2 2.7-2.9, X3DAudio on Core Audio). No ARC. */
 #include "w64.h"
 #include "audio_stats.h"
+#ifdef __OBJC__
 #import <Foundation/Foundation.h>
 #import <GameController/GameController.h>
+#endif
 #include <TargetConditionals.h>
 #if !TARGET_OS_IOS
 #import <AppKit/AppKit.h>   /* the Dock tile (taskbar progress) */
@@ -34,11 +36,11 @@ W64(D, XInputGetDSoundAudioDeviceGuids, uint32_t, uint32_t i, uint8_t *a, uint8_
 W64(D, XInputGetBatteryInformation, uint32_t, uint32_t i, uint8_t t, uint8_t *b) { b[0] = 1; b[1] = 3; return xstate(i, 0, 0, 0); } \
 W64(D, XInputGetKeystroke, uint32_t, uint32_t i, uint32_t r, void *k) { return i < 4 && xstate(i, 0, 0, 0) ? 1167 : 4306; } \
 static H uint32_t xex_##D(uint32_t i, uint8_t *s) { return xstate(i, (uint32_t *)s, (xpad *)(s + 4), 1); } \
-__attribute__((used, section("__DATA,w64nat"))) static const w64_native rx2_##D = {#D ".dll", "#2", (void *)w_##D##_XInputGetState}; \
-__attribute__((used, section("__DATA,w64nat"))) static const w64_native rx3_##D = {#D ".dll", "#3", (void *)w_##D##_XInputSetState}; \
-__attribute__((used, section("__DATA,w64nat"))) static const w64_native rx4_##D = {#D ".dll", "#4", (void *)w_##D##_XInputGetCapabilities}; \
-__attribute__((used, section("__DATA,w64nat"))) static const w64_native rx5_##D = {#D ".dll", "#5", (void *)w_##D##_XInputEnable}; \
-__attribute__((used, section("__DATA,w64nat"))) static const w64_native rex_##D = {#D ".dll", "#100", (void *)xex_##D};
+__attribute__((used, section(W64_NAT))) static const w64_native rx2_##D = {#D ".dll", "#2", (void *)w_##D##_XInputGetState}; \
+__attribute__((used, section(W64_NAT))) static const w64_native rx3_##D = {#D ".dll", "#3", (void *)w_##D##_XInputSetState}; \
+__attribute__((used, section(W64_NAT))) static const w64_native rx4_##D = {#D ".dll", "#4", (void *)w_##D##_XInputGetCapabilities}; \
+__attribute__((used, section(W64_NAT))) static const w64_native rx5_##D = {#D ".dll", "#5", (void *)w_##D##_XInputEnable}; \
+__attribute__((used, section(W64_NAT))) static const w64_native rex_##D = {#D ".dll", "#100", (void *)xex_##D};
 XI(XINPUT1_1) XI(XINPUT1_2) XI(XINPUT1_3) XI(XINPUT1_4) XI(XINPUT9_1_0)
 /* ---------------------------------------------------------------- WASAPI */
 typedef struct com { void **vt; int ref; struct com *a; } com;
@@ -288,7 +290,7 @@ static H void x3_calc(const uint8_t *h, const uint8_t *L, const uint8_t *E, uint
     float x = dot(n, r), z = dot(n, lf); uint32_t s, t; memcpy(&s, o + 16, 4); memcpy(&t, o + 20, 4); float *m; memcpy(&m, o, 8); const float *az; memcpy(&az, E + 72, 8);
     if ((fl & 1) && m) for (uint32_t c = 0; c < s; c++) { float X = x; if (s > 1 && az) { float a = az[c]; X = x * cosf(a) + z * sinf(a); if (D < 1e-6f) X = sinf(a); } float a = (X + 1) * .25f * (float)M_PI, l = cosf(a) * att, rr = sinf(a) * att; for (uint32_t k = 0; k < t; k++) m[k * s + c] = 0; if (t == 1) m[c] = att; else if (t < 6) { float fr = t == 4 && z < 0 ? 0 : 1; int bk = fr ? 0 : 2; m[bk * s + c] = l; m[(bk + 1) * s + c] = rr; } else { int bk = z < 0 ? 4 : 0; m[bk * s + c] = l; m[(bk + 1) * s + c] = rr; } }
     float ld = 0, ed = 0, dop = 1; if (fl & 32) { ld = dot(lv, n); ed = dot(ev, n); float a = ds * ld, b = ds * ed; if (a > sp * .95f) a = sp * .95f; if (b < -sp * .95f) b = -sp * .95f; dop = (sp - a) / (sp + b); if (dop < .5f) dop = .5f; if (dop > 4) dop = 4; } float v[8] = {curve(lc, nd, nd < 1 ? 1 - .25f * nd : .75f), .75f, curve(rc, nd, nd < 1 ? 1 : 1 / nd), dop, 0, D, ed, ld}; float *of = (float *)(o + 24); if (fl & 2 || 1) of[0] = v[0]; of[1] = v[1]; of[2] = v[2]; if (fl & 32) of[3] = v[3]; of[4] = v[4]; of[5] = v[5]; of[6] = v[6]; of[7] = v[7]; }
-#define NAT(dll, nm, fn, id) __attribute__((used, section("__DATA,w64nat"))) static const w64_native nr_##id = {dll, nm, (void *)fn};
+#define NAT(dll, nm, fn, id) __attribute__((used, section(W64_NAT))) static const w64_native nr_##id = {dll, nm, (void *)fn};
 static H uint32_t xa_create(void **o, uint32_t fl, uint32_t proc) { *o = mkxa(0); return 0; }
 static H uint32_t fx_make(void **o) { *o = mk(fx_vt, sizeof(com)); return 0; }
 static H uint32_t fx_make2(const void *clsid, void **o, const void *d, uint32_t n) { *o = mk(fx_vt, sizeof(com)); return 0; }
@@ -299,6 +301,7 @@ XD("XAudio2_8.dll", 8) XD("XAudio2_9.dll", 9) XD("xaudio2_9redist.dll", 9r) NAT(
    percentage on its Dock icon, an error or a pause as "!"; tabs, thumbnail buttons and overlays have no Dock
    counterpart and succeed. */
 static uint32_t tb_state;
+#ifdef __OBJC__
 #if TARGET_OS_IOS
 static void tb_badge(NSString *s) { (void)s; }   /* no Dock tile on iOS/iPadOS */
 #else
@@ -306,5 +309,9 @@ static void tb_badge(NSString *s) { [s retain]; dispatch_async(dispatch_get_main
 #endif
 static H uint32_t tb_prog(com *c, void *hw, uint64_t done, uint64_t total) { if ((tb_state == 2 || tb_state & 0xc) && total) tb_badge(tb_state & 0xc ? @"!" : [NSString stringWithFormat:@"%d%%", (int)(done * 100 / total)]); return 0; }
 static H uint32_t tb_st(com *c, void *hw, uint32_t f) { tb_state = f; tb_badge(!f ? nil : f & 0xc ? @"!" : f == 1 ? @"\u2026" : nil); return 0; }
+#else
+static H uint32_t tb_prog(com *c, void *hw, uint64_t done, uint64_t total) { return 0; }
+static H uint32_t tb_st(com *c, void *hw, uint32_t f) { tb_state = f; return 0; }
+#endif
 static void *tb_vt[] = {UNK, F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(tb_prog), F(tb_st), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok), F(s_ok)};
 void *w64_game_object(const uint32_t *c) { switch (c[0]) { case 0x56fdf344: return mk(tb_vt, sizeof(com)); case 0xbcde0395: return mk(de_vt, sizeof(com)); case 0x5a508685: return mkxa(1); case 0xcac1105f: case 0x6a93130e: case 0xe48c5a3f: return mk(fx_vt, sizeof(com)); } return 0; }

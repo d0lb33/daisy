@@ -189,7 +189,7 @@ def thunk(name, ret, ps, var):
     else:
         body.append(f'    __typeof__({rt}) a64r_ = {call}; a64_out(&a64r_, sizeof a64r_, A64_REAL(a64r_), a64h_, a64c_);')
     body.append('}')
-    reg = (f'__attribute__((used, section("__DATA,a64thk"))) static const a64_thunk a64r_{name} = '
+    reg = (f'__attribute__((used, section(A64_THK))) static const a64_thunk a64r_{name} = '
            f'{{(void *){name}, a64t_{name}, "{name}"}};')
     return '\n'.join(body) + '\n' + reg + '\n', None
 

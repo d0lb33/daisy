@@ -109,7 +109,7 @@ static void init12(void) {
     for (int k = 0; k < 6; k++) { static const MTLTextureType ty[6] = {MTLTextureType2D, MTLTextureType2DArray, MTLTextureType3D, MTLTextureTypeCube, MTLTextureTypeCubeArray, MTLTextureType2D}; MTLTextureDescriptor *d = [MTLTextureDescriptor new]; d.textureType = ty[k]; d.pixelFormat = k == 5 ? MTLPixelFormatR32Uint : MTLPixelFormatRGBA8Unorm; d.width = d.height = 4; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; d.storageMode = MTLStorageModePrivate; g12null[k] = [g_dev newTextureWithDescriptor:d]; [d release]; resident(g12null[k], 1); }
     fprintf(stderr, "d3d12: %s, converted shaders in %s\n", g_dev.name.UTF8String, g12sc.UTF8String); }
 W64(d3d12, D3D12CreateDevice, uint32_t, void *ad, uint32_t lv, const void *iid, t12 **o) { @autoreleasepool { if (lv > 0xc100) { if (o) *o = 0; return 0x887a0004u; } init12(); if (!o) return 1; *o = g12; t_addref(g12); return 0; } }
-#define ORD12(n, f) __attribute__((used, section("__DATA,w64nat"))) static const w64_native ord12_##n = {"d3d12.dll", "#" #n, (void *)f};
+#define ORD12(n, f) __attribute__((used, section(W64_NAT))) static const w64_native ord12_##n = {"d3d12.dll", "#" #n, (void *)f};
 ORD12(101, w_d3d12_D3D12CreateDevice) ORD12(102, w_d3d12_D3D12GetDebugInterface)
 M(ID3D12Device, GetNodeCount, uint32_t, t12 *t) { return 1; }
 M(ID3D12Device, GetAdapterLuid, uint64_t *, t12 *t, uint64_t *r) { *r = 0; return r; }

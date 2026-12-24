@@ -23,7 +23,7 @@
 #include <unistd.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/ucontext.h>
+#include "uc.h"
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
 #include <mach/mach.h>
@@ -39,7 +39,7 @@ extern char **environ;
    formats into a stack buffer and calls posix_spawn, nothing that takes a lock the faulting code may hold. */
 static void a64_alert(const char *what) {
     if (getenv("W64_NOALERT")) return;
-#if TARGET_OS_IOS
+#if TARGET_OS_IOS || defined(DAISY_NOT_MAC)
     fprintf(stderr, "w64: alert: %s\n", what ? what : "");
 #else
     char m[600]; size_t k = 0;
@@ -326,7 +326,7 @@ static void from_ctx(cpu_t *c, const uint8_t *x) {
 }
 /* a function of ours called by the program, which needs the program's registers rather than its arguments */
 #define RAW(nm) static void raw_##nm(cpu_t *c); void nm(void) { abort(); } \
-    __attribute__((used, section("__DATA,a64thk"))) static const a64_thunk r_##nm = {(void *)nm, raw_##nm, #nm}; static void raw_##nm(cpu_t *c)
+    __attribute__((used, section(A64_THK))) static const a64_thunk r_##nm = {(void *)nm, raw_##nm, #nm}; static void raw_##nm(cpu_t *c)
 /* the caller's state after the call returns: what Windows' RtlCaptureContext and RaiseException record */
 static void caller_ctx(cpu_t *c, uint8_t *x) { to_ctx(c, x, LD64(0, c->r[4]), c->r[4] + 8); }
 RAW(w64_RtlCaptureContext) { caller_ctx(c, (uint8_t *)(uintptr_t)c->r[1]); }
@@ -451,9 +451,8 @@ static const a64_mod64 *a64_code_at(uint64_t a) { const a64_reg *r = reg_at(a); 
 /* a memory fault in lifted code: the row of the instruction (runtime/arm64/pinned.h) gives its guest address, and the guest
    registers are in the registers they are passed in. An instruction with no row stored them all in cpu_t first. */
 static void fault_state(cpu_t *c, const ucontext_t *uc) {
-    const _STRUCT_MCONTEXT64 *m = uc->uc_mcontext;
     for (const a64_reg *r = app_a64; r && r->m; r++)
-        if (a64_faulted(c, r->code->rows, r->code->rows_end, r->m->base, m->__ss.__pc, m->__ss.__x, m->__ns.__v)) return;
+        if (a64_faulted(c, r->code->rows, r->code->rows_end, r->m->base, UC_PC(uc), (const uint64_t *)UC_X(uc), (const void *)UC_V(uc))) return;
 }
 static __thread uint64_t t_av[2];
 static __attribute__((noreturn)) void a64_fault_av(cpu_t *c) {
@@ -473,9 +472,9 @@ static struct sigaction g_prev[32];
 /* The native frames of a crash as offsets in the app, for atos and the build's symbols. Only write() and a Mach read,
    which cannot fault. */
 static void report_frames(const ucontext_t *uc) {
-    uint64_t base = (uint64_t)(uintptr_t)&_mh_execute_header, fp = uc->uc_mcontext->__ss.__fp; char b[80]; int n;
-    n = snprintf(b, sizeof b, "w64: crash in app+%#llx, called from:", uc->uc_mcontext->__ss.__pc - base); write(2, b, (size_t)n);
-    uint64_t lr = uc->uc_mcontext->__ss.__lr & 0x7fffffffffull; n = snprintf(b, sizeof b, " (%#llx)", lr - base); write(2, b, (size_t)n);
+    uint64_t base = (uint64_t)(uintptr_t)&_mh_execute_header, fp = UC_FP(uc); char b[80]; int n;
+    n = snprintf(b, sizeof b, "w64: crash in app+%#llx, called from:", UC_PC(uc) - base); write(2, b, (size_t)n);
+    uint64_t lr = UC_LR(uc) & 0x7fffffffffull; n = snprintf(b, sizeof b, " (%#llx)", lr - base); write(2, b, (size_t)n);
     for (int i = 0; i < 40; i++) {
         uint64_t f[2]; vm_size_t got = 0;
         if (!fp || (fp & 7) || vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof f, (vm_address_t)f, &got) != KERN_SUCCESS || got != sizeof f) break;
@@ -485,7 +484,7 @@ static void report_frames(const ucontext_t *uc) {
     }
     write(2, "\n", 1);
 }
-#if TARGET_OS_IOS
+#if TARGET_OS_IOS || defined(DAISY_NOT_MAC)
 /* The other ways a program ends at once: abort, a trap, an illegal instruction. iOS keeps its own report where a player
    does not find it. */
 static void on_stop(int s, siginfo_t *si, void *uc) {
@@ -496,13 +495,13 @@ static void on_stop(int s, siginfo_t *si, void *uc) {
 }
 #endif
 static void on_fault(int s, siginfo_t *si, void *uc_) {
-    ucontext_t *uc = uc_; uint64_t pc = uc->uc_mcontext->__ss.__pc;
+    ucontext_t *uc = uc_; uint64_t pc = UC_PC(uc);
     if (a64_entry_fault(si, uc)) return;   /* a jump to the program's code from ours (w64/a64entry.h) */
     if (t_cpu && t_lv && in_lifted(pc)) {
         /* ESR's WnR bit (ISS bit 6) says a write; Windows' first parameter is 0 for a read, 1 for a write */
-        t_av[0] = (uc->uc_mcontext->__es.__esr >> 6) & 1; t_av[1] = (uint64_t)(uintptr_t)si->si_addr;
+        t_av[0] = (UC_ESR(uc) >> 6) & 1; t_av[1] = (uint64_t)(uintptr_t)si->si_addr;
         fault_state(t_cpu, uc);
-        uc->uc_mcontext->__ss.__x[0] = (uint64_t)(uintptr_t)t_cpu; uc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)a64_fault_av;
+        UC_X(uc)[0] = (uint64_t)(uintptr_t)t_cpu; UC_PC(uc) = (uint64_t)(uintptr_t)a64_fault_av;
         return;
     }
     /* a fault inside this handler (SA_NODEFER lets it re-enter) ends the program with what is known, never a loop:
@@ -523,7 +522,7 @@ void w64_seh_thread(void) { stack_t ss = {malloc(65536), 65536, 0}; sigaltstack(
 void w64_seh_init(void) {
     struct sigaction a = {0}; a.sa_sigaction = on_fault; a.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER; sigemptyset(&a.sa_mask);
     int s[] = {SIGSEGV, SIGBUS}; for (int i = 0; i < 2; i++) sigaction(s[i], &a, &g_prev[s[i]]);
-#if TARGET_OS_IOS
+#if TARGET_OS_IOS || defined(DAISY_NOT_MAC)
     a.sa_sigaction = on_stop; a.sa_flags = SA_SIGINFO | SA_ONSTACK;
     int e[] = {SIGABRT, SIGILL, SIGTRAP, SIGSYS, SIGFPE}; for (int i = 0; i < 5; i++) sigaction(e[i], &a, &g_prev[e[i]]);
 #endif

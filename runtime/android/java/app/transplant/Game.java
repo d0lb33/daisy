@@ -61,7 +61,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback {
         screen = new Picture(this); all.addView(screen, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER)); screen.getHolder().addCallback(this);
         controls = new Controls(this); all.addView(controls, new FrameLayout.LayoutParams(-1, -1)); screen.requestFocus();
         String extra = getIntent().getStringExtra("switches");             /* adb shell am start --es switches "PE2_...=1" */
-        start(root.getPath(), "PE2_TOUCH_INPUT=" + about("touch") + (extra == null ? "" : " " + extra));
+        start(root.getPath(), "PE2_TOUCH_INPUT=" + about("touch") + " W64_SHADERS=" + getPackageCodePath() + (extra == null ? "" : " " + extra));
     }
     @Override public void surfaceCreated(SurfaceHolder h) { window(h.getSurface()); }
     @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) { }
@@ -110,10 +110,11 @@ public final class Game extends Activity implements SurfaceHolder.Callback {
 
     /** The game's picture, as large as fits, and the mouse over it. */
     static final class Picture extends SurfaceView {
-        int w = 4, h = 3;
-        Picture(Game g) { super(g); setFocusable(true); setFocusableInTouchMode(true); setPointerIcon(PointerIcon.getSystemIcon(g, PointerIcon.TYPE_NULL)); }
+        int w = 4, h = 3; final boolean fills;       /* a 64-bit program's screen takes the shape of this view, a 32-bit one's gives it */
+        Picture(Game g) { super(g); fills = g.about("fills").equals("1"); setFocusable(true); setFocusableInTouchMode(true); setPointerIcon(PointerIcon.getSystemIcon(g, PointerIcon.TYPE_NULL)); }
         void size(int nw, int nh) { w = nw; h = nh; requestLayout(); }
         @Override protected void onMeasure(int ws, int hs) {
+            if (fills) { setMeasuredDimension(MeasureSpec.getSize(ws), MeasureSpec.getSize(hs)); return; }
             int W = MeasureSpec.getSize(ws), H = MeasureSpec.getSize(hs); boolean wide = (long) W * h > (long) H * w;
             setMeasuredDimension(wide ? (int) ((long) H * w / h) : W, wide ? H : (int) ((long) W * h / w));
         }
