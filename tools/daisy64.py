@@ -238,6 +238,11 @@ if UNITY:   # the bridge to the Mac runtime and the scripts' thunks, made from t
     print('unity:', (_r.stdout.strip().splitlines() or ['?'])[-1], flush=True)
 if ARCH == 'arm64':
     shutil.copy(H + '/runtime/arm64/x86cpu.h', B + '/src/w64/x86cpu.h')
+    # a64glue.c includes the optional wait-loop helper relative to w64/.
+    spin = H + '/runtime/arm64/spin.h'
+    if os.path.isfile(spin):
+        os.makedirs(B + '/src/runtime/arm64', exist_ok=True)
+        shutil.copy(spin, B + '/src/runtime/arm64/spin.h')
     for _x in ('seh.s',): os.remove(B + '/src/w64/' + _x)   # x86-64 assembly; w64/a64glue.c does its work
 else:
     os.remove(B + '/src/w64/a64glue.c')
