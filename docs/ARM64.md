@@ -99,6 +99,7 @@ across a loop. `DAISY_A64_ORDER`, read by the lifter, chooses how guest loads an
 | policy | loads | stores | what is left out |
 |---|---|---|---|
 | `tso` (default) | acquire (`ldapr`) | release (`stlr`) | nothing: this is x86's order |
+| `vector` (iOS builds) | acquire, plain for SSE and AVX data | release, plain for SSE and AVX data | an instruction that only moves or computes floating point or vector data (`movd` and `movq` count as integers) |
 | `nostack` | acquire, plain for the stack | release, plain for the stack | an instruction whose only memory accesses go through esp/rsp (and push, pop, call, ret) |
 | `none` | plain | plain | everything: the weak order of before, for single-threaded programs and for measuring the cost |
 
@@ -113,11 +114,22 @@ a release fence before the instruction and an acquire fence after it. Locked ins
 already and are left alone. Not ordered by any policy: memory the runtime's native code touches (it uses its own
 synchronisation).
 
+`vector` is for the inner loops of sound, lighting and physics, where fences cost more than the arithmetic. Data written
+with SSE and then published by an ordinary integer store, and read behind an ordinary integer load of it, keeps its
+order. Two cases do not: a flag that is itself written or read with a vector instruction, and a reader that checks an
+integer counter again *after* it read vector data (a seqlock). A game that shows damaged data now and then on a phone
+should be tried with `DAISY_A64_ORDER=tso`, which `tools/build_ios.py` and `tools/rebuild_ios64.py` honour.
+
 `nostack` is cheaper and almost always right, but not always: a thread that waits on a flag in its own stack frame,
 set through a pointer by another thread, and then reads the data published with it, reads both through rsp, and
 neither is ordered (the litmus test MPSTACK). rbp-based accesses are always ordered (with frame-pointer omission rbp
 is a general register). `tools/build.py` keeps a lifted 32-bit module while it is newer than its sources and does not
 record the policy, so a change of policy needs a fresh output folder (or the module objects removed).
+
+**Loops.** A block is a C function that loads the guest registers on entry and stores them on exit. For a loop of
+several blocks that calls nothing, the function of its first block holds the whole loop (`Lifter.regions`), so the
+registers stay in locals from one round to the next. The other blocks keep functions of their own for whoever enters
+the loop in the middle. `DAISY_A64_LOOPS=0` turns this off; `tests/ios/test_loops64.py` compares both forms.
 
 `tests/arm64/litmus.c` (built by `build.sh` into `<out>/litmus`, run by `litmus.sh`) checks the order with two
 threads and plain `mov`s, many rounds: message passing (also with 16-byte SSE data), load buffering, 2+2W and a

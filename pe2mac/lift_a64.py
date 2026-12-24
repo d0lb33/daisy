@@ -113,6 +113,32 @@ class MemPart:
         self.size, self.mem = size, _Disp(op.mem, off)
 
 
+def cycles(edges):
+    """the sets of nodes that can reach themselves, of {node: the nodes it leads to} (Tarjan's strongly connected
+    components, without recursion); an edge to a node that is not a key is ignored"""
+    out, index, low, stack, on = [], {}, {}, [], set()
+    for root in sorted(edges):
+        if root in index: continue
+        work = [(root, iter(sorted(edges[root])))]
+        index[root] = low[root] = len(index); stack.append(root); on.add(root)
+        while work:
+            b, todo = work[-1]
+            for t in todo:
+                if t not in edges: continue
+                if t not in index:
+                    index[t] = low[t] = len(index); stack.append(t); on.add(t)
+                    work.append((t, iter(sorted(edges[t])))); break
+                if t in on: low[b] = min(low[b], index[t])
+            else:
+                work.pop()
+                if work: low[work[-1][0]] = min(low[work[-1][0]], low[b])
+                if low[b] != index[b]: continue
+                loop = set()
+                while b not in loop: loop.add(stack[-1]); on.discard(stack.pop())
+                if len(loop) > 1 or b in edges[b]: out.append(loop)
+    return out
+
+
 class Lifter:
     def __init__(self, rw, bits=32):
         self.rw, self.pe, self.bits = rw, rw.pe, bits
@@ -131,6 +157,8 @@ class Lifter:
         self.rests = False
         self.waiting = {}
         self.bstart = None
+        self.loops = {}                  # loops written as one function, by header; see regions()
+        self.inside = ()                 # the blocks of the one being written
         self.W = bits // 8                               # stack slot and pointer size
         self.T = 'uint32_t' if bits == 32 else 'uint64_t'   # a register value
         self.A = self.T                                  # an address
@@ -170,9 +198,10 @@ class Lifter:
         self.precise = bits == 64 and os.environ.get('DAISY_A64_PRECISE', '1') != '0'
         # DAISY_A64_UNALIGNED=0: no misaligned fallback for locked instructions (only for checking that it is needed)
         # memory order (docs/ARM64.md 2): DAISY_A64_ORDER=tso (the default) makes every guest load acquire and every
-        # store release, which is x86's order; nostack leaves accesses addressed only by the stack pointer plain (and
+        # store release, which is x86's order; vector (what tools/build_ios.py uses) does so for integer accesses and leaves
+        # SSE and AVX data plain, still behind the integer store that publishes it; nostack leaves accesses addressed only by the stack pointer plain (and
         # push/pop/call/ret); none is the weak arm64 order of before (single-threaded programs, measuring the cost)
-        self.order = os.environ.get('DAISY_A64_ORDER', 'tso')
+        self.order = os.environ.get('DAISY_A64_ORDER') or ORDER_DEFAULT
         if self.order not in ORDER_POLICIES:
             raise SystemExit(f'DAISY_A64_ORDER={self.order}: one of {", ".join(ORDER_POLICIES)}')
         self.unaligned = os.environ.get('DAISY_A64_UNALIGNED', '1') != '0'
@@ -257,28 +286,50 @@ class Lifter:
         """{block: loop} of the loops that only wait for another thread: every block of them only reads memory, and no
         round leaves the next one anything but what it read. Nothing such a loop does can end it"""
         info = {b: w for b in self.blocks for w in [self.wait_block(b)] if w}
-        out, index, low, stack, on = {}, {}, {}, [], set()
-        for root in sorted(info):                       # Tarjan's strongly connected components, without recursion
-            if root in index: continue
-            work = [(root, iter(sorted(info[root][0])))]
-            index[root] = low[root] = len(index); stack.append(root); on.add(root)
-            while work:
-                b, todo = work[-1]
-                for t in todo:
-                    if t not in info: continue
-                    if t not in index:
-                        index[t] = low[t] = len(index); stack.append(t); on.add(t)
-                        work.append((t, iter(sorted(info[t][0])))); break
-                    if t in on: low[b] = min(low[b], index[t])
-                else:
-                    work.pop()
-                    if work: low[work[-1][0]] = min(low[work[-1][0]], low[b])
-                    if low[b] != index[b]: continue
-                    loop = set()
-                    while b not in loop: loop.add(stack[-1]); on.discard(stack.pop())
-                    if len(loop) == 1 and b not in info[b][0]: continue
-                    if set().union(*(info[x][1] for x in loop)) & set().union(*(info[x][2] for x in loop)): continue
-                    out.update({x: b for x in loop})
+        out = {}
+        for loop in cycles({b: w[0] for b, w in info.items()}):
+            if set().union(*(info[x][1] for x in loop)) & set().union(*(info[x][2] for x in loop)): continue
+            out.update({x: min(loop) for x in loop})
+        return out
+
+    REGION_BLOCKS, REGION_INSNS = 48, 500
+
+    def next_blocks(self, start):
+        """(the blocks a block goes on to by a direct branch or by falling through, its length in instructions)"""
+        ins, base, r, n = self.rw.insns, self.pe.base, start, 0
+        while True:
+            i = ins[r]; nxt = r + i.size; m = flow_mn(i.mnemonic); n += 1
+            if self.flow(i):
+                o, out = i.operands, []
+                if m in ('call', 'ret') or m in UNSUPPORTED: return (), n
+                if len(o) == 1 and o[0].type == X.X86_OP_IMM: out.append(o[0].imm - base)
+                if m != 'jmp': out.append(nxt)
+                return tuple(t for t in out if t in self.blocks), n
+            if nxt in self.blocks: return (nxt,), n
+            if nxt not in ins: return (), n
+            r = nxt
+
+    def regions(self):
+        """{header: its loop's blocks, the header first}: loops of several blocks that call nothing. The function of the
+        header holds the whole loop, so its registers stay in locals from one round to the next; as blocks of their own
+        each step of the loop stored and reloaded all of them. The other blocks keep their own functions too, for
+        whoever enters the loop in the middle. A loop too large for one function is taken apart at its header, which
+        leaves the loops inside it. DAISY_A64_LOOPS=0 leaves all this out"""
+        if os.environ.get('DAISY_A64_LOOPS', '1') == '0': return {}
+        flow = {b: self.next_blocks(b) for b in self.blocks if b not in self.waiting}
+        into = defaultdict(set)
+        for b, (to, _) in flow.items():
+            for t in to: into[t].add(b)
+        out, todo = {}, [c for c in cycles({b: f[0] for b, f in flow.items()}) if len(c) > 1]
+        while todo:
+            loop = todo.pop()
+            entered = [b for b in loop if into[b] - loop]
+            head = min(entered or loop)
+            if len(loop) <= self.REGION_BLOCKS and sum(flow[b][1] for b in loop) <= self.REGION_INSNS:
+                out[head] = [head] + sorted(loop - {head})
+            else:
+                rest = loop - {head}
+                todo += [c for c in cycles({b: [t for t in flow[b][0] if t in rest] for b in rest}) if len(c) > 1]
         return out
 
     def B(self, rva):
@@ -428,6 +479,9 @@ class Lifter:
             if self.safepoints:
                 return [f'{self.POLL} {{ {self.SYNC} c->eip = {self.gaddr(rva)}; a64_safepoint(c); {self.RELOAD} }}', 'goto a64top;']
             return ['goto a64top;']
+        if rva in self.inside:
+            back = self.safepoints and rva <= self.bstart
+            return ([f'{self.POLL} {{ {self.SYNC} c->eip = {self.gaddr(rva)}; a64_safepoint(c); {self.RELOAD} }}'] if back else []) + [f'goto a64b{rva:x};']
         if rva in self.blocks:
             sp = [f'{self.POLL} {{ c->eip = {self.gaddr(rva)}; a64_safepoint(c); }}'] if self.safepoints and self.bstart is not None and rva <= self.bstart else []
             return [self.SYNC] + sp + [f'MUSTTAIL return {self.B(rva)}(c);']
@@ -599,11 +653,19 @@ class Lifter:
         return all(op.mem.base in sp and not op.mem.index and not op.mem.segment
                    for op in i.operands if op.type == X.X86_OP_MEM)
 
+    def vector_data(self, i):
+        """an instruction that only moves or computes floating point or vector data: a vector register and memory, no
+        general register written or stored. movd and movq carry integers and pointers and count as integer accesses"""
+        if flow_mn(i.mnemonic).lstrip('v') in ('movd', 'movq') or i.mnemonic in IMPLICIT_MEM or i.mnemonic.split()[-1] in STRING_OPS:
+            return False
+        regs = [self.reg(op.reg) for op in i.operands if op.type == X.X86_OP_REG]
+        return bool(regs) and all(n[:3] in ('xmm', 'ymm') for n in regs)
+
     def ordered(self, i, lines, ends):
         """the instruction's guest loads and stores in the order policy's form (the ordered helpers end in o, see
         x86cpu.h). Accesses through a raw pointer (string fast paths, x87 80-bit, 32-byte vectors, gathers) get a
         release fence before and an acquire fence after; locked instructions are already sequentially consistent."""
-        if self.order == 'none' or (self.order == 'nostack' and self.stack_only(i)):
+        if self.order == 'none' or (self.order == 'nostack' and self.stack_only(i)) or (self.order == 'vector' and self.vector_data(i)):
             return lines
         out = []
         for ln in lines:
@@ -1746,6 +1808,7 @@ class Lifter:
         self.blocks = self.leaders()
         order = sorted(self.blocks)
         self.waiting = self.waits() if self.rests else {}
+        self.loops = self.regions()
         os.makedirs(outdir, exist_ok=True)
         gen = '/* generated by pe2mac/lift_a64.py - do not edit */\n'
         g64 = '#define GUEST64 1\n' if self.bits == 64 else ''
@@ -1785,7 +1848,7 @@ class Lifter:
                         '    {0, 0}\n')
                 f.write(f'}};\nconst a64_mod64 {prefix}_mod = {{{pe.base:#x}ull, {len(order)}u, {int(self.vexmiss > 0)}u, map, {len(sigs)}u, sig}};\n')
         files.append(os.path.join(outdir, f'{prefix}_map.c'))
-        self.stats = dict(blocks=len(order), instructions=len(ins), shards=len(files) - 1, waits=len(set(self.waiting.values())))
+        self.stats = dict(blocks=len(order), instructions=len(ins), shards=len(files) - 1, waits=len(set(self.waiting.values())), loops=len(self.loops))
         return files
 
     # ---------- argument kinds (64-bit): what a native caller of a program function needs to know
@@ -1955,30 +2018,49 @@ class Lifter:
             if nxt in self.blocks or nxt not in ins: return False
             r = nxt
 
+    def reach(self, start):
+        """the instructions of a block"""
+        ins, r = self.rw.insns, start
+        while True:
+            i = ins[r]; yield i
+            r += i.size
+            if self.flow(i) or r in self.blocks or r not in ins: return
+
     def block(self, start):
-        ins = self.rw.insns
         # the SSE registers live in locals for the block, like the general registers: in cpu_t every vector
         # operation went through memory (a store and a reload between each step of a 64-bit integer op in SSE)
-        xr = self.xmm_regs(start)
-        self.xloc, xw = (xr[0], xr[1]) if xr else ((), set())
+        parts = self.loops.get(start, [start])
+        xr = [self.xmm_regs(b) for b in parts]
+        self.xloc, xw = (set().union(*(x[0] for x in xr)), set().union(*(x[1] for x in xr))) if all(xr) else ((), set())
         xload = ' '.join(f'xmm_t a64x{x[3:]} = c->x[{x[3:]}];' for x in sorted(self.xloc))
         xsync = ' '.join(f'c->x[{x[3:]}] = a64x{x[3:]};' for x in sorted(xw))
         self.SYNC, self.RELOAD = self.SYNC0 + (' ' + xsync if xsync else ''), self.RELOAD0 + (' ' + ' '.join(f'a64x{x[3:]} = c->x[{x[3:]}];' for x in sorted(self.xloc)) if self.xloc else '')
         out = [f'void {self.B(start)}(cpu_t *restrict c) {{', '    ' + self.LOAD + (' ' + xload if xload else '')]
-        rva = start
-        dirty = set()
-        self.top = start if self.loops_to(start) else None
-        self.bstart = start
-        if self.top is not None:
-            out.append('    a64top: __attribute__((unused));')
-            if self.precise:
+        if len(parts) > 1:
+            # at the start of each part everything the loop writes counts as unsynced: cpu_t holds what the last round stored
+            wrote = set().union(*(self.written(i) for b in parts for i in self.reach(b))) if self.precise else set()
+            self.inside = set(parts)
+            for b in parts:
+                self.bstart = b
+                out += [f'    a64b{b:x}: __attribute__((unused)); {{'] + self.straight(b, set(wrote)) + ['    }']
+            self.inside = ()
+        else:
+            dirty = set()
+            self.top = start if self.loops_to(start) else None
+            self.bstart = start
+            if self.top is not None:
+                out.append('    a64top: __attribute__((unused));')
                 # coming round again, cpu_t holds the previous iteration's registers only where they were synced:
                 # everything the block writes counts as unsynced at its start
-                r = start
-                while True:
-                    i = ins[r]; dirty |= self.written(i); nxt = r + i.size
-                    if self.flow(i) or nxt in self.blocks or nxt not in ins: break
-                    r = nxt
+                if self.precise: dirty = set().union(*(self.written(i) for i in self.reach(start)))
+            out += self.straight(start, dirty)
+        out.append('}\n')
+        self.SYNC, self.RELOAD, self.xloc, self.top = self.SYNC0, self.RELOAD0, (), None
+        return '\n'.join(out) + '\n'
+
+    def straight(self, rva, dirty):
+        """the instructions of one block, up to and with the branch that ends it"""
+        ins, out = self.rw.insns, []
         while True:
             i = ins[rva]
             out.append(f'    /* {i.address:08x} {i.mnemonic} {i.op_str} */')
@@ -2002,15 +2084,11 @@ class Lifter:
                 lines, ends = stop, True
             out += ['    ' + ln for ln in lines]
             if ends:
-                break
+                return out
             nxt = rva + i.size
             if nxt in self.blocks or nxt not in ins:
-                out += ['    ' + ln for ln in self.goto(nxt)]
-                break
+                return out + ['    ' + ln for ln in self.goto(nxt)]
             rva = nxt
-        out.append('}\n')
-        self.SYNC, self.RELOAD, self.xloc, self.top = self.SYNC0, self.RELOAD0, (), None
-        return '\n'.join(out) + '\n'
 
     # ---------- AVX, AVX2, FMA ----------
     # A VEX instruction is its SSE twin given a separate first source (vaddps d, a, b is d = a; addps d, b) and, at 256
@@ -2716,7 +2794,8 @@ ATOMIC_RMW = {'add', 'sub', 'and', 'or', 'xor', 'adc', 'sbb', 'inc', 'dec', 'neg
               'xchg', 'cmpxchg', 'cmpxchg8b'}
 # memory order (Lifter.ordered): the policies, the guest access helpers that have an ordered form (name + "o"), and
 # instructions that touch memory capstone may not list as an operand
-ORDER_POLICIES = ('tso', 'nostack', 'none')
+ORDER_POLICIES = ('tso', 'vector', 'nostack', 'none')
+ORDER_DEFAULT = 'tso'
 # precise mode (Lifter.kept): the guest load helpers, and their kept forms ("k", "ok" for the ordered ones). The empty
 # asm takes the loaded value as an input, so the load must happen even when nothing else reads the value; unlike a
 # volatile access it leaves the load free to be scheduled and merged with others that are used. The vector form goes

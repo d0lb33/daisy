@@ -190,7 +190,7 @@ A draw sets only the state that differs from what its encoder already has, and s
 
 To expand coverage, run the relevant scene on the Mac, rebuild the library and build the app again. Keep game data, recipes, Metal libraries, provisioning files and exported apps outside version control.
 
-The optional `--asset-catalog /path/to/Assets.xcassets` flag adds an asset catalog with an AppIcon set. Use `--device-family universal` to target both iPhone and iPad. Test physical memory limits, performance and input latency on hardware.
+The optional `--asset-catalog /path/to/Assets.xcassets` flag adds an asset catalog with an AppIcon set. Use `--device-family universal` to target both iPhone and iPad. Translated code needs an A12 or newer: every iPhone that runs iOS 18 has one, and the A10 iPads (6th and 7th generation) are not supported. Test physical memory limits, performance and input latency on hardware.
 
 ### Performance HUD and logs
 

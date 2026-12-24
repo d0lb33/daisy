@@ -3243,6 +3243,8 @@ def lift_classes():
 
         RESUME_AFTER = ('div', 'idiv', 'int3', 'ud2')
 
+        def regions(self): return {}   # a resume table is per block
+
         def block(self, start):
             """the shared lifter's block, plus a resume table: rt_sigreturn may send the program back to any
             instruction that can fault (retry the access) or the one after it (skip it), and to a division. On

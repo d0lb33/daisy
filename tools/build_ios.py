@@ -185,6 +185,15 @@ def _ios_env(dev_dir):
     return env
 
 
+# Translated code is mostly ordered loads and atomics. The default iOS processor is older than the cheap forms of both
+# (ldapr and the one-instruction atomics) and got ldar and retry loops; every iPhone that runs iOS 18 is an A12 or newer.
+# An iPad with an A10 (6th and 7th generation) runs iPadOS 18 too, and cannot run code made for the A12: not supported.
+GUEST_CPU = ["-mcpu=apple-a12"]
+# Sound, lighting and vector data without the fences that keep every access in x86's order (docs/ARM64.md, Memory
+# order). DAISY_A64_ORDER=tso brings them back, for a game that turns out to need them. Workers inherit it.
+os.environ.setdefault("DAISY_A64_ORDER", "vector")
+
+
 def _ios_cc(sdk, min_ios):
     name, path = sdk
     triple = f"arm64-apple-ios{min_ios}" + ("-simulator" if name == "iphonesimulator" else "")
@@ -224,7 +233,7 @@ def _compile_shard32(job):
     obj = c[:-2] + ".ios.o"
     k = subprocess.run(
         _ios_cc(sdk, min_ios) + [
-            "-O2", "-w", "-fno-strict-aliasing",
+            *GUEST_CPU, "-O2", "-w", "-fno-strict-aliasing",
             "-I", os.path.join(HERE, "runtime", "arm64"),
             "-I", os.path.join(HERE, "runtime"),
             "-I", d, "-c", c, "-o", obj,
@@ -710,7 +719,7 @@ def _compile_obj64(job):
     cmd = [
         "xcrun", "--sdk", sdk_name, "clang",
         "-target", target_triple, "-isysroot", sdk_path,
-        "-w", "-c", src, "-o", obj,
+        "-w", "-c", src, "-o", obj, *GUEST_CPU,
     ] + extra_flags
     r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     return src, r.returncode, r.stderr
