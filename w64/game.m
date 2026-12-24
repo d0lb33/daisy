@@ -45,9 +45,21 @@ static H uint32_t c_rel(com *c) { int r = __sync_sub_and_fetch(&c->ref, 1); retu
 static H uint32_t c_qi(com *c, const uint32_t *i, void **o) { if (!o) return 0x80004003u; *o = c; c_add(c); return 0; }
 static com *mk(void **vt, size_t n) { com *c = calloc(1, n); c->vt = vt; c->ref = 1; return c; }
 #define UNK F(c_qi), F(c_add), F(c_rel)
-typedef struct { com c; com ren, clk, vol, svol; AudioQueueRef q; uint32_t al, rate, ch, frames, per; uint8_t *ring; uint32_t rd, fill; uint64_t played; void *ev; int run, shared_ev; pthread_mutex_t m; float v; int32_t mute; int held; uint8_t *tmp; int bits, silence; int cap; com capc; } acl;
+typedef struct { com c; com ren, clk, vol, svol; AudioQueueRef q; uint32_t al, rate, ch, frames, per; uint8_t *ring; uint32_t rd, fill; uint64_t played; void *ev; int run, shared_ev; pthread_mutex_t m; float v; int32_t mute; int held; uint8_t *tmp; int bits, silence; int cap; com capc;
+    int trace;
+    uint32_t pulls, short_pulls, peak_fill;
+    uint64_t missing, last_pull, max_gap;
+} acl;
 #define OF(p, f) ((acl *)((char *)(p) - __builtin_offsetof(acl, f)))
 static void wcb(void *u, AudioQueueRef q, AudioQueueBufferRef b) { acl *a = u; w64_thread_attach(); pthread_mutex_lock(&a->m); uint32_t want = a->per, got = a->run ? (a->fill < want ? a->fill : want) : 0; uint8_t *d = b->mAudioData;
+    /* Count only while running. Leave logging to the producer thread. */
+    if (a->trace && a->run) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (a->last_pull && now - a->last_pull > a->max_gap) a->max_gap = now - a->last_pull;
+        a->last_pull = now;
+        a->pulls++;
+        if (got < want) { a->short_pulls++; a->missing += want - got; }
+    }
     for (uint32_t k = 0; k < got;) { uint32_t n = got - k, e = a->frames - a->rd; if (n > e) n = e; memcpy(d + k * a->al, a->ring + a->rd * a->al, n * a->al); a->rd = (a->rd + n) % a->frames; k += n; }
     memset(d + got * a->al, a->bits == 8 ? 0x80 : 0, (want - got) * a->al); a->fill -= got; a->played += got; pthread_mutex_unlock(&a->m); b->mAudioDataByteSize = want * a->al; AudioQueueEnqueueBuffer(q, b, 0, NULL); if (a->run) sig(a->ev); }
 /* a filled capture buffer: its frames are appended to the ring; when the program has not read for a while the oldest
@@ -72,6 +84,8 @@ static H uint32_t ac_init(acl *a, uint32_t mode, uint32_t fl, int64_t dur, int64
     if (a->cap) {   /* capture: Core Audio fills queue buffers of one period; each lands in the ring the program reads */
         if (AudioQueueNewInput(&d, icb, a, NULL, NULL, 0, &a->q)) return 0x88890008u; fprintf(stderr, "wasapi: sound in %u Hz, %u channels, %d bits\n", rate, a->ch, a->bits);
         for (int i = 0; i < 3; i++) { AudioQueueBufferRef b; AudioQueueAllocateBuffer(a->q, a->per * a->al, &b); AudioQueueEnqueueBuffer(a->q, b, 0, NULL); } return 0; }
+    a->trace = getenv("W64_AUDIO_STATS") && atoi(getenv("W64_AUDIO_STATS"));
+    if (a->trace) fprintf(stderr, "wasapi: period=%u capacity=%u mode=%u flags=%x\n", a->per, n, mode, fl);
     if (AudioQueueNewOutput(&d, wcb, a, NULL, NULL, 0, &a->q)) return 0x88890008u; fprintf(stderr, "wasapi: sound out %u Hz, %u channels, %d bits\n", rate, a->ch, a->bits);
     for (int i = 0; i < 3; i++) { AudioQueueBufferRef b; AudioQueueAllocateBuffer(a->q, a->per * a->al, &b); memset(b->mAudioData, a->bits == 8 ? 0x80 : 0, b->mAudioDataByteSize = a->per * a->al); AudioQueueEnqueueBuffer(a->q, b, 0, NULL); } return 0; }
 static H uint32_t ac_size(acl *a, uint32_t *n) { SND("ac_size"); *n = a->frames; return a->q ? 0 : 0x88890001u; }
@@ -93,7 +107,18 @@ static H uint32_t ac_cur(acl *a, void **f, uint32_t *p) { SND("ac_cur"); *f = mi
 static H uint32_t ac_ishared(acl *a, uint32_t fl, uint32_t p, const uint8_t *w, void *g) { SND("ac_ishared"); uint32_t r; memcpy(&r, w + 4, 4); return ac_init(a, 0, fl, (int64_t)p * 3 * 10000000 / r, 0, w, g); }
 static H uint32_t ar_get(com *c, uint32_t n, void **o) { SND("ar_get"); acl *a = OF(c, ren); pthread_mutex_lock(&a->m); int bad = n > a->frames - a->fill; pthread_mutex_unlock(&a->m); if (bad) { *o = 0; return 0x88890006u; } *o = a->tmp; a->held = n; return 0; }
 static H uint32_t ar_rel(com *c, uint32_t n, uint32_t fl) { SND("ar_rel"); acl *a = OF(c, ren); if (fl & 2) memset(a->tmp, a->bits == 8 ? 0x80 : 0, n * a->al); if (a->mute || a->v < .999f) { uint32_t k = n * a->ch; float v = a->mute ? 0 : a->v; if (a->bits == 32) for (uint32_t i = 0; i < k; i++) ((float *)a->tmp)[i] *= v; else if (a->bits == 16) for (uint32_t i = 0; i < k; i++) ((int16_t *)a->tmp)[i] *= v; }
-    pthread_mutex_lock(&a->m); uint32_t wr = (a->rd + a->fill) % a->frames; for (uint32_t k = 0; k < n;) { uint32_t m = n - k, e = a->frames - wr; if (m > e) m = e; memcpy(a->ring + wr * a->al, a->tmp + k * a->al, m * a->al); wr = (wr + m) % a->frames; k += m; } a->fill += n; pthread_mutex_unlock(&a->m); return 0; }
+    pthread_mutex_lock(&a->m); uint32_t wr = (a->rd + a->fill) % a->frames; for (uint32_t k = 0; k < n;) { uint32_t m = n - k, e = a->frames - wr; if (m > e) m = e; memcpy(a->ring + wr * a->al, a->tmp + k * a->al, m * a->al); wr = (wr + m) % a->frames; k += m; } a->fill += n;
+    if (a->trace && a->fill > a->peak_fill) a->peak_fill = a->fill;
+    if (a->trace && a->pulls >= 500) {
+        uint32_t pulls = a->pulls, short_pulls = a->short_pulls, peak = a->peak_fill;
+        uint64_t missing = a->missing, gap = a->max_gap;
+        a->pulls = a->short_pulls = a->peak_fill = 0;
+        a->missing = a->max_gap = 0;
+        pthread_mutex_unlock(&a->m);
+        fprintf(stderr, "wasapi: %u pulls, %u underruns, %.1f ms missing, peak=%u frames, longest callback gap=%.1f ms\n",
+                pulls, short_pulls, 1000.0 * missing / a->rate, peak, gap / 1e6);
+    } else pthread_mutex_unlock(&a->m);
+    return 0; }
 static H uint32_t ck_freq(com *c, uint64_t *f) { SND("ck_freq"); *f = OF(c, clk)->rate; return 0; }
 static H uint32_t ck_pos(com *c, uint64_t *p, uint64_t *q) { SND("ck_pos"); *p = OF(c, clk)->played; if (q) *q = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 100; return 0; }
 static H uint32_t ck_ch(com *c, uint32_t *o) { SND("ck_ch"); *o = 0; return 0; }
