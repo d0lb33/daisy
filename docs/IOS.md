@@ -1,6 +1,6 @@
-# DAISY for iOS / iPadOS
+# Transplant on iPhone and iPad
 
-This fork extends [DAISY](https://github.com/nullmoth/daisy) with an iOS / iPadOS platform backend (`ios/` + iOS-ported `w64/`) and unified build tool (`tools/build_ios.py`) for converting legally owned **32-bit and 64-bit Windows games and programs** into native `arm64` iPadOS / iOS Xcode projects—**with no JIT required**.
+Transplant extends [DAISY](https://github.com/nullmoth/daisy) with an iOS / iPadOS platform backend (`ios/` + iOS-ported `w64/`) and unified build tool (`tools/build_ios.py`) for converting legally owned **32-bit and 64-bit Windows games and programs** into native `arm64` iPadOS / iOS Xcode projects—**with no JIT required**.
 
 ## How It Works
 
@@ -13,7 +13,7 @@ This fork extends [DAISY](https://github.com/nullmoth/daisy) with an iOS / iPadO
    - `ios/gdi_uikit.m` provides 8/16/24/32-bpp `CreateDIBSection`/`BitBlt`/`StretchBlt` software surfaces presented via `CADisplayLink`.
    - Upstream `runtime/ddraw.m`, `runtime/d3d9_*.m`, `runtime/dsound.c`, `runtime/xaudio32.c`, and `runtime/winmm_mmio.c` link directly on iOS.
 6. **Steam Ownership Verification + Offline Keychain Play (`ios/steam_ios.m`, `tools/steam_ios_helper.py`):**
-   - Because iOS/iPadOS has no desktop Steam client, this fork stores Mac-verified Steam ownership in the device-only iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) so legally owned single-player games can launch offline without tethering to a Mac.
+   - Because iOS/iPadOS has no desktop Steam client, Transplant stores Mac-verified Steam ownership in the device-only iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) so legally owned single-player games can launch offline without tethering to a Mac.
    - **Build-time Mac provisioning (`--provision-steam`):** Verifies ownership via the Mac’s live Steam client (`BIsSubscribedApp` + `GetAppOwner == GetSteamID`), embeds `SteamProfile.plist`, and persists it into the iOS Keychain on first launch.
    - **Live Wi-Fi verification (`--prepare-wifi` / `--wifi`):** TLS-pinned LAN HTTPS helper with Bearer auth that verifies live ownership once and persists the offline profile into Keychain.
 
@@ -39,7 +39,30 @@ For a Steam game that requires Steam at launch, add `--provision-steam` to verif
 
 The build tool's own checks run without Xcode: `python3 -m unittest discover -s tests/ios -v`.
 
-Then open `build/MyGame/MyGame.xcodeproj` in Xcode, pick your Development Team and connected iPad, and click **Run**.
+### Signing and running on a device
+
+A physical iPhone or iPad requires **Developer Mode** enabled (**Settings → Privacy & Security → Developer Mode**) and a signed, provisioned app. Sign in with your Apple Account in **Xcode → Settings**, open `build/MyGame/MyGame.xcodeproj`, and select your team under **Signing & Capabilities** with automatic signing enabled. Select your device and press **⌘R** to build, sign, install, and run. *(Free Apple Accounts work for development signing but require re-signing every 7 days; a paid Apple Developer account signs for 1 year.)*
+
+#### Signing from Terminal
+
+With your Apple Account configured in Xcode and your device paired, use `xcodebuild` to build and sign from Terminal. If Terminal is using the standalone Command Line Tools, select your Xcode installation under **Xcode → Settings → Locations → Command Line Tools**. Run `xcodebuild -project build/MyGame/MyGame.xcodeproj -scheme MyGame -showdestinations` to find the device ID. Replace `YOUR_TEAM_ID` with your Xcode development team ID and `YOUR_DEVICE_ID` with the matching destination ID.
+
+```sh
+xcodebuild -project build/MyGame/MyGame.xcodeproj -scheme MyGame \
+  -destination 'id=YOUR_DEVICE_ID' \
+  DEVELOPMENT_TEAM=YOUR_TEAM_ID \
+  -allowProvisioningUpdates -allowProvisioningDeviceRegistration build
+```
+
+Use **⌘R** in Xcode to install and run the app. For future builds, pass `--team-id YOUR_TEAM_ID` to the generator to save the team in the project.
+
+### Demos and probes without a game
+
+If you want to test the AOT memory layout, PE loader, and GUI/touch/storage pipeline without supplying your own game files, three self-authored test apps are checked in:
+
+- **32-bit loader probe (`DaisyProbe`):** [Build and run `DaisyProbe`](../tests/ipados/README.md#build-and-run) on a paired iPad to verify the 4 GB guest window, 32-bit PE loader, and Win32 import calls using a bundled 3 KB fixture.
+- **64-bit VA & signal probe (`DaisyProbe64`):** [Build and run `DaisyProbe64`](../tests/ipados64/README.md#build--run) in Xcode on **iPad Simulator** (no signing required) or a physical **iPad** (for real iPadOS virtual-address measurements). It surveys fixed 64-bit VA bases (`5 GiB`–`1024 GiB`), runs a lifted 2 KB `PE32+` fixture with `a64thunks` and `a64_cb()`, and tests `SIGSEGV`/`SIGBUS` PC redirection on demand.
+- **64-bit GUI tap-counter demo (`Counter64`):** Convert the bundled 6 KB self-authored 64-bit Windows GUI program ([`tests/ipados64/demo/`](../tests/ipados64/demo/README.md)) directly through Quick Start (`python3 tools/build_ios.py tests/ipados64/demo/data build/Counter64 counter64.exe --auto --name Counter64 --sdk both`) to test window creation, GDI/CoreText rendering, touch tap counting, and persistent `counter.txt` save/restore across relaunches on iPad Simulator or a physical iPad.
 
 ## 64-bit Windows (`PE32+` / `w64`) on iPadOS & iPad Simulator
 
@@ -116,7 +139,7 @@ There is no Steam client on iOS and no provisioning for 64-bit programs yet. `w6
 ## Scope & License
 
 - **32-bit Windows (`x86` → `arm64`):** Supported end-to-end via `pe2mac/lift_a64.py`, `ios/`, and `tools/build_ios.py` (including Keychain-backed `--provision-steam` and `--prepare-wifi`).
-- **64-bit Windows (`PE32+` / `w64` → `arm64`):** Supported end-to-end in `tools/build_ios.py` (`--sdk iphoneos | iphonesimulator | both`) via `pe2mac/lift_a64.py`, `tools/a64thunks.py`, iOS-ported `w64/`, and `ios/AppHost64.m` (D3D9/D3D11/D3D12, GDI/GDI+, WASAPI/WinMM, XInput). Desktop OpenGL (WGL) and 64-bit Steam provisioning are not supported yet, and the module addresses have not been confirmed on a physical device.
+- **64-bit Windows (`PE32+` / `w64` → `arm64`):** Supported end-to-end in `tools/build_ios.py` (`--sdk iphoneos | iphonesimulator | both`) via `pe2mac/lift_a64.py`, `tools/a64thunks.py`, iOS-ported `w64/`, and `ios/AppHost64.m` (D3D9/D3D11/D3D12, GDI/GDI+, WASAPI/WinMM, XInput). Desktop OpenGL (WGL) and 64-bit Steam provisioning are not supported yet. A Unity game runs on an iPhone at the default module addresses ([results](../games/README.md)).
 - **License:** Inherited from upstream DAISY (**PolyForm Noncommercial 1.0.0**). Personal/non-commercial use only; never redistribute game assets or bypass copy protection/DRM.
 
 ### Keeping game files out of the app

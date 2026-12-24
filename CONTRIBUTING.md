@@ -1,7 +1,7 @@
 # Contributing to DAISY
 
 Thanks for helping. This page covers what DAISY will and won't do, where to start reading, how to check a change,
-and the house style. Building from source and the layout of the tree are in the [README](README.md#building-daisy-from-source).
+and the house style. Building from source and the layout of the tree are in the [DAISY guide](docs/DAISY.md#building-daisy-from-source).
 
 ## The one rule
 

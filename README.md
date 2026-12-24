@@ -1,253 +1,156 @@
-# Daisy for iPadOS / iOS
+<div align="center">
 
-An experimental community fork based on the amazing work of [NullMoth's Daisy](https://github.com/nullmoth/daisy) for running **32-bit and 64-bit Windows** games and programs natively on iPadOS (the primary target of the iOS platform).
+# Transplant
 
-Daisy runs supported Windows programs on iOS and iPadOS **without Wine or a CPU emulator**. It translates x86 / x86-64 machine code to native Arm64 ahead of time on a Mac and supplies the Windows APIs the translated program uses. Xcode packages it as an app that runs locally on the device without JIT or a tethered debugger.
+**Windows games as native apps on iPhone, iPad and Mac.**
 
-The project grew out of getting classic 32-bit Windows games running on iPadOS 26 with touch controls, sound, local saves, and cutscenes—and now factors those lessons into a reusable iOS/iPadOS platform layer (`ios/` + iOS-ported `w64/`) and a unified automated builder (`tools/build_ios.py`) that auto-detects both **32-bit (`PE32`)** and **64-bit (`PE32+`)** Windows executables.
+No emulator. No virtual machine. No Wine. No JIT.
 
-## Highlights & Specialties
+![Platforms: iOS, iPadOS and macOS](https://img.shields.io/badge/platforms-iOS%20%7C%20iPadOS%20%7C%20macOS-0a84ff) ![DirectX 8, 9, 11 and 12](https://img.shields.io/badge/DirectX-8%20%7C%209%20%7C%2011%20%7C%2012-107c10) ![Windows programs: 32-bit and 64-bit](https://img.shields.io/badge/Windows-32--bit%20%7C%2064--bit-5e5ce6) [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial-8e8e93)](LICENSE)
 
-- **No-JIT AOT Arm64 runtime on iPadOS (32-bit & 64-bit):**
-  - **32-bit (`runtime/` + `ios/`):** Maps Daisy's 4 GB guest window and shared runtime-image alias using public `vm_allocate` / `vm_remap` APIs (`runtime/arm64/glue.c`), with 16 KiB Apple Silicon page-safe freeing (`runtime/lowheap.c`, `runtime/k32_core.c`).
-  - **64-bit (`w64/` + `ios/AppHost64.m`):** Lifts `PE32+` x86-64 executables and DLLs via `pe2mac/lift_a64.py`, generates iOS Arm64 thunks across every `w64/` runtime module (47 files after the merge with upstream 1.3) (`tools/a64thunks.py`), and maps fixed 64-bit image bases via `vm_allocate(VM_FLAGS_FIXED)` (`w64/a64glue.c`).
-- **Keychain-backed Steam verification for offline play (Specialty, 32-bit):** Because iOS has no desktop Steam client, this fork introduces a Mac-verified, Keychain-persisted Steam workflow (`ios/steam_ios.m`, `tools/steam_ios_helper.py`):
-  - **Build-time Mac provisioning (`--provision-steam`):** Verifies ownership of your legally owned Steam copy once against your Mac's live Steam client (`BIsSubscribedApp` + `GetAppOwner == GetSteamID`), embeds the verified profile at build time, and stores it in the device-only iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) on first launch so the iPad app runs completely offline afterward.
-  - **Live TLS-pinned Wi-Fi verification (`--prepare-wifi` / `--wifi`):** Alternatively pairs the iPad over LAN HTTPS (pinned self-signed cert + Bearer token) to verify live sign-in with your Mac's Steam client once, then caches the verified offline profile into Keychain.
-- **Native iOS/iPadOS UIKit, Metal & Audio backends:**
-  - **32-bit (`ios/` + `runtime/`):** `CAMetalLayer`-backed UIKit host (`ios/user32_uikit.m`, `ios/AppHost.m`) with touch, trackpad/mouse hover, two-finger right-click, hardware keyboards, DirectInput, GDI (`ios/gdi_uikit.m`), DirectDraw (`runtime/ddraw.m`), Metal Direct3D 9 (`runtime/d3d9_*.m`), Core Audio DirectSound / XAudio2 / WinMM RIFF, and `AVPlayer` MCI cutscenes (`ios/movies_uikit.m`).
-  - **64-bit (`w64/` + `ios/AppHost64.m`):** UIKit windowing, touch/hover/scroll/keyboard input, `UIPasteboard` clipboard, and `UIAlertController` dialogs in `w64/user32.m`, Metal **Direct3D 9 / 11 / 12** (`w64/d9glue.m`, `w64/d3d11.m`, `w64/d3d12.h`), CoreGraphics GDI / ImageIO GDI+ / CoreText fonts (`w64/draw.h`, `w64/font.m`), AudioToolbox WASAPI & WinMM (`w64/game.m`, `w64/sys.m`), and `GameController` XInput. *(Desktop OpenGL / WGL is stubbed on iOS.)*
-  - Cached case-insensitive `win2host()` lookup (`runtime/support.c`) for iOS's case-sensitive APFS, plus a writable copy of the bundled game files in `Application Support` (`ios/seed_data.m`): files are cloned rather than duplicated, refreshed when the app is updated, and any file the game has written (saves, settings) is kept and stays in device backups.
-- **Unified one-command Xcode project generator (`tools/build_ios.py`):** Auto-detects 32-bit (`PE32`) vs. 64-bit (`PE32+`), lifts `.exe`/`.dll` modules via `lift_a64.py`, cross-compiles the static guest archive, optionally provisions Steam (32-bit) or targets iPad Simulator (`--sdk both` / `--sdk iphonesimulator` for 64-bit), and emits a self-contained `.xcodeproj` with a shared scheme in pure Python.
+[Games](#games) · [How it works](#how-it-works) · [Get started](#get-started) · [Transplant and DAISY](#transplant-and-daisy) · [Documentation](#documentation)
 
-## Quick Start
+</div>
 
-### 1. Convert a 32-bit or 64-bit Windows program for iPadOS
+---
 
-```sh
-# 32-bit or 64-bit is auto-detected from the executable header:
-python3 tools/build_ios.py /path/to/game build/MyGame MyGame.exe --auto \
-  --name MyGame \
-  --bundle-id local.daisy.MyGame
+Transplant takes a Windows game you own, translates its machine code to ARM64 on your Mac, and builds an app that runs directly on an iPhone, iPad or Mac. Direct3D becomes Metal, DirectSound and XAudio2 become Core Audio, and XInput becomes a touch controller or the gamepad you pair.
+
+It is a fork of [NullMoth's DAISY](https://github.com/nullmoth/daisy), focused on one thing: getting Windows games running well on Apple devices, above all on iPhone and iPad.
+
+## Games
+
+<table>
+  <tr>
+    <td align="center" width="33%"><a href="games/README.md"><img src="https://cdn.cloudflare.steamstatic.com/steam/apps/110800/library_600x900.jpg" height="300" alt="L.A. Noire cover"></a></td>
+    <td align="center" width="33%"><a href="games/README.md"><img src="https://cdn.cloudflare.steamstatic.com/steam/apps/1480560/library_600x900.jpg" height="300" alt="Lawn Mowing Simulator cover"></a></td>
+    <td align="center" width="33%"><a href="games/README.md#the-simpsons-hit--run"><img src="https://upload.wikimedia.org/wikipedia/en/5/5f/The_Simpsons_Hit_and_Run_cover.png" height="300" alt="The Simpsons: Hit &amp; Run cover"></a></td>
+  </tr>
+  <tr>
+    <td align="center"><b>L.A. Noire</b><br>32-bit · DirectX 9</td>
+    <td align="center"><b>Lawn Mowing Simulator</b><br>64-bit · Unity · DirectX 11</td>
+    <td align="center"><b>The Simpsons: Hit &amp; Run</b><br>32-bit · DirectX 8</td>
+  </tr>
+  <tr>
+    <td align="center"><b>Plays on iPhone</b><br>28 to 30 fps in busy streets<br>(the game stops at 30)</td>
+    <td align="center"><b>Plays on iPhone</b><br>53 to 60 fps at 720p<br>30 fps at 1080p</td>
+    <td align="center"><b>Plays on iPhone</b><br>60 fps at 800×600<br>with brief dips to 51</td>
+  </tr>
+</table>
+
+iPhone results are from an A20 Pro. The [games page](games/README.md) has each game's build settings, what was tested and what doesn't work yet. Got another game running? [Add it](games/README.md#add-or-update-a-game).
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["Windows game<br>.exe and .dll"] --> B["Translate on a Mac<br>x86 to ARM64"]
+    B --> C["Link with Transplant's<br>Windows runtime"]
+    C --> D["Native app<br>iPhone, iPad, Mac"]
+    E["Game files<br>zip or folder"] -. "imported once" .-> D
 ```
 
-- For a **32-bit Steam game** that requires Steam at launch, add `--provision-steam` to verify ownership with Steam running and signed in on your Mac (or `--prepare-wifi` for live verification over Wi-Fi). Without either, Steam calls fail straight away: the build tool warns, and when the game stops the app shows why. Pass `--steam-appid 0` for a Steam game that runs without Steam.
-- For **32-bit or 64-bit** simulator builds use `--sdk iphonesimulator --build`. Use `--sdk both --build` to compile separate native products for device and simulator. PE32 creates two projects under the SDK names. PE32+ creates a single project.
-- Add `--ipa /absolute/path/MyGame.ipa` to a device build to export a verified unsigned ZIP64-capable archive, a SHA-256 checksum and matching debug symbols. Requires Python 3.11+ and Xcode.
-- See [supported games and test results](games/README.md) for L.A. Noire and Lawn Mowing Simulator on iPhone, plus The Simpsons: Hit & Run on the iPhone Duo simulator.
-- [Install asset mods on iPhone and iPad](docs/IOS-MODS.md) from Files or the game’s `Documents/Mods` folder. Switch profiles or resolve file conflicts in Settings → Manage Mods. Works with slim and bundled ports.
-- For a 32-bit game that predates XInput, try [DirectInput gamepad mode](docs/IOS.md#touch-controller) with `--touch-input dinput`. Hit & Run also uses the [Direct3D 8 to 9 bridge](docs/WINDOWS-GAME-PORTING.md#direct3d-8-on-pe32).
-- Follow the [Windows game porting guide](docs/WINDOWS-GAME-PORTING.md) for Mac sandbox testing, reusable build options, D3D9 shader recipes, simulator testing, device signing and crash reports. Copy the [port record](docs/PORT-RECORD.md) for each title.
-- The example generates an iPad app. Add `--device-family universal` to include iPhone support.
-- The build lifts and compiles in parallel: one job per CPU core, but at most one per 2 GB of memory, since lifting a big program takes that much. To choose the number yourself, set `DAISY_JOBS`, for example `DAISY_JOBS=4 python3 tools/build_ios.py …`.
-- If you change the build tool itself, run its unit tests. They need neither Xcode nor game files:
+1. **Translate.** Every instruction is translated ahead of time, on the Mac. Nothing is translated while you play, which is why it needs neither JIT nor a debugger on iOS.
+2. **Replace Windows.** Transplant supplies its own versions of the Windows functions the game calls: windows, files, threads, graphics, sound and input.
+3. **Package.** You get an Xcode project, or an unsigned IPA to sign yourself.
+4. **Import once.** The app can leave the game's files out. You import them on first launch, and later builds are only the program itself: about 130 MB instead of 14 GB for L.A. Noire.
 
-  ```sh
-  python3 -m unittest discover -s tests/ios -v
-  ```
+## What's supported
 
-A physical iPhone or iPad requires **Developer Mode** enabled (**Settings → Privacy & Security → Developer Mode**) and a signed, provisioned app. Sign in with your Apple Account in **Xcode → Settings**, open `build/MyGame/MyGame.xcodeproj`, and select your team under **Signing & Capabilities** with automatic signing enabled. Select your device and press **⌘R** to build, sign, install, and run. *(Free Apple Accounts work for development signing but require re-signing every 7 days; a paid Apple Developer account signs for 1 year.)*
+| DirectX | Programs | Status |
+|---|---|---|
+| **DirectX&nbsp;8** | 32-bit | Through a [d3d8to9](https://github.com/crosire/d3d8to9) bridge you supply ([guide](docs/WINDOWS-GAME-PORTING.md#direct3d-8-on-pe32)). Tested with Hit & Run on iPhone |
+| **DirectX&nbsp;9** | 32-bit and 64-bit | Tested with L.A. Noire (32-bit) on iPhone |
+| **DirectX&nbsp;11** | 64-bit | Tested with Lawn Mowing Simulator on iPhone |
+| **DirectX&nbsp;12** | 64-bit | Included for Mac and iOS. No DirectX 12 game has been tested on a device yet |
 
-#### Optional command-line signing
+DirectX 10 is not supported yet.
 
-With your Apple Account configured in Xcode and your device paired, use `xcodebuild` to build and sign from Terminal. If Terminal is using the standalone Command Line Tools, select your Xcode installation under **Xcode → Settings → Locations → Command Line Tools**. Run `xcodebuild -project build/MyGame/MyGame.xcodeproj -scheme MyGame -showdestinations` to find the device ID. Replace `YOUR_TEAM_ID` with your Xcode development team ID and `YOUR_DEVICE_ID` with the matching destination ID.
+**On iPhone and iPad**
+
+- **Touch controls** that act as an Xbox controller, support for paired gamepads, taps as mouse clicks, and a keyboard with Ctrl, Shift and Esc
+- **Frame rate** held even at 30, 40 or 60, and **resolution** that follows the graphics chip
+- **Performance display** with frame times, processor, graphics, memory and heat, plus a log that says what is holding a game back
+- **Asset mods** with profiles and load order ([guide](docs/IOS-MODS.md))
+- **Saves** that survive app updates with the same bundle ID and signing team
+
+**What won't work**
+
+- Kernel anti-cheat (EasyAntiCheat, BattlEye, Vanguard)
+- Encrypted or packed programs (Denuvo, SecuROM, SteamStub)
+- Programs that write their own machine code while they run
+- Desktop OpenGL in 64-bit games on iOS
+
+## Get started
+
+**You need**
+
+- An Apple silicon Mac with Xcode and the [DAISY app](https://github.com/nullmoth/daisy/releases/latest), whose Python the tools use
+- An iPhone or iPad with iOS 18 and an A14 or M1 chip or newer
+- A Windows copy of a game you own, installed to a folder
+- A way to sign apps, such as Xcode with your Apple Account
+
+**Build a 32-bit game**
 
 ```sh
-xcodebuild -project build/MyGame/MyGame.xcodeproj -scheme MyGame \
-  -destination 'id=YOUR_DEVICE_ID' \
-  DEVELOPMENT_TEAM=YOUR_TEAM_ID \
-  -allowProvisioningUpdates -allowProvisioningDeviceRegistration build
+git clone https://github.com/d0lb33/transplant.git
+cd transplant
+py=/Applications/DAISY.app/Contents/Resources/py/arm64/bin/python3
+
+"$py" -I -B tools/build_ios.py "/path/to/game" work/Project Game.exe --auto \
+  --name MyGame --device-family universal --external-data \
+  --sdk iphoneos --game-zip work/MyGame-files.zip --ipa work/MyGame.ipa
 ```
 
-Use **⌘R** in Xcode to install and run the app. For future builds, pass `--team-id YOUR_TEAM_ID` to the generator to save the team in the project. See [docs/IOS.md](docs/IOS.md) for full options (Wi-Fi pairing, cutscenes, device families, and headless `xcodebuild` checks).
+Sign and install `MyGame.ipa`, copy the zip to the device, and choose it when the app first opens. For later builds leave out `--game-zip`; the app keeps the files it has.
 
-### 2. Try the zero-setup demos & probes (`DaisyProbe`, `DaisyProbe64`, & `Counter64`)
+**Then**
 
-If you want to test the AOT memory layout, PE loader, and GUI/touch/storage pipeline without supplying your own game files, three self-authored test apps are checked in:
+- For a game in the list above, use its [tested settings](games/README.md#build-one) instead of these.
+- For anything else, follow the [porting guide](docs/WINDOWS-GAME-PORTING.md). It starts on the Mac, where problems are quicker to find.
+- 64-bit Unity games need their [shaders converted first](docs/IOS.md#direct3d-11-shaders).
+- To run a game on the Mac only, drop its folder on the [DAISY app](docs/DAISY.md). To use Transplant's own Mac changes, see [this section](docs/WINDOWS-GAME-PORTING.md#when-the-mac-needs-transplants-fixes) of the porting guide.
 
-- **32-bit loader probe (`DaisyProbe`):** [Build and run `DaisyProbe`](tests/ipados/README.md#build-and-run) on a paired iPad to verify the 4 GB guest window, 32-bit PE loader, and Win32 import calls using a bundled 3 KB fixture.
-- **64-bit VA & signal probe (`DaisyProbe64`):** [Build and run `DaisyProbe64`](tests/ipados64/README.md#build--run) in Xcode on **iPad Simulator** (no signing required) or a physical **iPad** (for real iPadOS virtual-address measurements). It surveys fixed 64-bit VA bases (`5 GiB`–`1024 GiB`), runs a lifted 2 KB `PE32+` fixture with `a64thunks` and `a64_cb()`, and tests `SIGSEGV`/`SIGBUS` PC redirection on demand.
-- **64-bit GUI tap-counter demo (`Counter64`):** Convert the bundled 6 KB self-authored 64-bit Windows GUI program ([`tests/ipados64/demo/`](tests/ipados64/demo/README.md)) directly through Quick Start (`python3 tools/build_ios.py tests/ipados64/demo/data build/Counter64 counter64.exe --auto --name Counter64 --sdk both`) to test window creation, GDI/CoreText rendering, touch tap counting, and persistent `counter.txt` save/restore across relaunches on iPad Simulator or a physical iPad.
+## Transplant and DAISY
 
-## Support & Verification Status
+DAISY is a broad project: it turns Windows, Linux, Java and old Mac software into Mac apps. Transplant goes deep on one part of that and takes it to iOS.
 
-| Target | What Works Today | Verified So Far |
-| --- | --- | --- |
-| **32-bit Windows (`x86` → Arm64)** | Full `ios/` UIKit/Metal/audio/Steam backend and `tools/build_ios.py` Xcode generator | `DaisyProbe`, `lowheap_pages.c`, and the original single-game architecture verified on physical iPad hardware; generalized `ios/` backend + `tools/build_ios.py` verified via `xcodebuild -sdk iphoneos` |
-| **64-bit Windows (`PE32+` / `w64` → Arm64)** | Full iOS-ported `w64/` runtime (UIKit `user32.m`, Metal D3D9/D3D11/D3D12, GDI/GDI+, CoreText, WASAPI/WinMM, XInput) + `ios/AppHost64.m` + `tools/build_ios.py` 64-bit mode (`--sdk iphoneos \| iphonesimulator \| both`). Desktop OpenGL (WGL) and 64-bit Steam provisioning are not supported yet. | All 47 thunked `w64/` files (upstream 1.3 sync) + `Counter64` & `DaisyProbe64` verified with `xcodebuild` for both `iphoneos` and `iphonesimulator` (plus macOS arm64 regression); `Counter64` launched in iPad Simulator; on-device physical iPad interaction & VA-ceiling testing is still pending |
+| | DAISY | Transplant |
+|---|---|---|
+| **Goal** | Software from other systems, as Mac apps | Windows games, playable on iPhone, iPad and Mac |
+| **Runs on** | macOS | iOS, iPadOS and macOS |
+| **You get** | A Mac app from a drag and drop | An Xcode project or IPA, made with command-line tools |
+| **Main concern** | Covering many kinds of programs | Frame rate, heat, memory and touch on a phone |
 
-> This is an independent non-commercial fork and is not affiliated with NullMoth Systems.
+**What Transplant adds**
 
-<details>
-<summary>Upstream Daisy documentation for macOS</summary>
+- **An iOS and iPadOS platform:** app hosts, touch input, Metal output, sound, file import, mods, settings and crash reports.
+- **A faster ARM64 engine.** The game's registers stay in the processor's registers, and its calls become real calls. In similar scenes on an iPhone, L.A. Noire's busy streets went from 12–25 to 28–30 fps, and Lawn Mowing Simulator from about 28 to 53–60 fps at 720p. [How it works](docs/ARM64.md).
+- **Repeatable ports.** One command builds a game from a short settings file, and a change to the runtime can rebuild a 64-bit game without translating it again.
 
-DAISY turns Windows programs, Linux programs, Java programs and old 32-bit Mac apps into real Mac apps. It doesn't
-run them in a virtual machine or an emulator. It rewrites the program's code once, ahead of time, on your Mac, and
-links it with its own Mac versions of the pieces the program expects (windows, Direct3D, sound, files, threads). What
-comes out is an ordinary app in your Applications folder.
+The translator, the Windows runtime and the Mac app come from DAISY, up to version 1.3. Names in the code still say DAISY so changes can move between the two. For Linux, Java, .NET, audio plug-ins or old Mac apps, use [DAISY](https://github.com/nullmoth/daisy).
 
-Download the latest version from [Releases](https://github.com/nullmoth/daisy/releases/latest).
+## Documentation
 
-## Installing
-
-1. Download `DAISY.zip` and unzip it.
-2. Drag DAISY into Applications.
-3. Open it. The first time, macOS will refuse because DAISY isn't signed with an Apple Developer ID. Go to System
-   Settings → Privacy & Security, scroll down to the note about DAISY, and click Open Anyway. You only have to do this
-   once. Apps DAISY makes for you open normally.
-4. If macOS asks to install the command line developer tools, say yes. DAISY uses Apple's compiler to build each app.
-
-You need macOS 13 or later. DAISY builds for the Mac you convert on: an Apple silicon Mac gets a native Apple silicon
-app, an Intel Mac gets an Intel app, and audio plug-ins follow the same rule. To pick yourself, start the conversion
-with `DAISY_ARCH=x86_64`, `arm64`, or `universal` (one app that runs natively on both).
-
-## Using it
-
-Drop something on the DAISY window:
-
-- a game or program folder
-- a `.zip`, a disk image (`.dmg`), or a Windows installer
-- a single `.exe`
-- a Linux program or package: an AppImage, a `.deb`, `.rpm` or `.tar` package, a Flatpak (`.flatpak` or
-  `.flatpakref`), or a folder
-- a Java program (`.jar`)
-- an audio plug-in (Windows `.dll` or `.vst3`, an old Mac `.vst`, a Linux `.so`), a folder of them, or a zip of them
-
-DAISY unpacks it, finds the main program, and converts it. Small programs take under a minute; a big game can take
-several minutes the first time. Converting the same 32-bit game again later (after a DAISY update, say) is much faster,
-because only what changed gets rebuilt.
-
-When it's done, the app shows up in Applications with the program's own icon. The game's files are kept in
-`~/Library/Application Support/DAISY/Games`.
-
-### Steam games
-
-Steam for Mac only offers the Mac version of a game, so get the Windows version's folder another way: copy it from a
-PC, or download it with Valve's `steamcmd` using `+@sSteamCmdForcePlatformType windows`. Then drop that folder on DAISY.
-Heads up: `steamcmd` shares its sign-in with Steam for Mac, so using it signs Steam for Mac out. Sign back in afterwards.
-
-A converted Steam game talks to the real Steam for Mac, so you need Steam installed, you need to be signed in, and you
-need to own the game. The first time DAISY converts a Steam game, it downloads the Steam interface tables it needs from
-Valve's public Proton repository. If Steam isn't running when you start the game, DAISY starts it.
-
-### Audio plug-ins
-
-Windows VST 2 plug-ins (32-bit or 64-bit), Windows VST 3 plug-ins, old 32-bit Mac VST 2 plug-ins and Linux VST 2
-plug-ins are each installed in `~/Library/Audio/Plug-Ins` as a VST 3, a VST 2, an Audio Unit and a CLAP plug-in, with
-their own editor windows. They work in Logic and any other host.
-
-## What works
-
-- 64-bit Windows games and programs: Direct3D 9, 11 and 12, DirectSound, XAudio2, XInput controllers, Win32 windows and
-  controls
-- 32-bit Windows games and programs: Direct3D 9, DirectDraw, OpenGL, DirectSound, XAudio2, full Windows menus, dialogs
-  and toolbars
-- .NET programs, compiled ahead of time into the app (WinForms programs; WPF programs only in part so far)
-- Unity games: IL2CPP games, and Mono games from Unity 2020.2 on (on Intel Macs from Unity 2017.1 on). Their C# code
-  is compiled ahead of time when you convert
-- XNA and MonoGame games
-- Linux programs for x86-64, 32-bit x86 and arm64, with their libraries, using SDL, OpenGL, Vulkan or X11 windows and
-  Linux sound (programs for RISC-V, POWER, MIPS and 32-bit ARM are on their way)
-- Java programs, including games using LWJGL
-- 32-bit Mac apps that current macOS won't open: SDL games, Cocoa apps and Carbon apps
-- Steam games whose only protection is Steam itself
-
-## What doesn't
-
-- Games with kernel anti-cheat (EasyAntiCheat, BattlEye, Vanguard and the like). There's no Mac side for their kernel
-  part to talk to. DAISY spots these and says so instead of converting them.
-- Games whose program is encrypted by DRM (Denuvo, SecuROM, StarForce and the like), and games protected by Steam's
-  own wrapper (SteamStub). DAISY says so.
-- Programs packed with something other than UPX (MPRESS, ASPack, Themida and the like). DAISY names the packer and
-  stops. An unpacked copy of the program converts.
-- Unity games from Unity 5 to 2018 that use the old Mono runtime, and 32-bit Unity Mono games: coming. Until then
-  DAISY says so instead of converting them. (Old Unity games built with IL2CPP work.)
-- Programs that make machine code while they run, with an engine DAISY doesn't know (some emulators, browsers built
-  into a program, script engines with their own compiler). DAISY names the engine instead of crashing later.
-
-Programs that use LuaJIT (LÖVE games, Luanti and others) run their Lua with LuaJIT's interpreter, built for the Mac,
-because its compiler makes code while running. They work, but heavy Lua code runs slower than on Windows. Programs
-that embed Chromium (CEF) get the Mac's own Chromium of the same version.
-
-## Tips
-
-- Shaders are recorded while a game runs. If a game stutters the first time it shows a new effect, convert it again
-  after you've played for a while. The recorded shaders then get built in ahead of time, which also fills in a few
-  effects (like water in some Direct3D 11 games) that otherwise show up late.
-- A game takes the mouse while it's in front. Press Command-Tab, or hold Command, to get the pointer back. Click in the
-  game to go back to it.
-- To keep a full-screen 32-bit game in a window, start it from Terminal with `PE2_WINDOWED=1`, for example
-  `PE2_WINDOWED=1 open -a "My Game"`.
-
-## When something goes wrong
-
-Every converted app writes a log to `~/Library/Logs/DAISY/<app name>.log`. The last few lines usually say what stopped
-it. If a program needs a Windows function DAISY doesn't have yet, the log names it near the top.
-
-To send us the logs, click **Something went wrong? Send logs to NullMoth** at the bottom of the DAISY window. It sends
-DAISY's own logs and nothing else: the last conversion, the build logs and the converted app's log.
-
-For Steam problems, start the game from Terminal with `DAISY_STEAM_TRACE=1` set, and every call it makes to Steam goes
-into the log.
-
-## Building DAISY from source
-
-You need macOS 13 or later with Xcode or the command line developer tools (`xcode-select --install`). To run the tools
-straight from the repository you also need Python 3.12 or later with the `capstone` module
-(`python3 -m pip install capstone`).
-
-The finished app is self-contained, so `app/build_app.sh` also packs in five things that are too big to check in, or
-aren't ours to. It finds each one through an environment variable:
-
-| Variable | What it points at |
+| Page | What it covers |
 |---|---|
-| `DAISY_BUNDLE` | Standalone Python 3.12 builds for x86_64 and arm64 (`inst/cpython-3.12.*-macos-<cpu>-none`), capstone wheels for both (`wheels/`), and a universal `7z` |
-| `DAISY_SC` | The shader tools: `bin/conv12` and the other converters, the DirectX shader compiler, and Apple's Metal shader converter library (`lib/`) |
-| `DAISY_SYS` | Microsoft's redistributable Visual C++ runtime DLLs (`vcruntime140.dll`, `msvcp140.dll` and the rest), x64 |
-| `DAISY_SYS32` | The same DLLs for x86, from Microsoft's x86 redistributable |
-| `DAISY_NET` | `bin/netfix` and `bin/DAISY.Compat.dll`, built from `net/` with the .NET SDK (`net/build.sh`) |
+| [Games](games/README.md) | Settings and test results for each game |
+| [Porting guide](docs/WINDOWS-GAME-PORTING.md) | From a Windows install to a signed app, step by step |
+| [iPhone and iPad](docs/IOS.md) | Build options, signing, Steam, touch controls, settings and logs |
+| [Mods](docs/IOS-MODS.md) | Installing and making asset mods |
+| [ARM64 engine](docs/ARM64.md) | How the translation works and how it is tested |
+| [Unity](docs/UNITY.md) | How Unity games are handled |
+| [DAISY for macOS](docs/DAISY.md) | The Mac app and the other converters |
+| [Contributing](CONTRIBUTING.md) | Where to start and how to check a change |
 
-Then:
+## Credits
 
-```sh
-git clone https://github.com/nullmoth/daisy.git
-cd daisy
-DAISY_BUNDLE=/path/to/py DAISY_SC=/path/to/sc DAISY_SYS=/path/to/sys DAISY_SYS32=/path/to/sys32 DAISY_NET=/path/to/net \
-  bash app/build_app.sh ./build
-```
+- [NullMoth](https://github.com/nullmoth/daisy) created DAISY, the translator and Windows runtime that make this possible.
+- [orisson003](https://github.com/orisson003/daisy) wrote the first iPadOS port, which Transplant's iOS platform grew from.
+- [Everyone who has contributed](https://github.com/d0lb33/transplant/graphs/contributors) to either project.
 
-The app ends up at `build/DAISY.app`.
+## License and legal
 
-While you're working on DAISY you don't need to build the app to convert something. The converter runs from the
-repository:
+Transplant has the same license as DAISY, [PolyForm Noncommercial 1.0.0](LICENSE): free for any noncommercial use.
 
-```sh
-# a 32-bit Windows program: rewrite it and link it with the 32-bit runtime
-python3 tools/build.py <game folder> <output folder> <program.exe> --auto
-```
-
-Rewritten modules stay cached in the output folder. Run the same command again after changing the runtime, and only
-the runtime gets recompiled and the program relinked. `tools/daisy64.py` does the same job for 64-bit programs, and
-`app/convert.sh` shows exactly how the app calls both.
-
-## How the source is laid out
-
-- `pe2mac/` reads Windows (PE) and 32-bit Mac (Mach-O) programs and rewrites their machine code ahead of time
-- `runtime/` is the Mac side of every Windows function a 32-bit program calls (windows, GDI, Direct3D, sound, files,
-  threads, Steam)
-- `w64/` is the same for 64-bit programs
-- `linux/` is the Mac side of a Linux program (its system calls, threads, signals, and its windows, sound and graphics
-  libraries); `tools/elf2mac.py` reads and rewrites Linux programs and packages
-- `net/` and `tools/daisynet.py` compile .NET programs ahead of time; `tools/unity*.py` and `tools/unity_aot.sh` do
-  Unity's C# code; `tools/java2mac.py` does Java
-- `m32/` is the runtime for old 32-bit Mac apps (SDL, Cocoa, Carbon), plus the VST 3, VST 2, Audio Unit and CLAP
-  plug-in shims
-- `app/` is the DAISY app and `convert.sh`, the script it runs for each conversion
-- `tools/` holds the build tools and the generators for the API tables; `tests/` holds small test programs
-- `docs/` holds the design note for each route; [CONTRIBUTING.md](CONTRIBUTING.md) says where to start
-
-</details>
-
-## License
-
-PolyForm Noncommercial 1.0.0. See [LICENSE](LICENSE).
+No game files are included. Use games you own, and don't share the apps you build, because they contain the game's code. Transplant is an independent project, not affiliated with NullMoth, Apple, Microsoft or any game publisher. Game names and cover art belong to their owners and are shown only to identify the games.

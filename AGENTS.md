@@ -1,6 +1,8 @@
-# Working on the DAISY iOS and iPadOS fork
+# Working on Transplant
 
 ## Goal
+
+Transplant is a fork of DAISY that brings Windows games to iOS, iPadOS and macOS. Call the project Transplant in prose. DAISY is the upstream project and its translator. Keep `DAISY_*` variables, file names and log prefixes as they are, so changes can move between the two.
 
 Make it practical to take a legally owned Windows game from a working Mac baseline to a playable, diagnosable native ARM64 iPhone or iPad app. DAISY translates PE32 and PE32+ guest code ahead of time. Keep the device path independent of Wine, a VM, CPU JIT and a tethered debugger.
 
@@ -10,7 +12,7 @@ A successful port should be reproducible from a clean checkout, a private game d
 
 - Read [the porting guide](docs/WINDOWS-GAME-PORTING.md) for intake, sandboxed Mac testing, conversion, signing and troubleshooting. Copy [the port record](docs/PORT-RECORD.md) into the private workspace for each title.
 - Read [the platform notes](docs/IOS.md) for architecture, supported APIs, ownership verification, touch controls and logs.
-- Check `git status -sb` and `git remote -v`. The destination for this integration is `d0lb33/daisy`, branch `main`. In the original workspace `fork` points there, `origin` points to nullmoth and `ipad` points to orisson003. Verify the destination before publishing. Keep upstream contributions separate and only submit them when requested.
+- Check `git status -sb` and `git remote -v`. The destination for this integration is `d0lb33/transplant`, branch `main`. In the original workspace `fork` points there, `origin` points to nullmoth and `ipad` points to orisson003. Verify the destination before publishing. Keep upstream contributions separate and only submit them when requested.
 - Keep this file authoritative. `CLAUDE.md` is a relative symlink to `AGENTS.md`.
 
 ## Where to change behavior
@@ -54,4 +56,6 @@ The SDK smoke test builds both PE formats for both SDKs, checks the device archi
 
 ## Current performance question
 
-The reference game runs on a physical phone and holds 30 fps in quiet scenes. Busy outdoor scenes fall to 20-25 fps. There the GPU has time to spare. The render thread waits in a loop for the main thread, and the processor's speed drops as the phone warms. The runtime now rests threads that wait in such loops, and logs where every busy thread is. Hardware results for that build are still missing. Read the next device log with `tools/perf_report.py` and its build's symbols, compare **Rest Waiting Threads** on and off over the same scene, then follow the functions that take the most time in the slow stretches. Keep the experiment general and preserve a baseline for comparison.
+On an iPhone with an A20 Pro, the engine that keeps guest registers in host registers holds L.A. Noire at its own 30 fps limit in busy streets, and Lawn Mowing Simulator at 53 to 60 fps at 720p. Neither has been measured in a session long enough to warm the phone. Do that first: read the log with `tools/perf_report.py` and its build's symbols, and look for a rate that falls as the heat level rises.
+
+At 1080p graphics are the limit. Frame Rate Auto settles on 30 fps in Lawn Mowing Simulator, although the first frames after the drop had room for 40. GPU time then rose while the processor's work fell, so either the scene changed or iOS lowered the GPU's clock to fit the longer frame. If it is the clock, Auto reads that as no room and never tries 40 again. Test 40 by hand over the same scene before changing `daisy_next_rate`. Keep the experiment general and preserve a baseline for comparison.

@@ -1,19 +1,12 @@
 # Games
 
-Build presets and test results for this fork. Each entry identifies where it ran. Bring your own installed game files and build on a Mac with Xcode.
+Build presets and test results for [Transplant](../README.md). Each entry identifies where it ran. Bring your own installed game files and build on a Mac with Xcode.
 
 | Game | Settings | On a device | Known limits |
 |---|---|---|---|
-| L.A. Noire (32-bit, Direct3D 9) | [la-noire.args](la-noire.args) | Plays on iPhone, 20 to 30 fps. That build used a modified copy with a hand-picked DLL list; **these settings, for an unmodified Steam copy, are untested** | Slows down in busy streets. Newer builds need about 40% fewer processor cycles on the start screens on a Mac; **their speed on a device is untested** |
-| Lawn Mowing Simulator (64-bit, Unity 2021.1 IL2CPP, Direct3D 11) | [lawn-mowing-simulator.args](lawn-mowing-simulator.args) | Menus run at 50 to 58 fps on iPhone, and a level starts at 27 to 28 fps and falls to 13 to 23 as the phone lowers its processor speed. The processor is the limit there, not graphics. Newer builds keep the program's registers in the processor's own, call and return directly, and hold an even frame rate. On a Mac, mowing at 30 fps went from about 950 to 250 million instructions a frame; **their speed on a device is untested** | Uses about 2.8 GB of memory in a level. Career asks for a company name: use the keyboard button beside the gear |
-
-### Simulator testing
-
-| Game | Settings | Verified | Still to test |
-|---|---|---|---|
-| The Simpsons: Hit & Run (32-bit, Direct3D 8) | [simpsons-hit-and-run.args](simpsons-hit-and-run.args) | ARM64 Mac and iPhone Duo simulator reached the first outdoor objective. The virtual DirectInput pad selected New Game, dismissed the tutorial, moved, jumped and paused. Tested menu taps and [Xbox icons](../docs/IOS-MODS.md#controller-button-icons) through the first interaction. | Physical iPhone and iPad, paired controller, driving and later missions |
-
-The PC tutorial still displays keyboard prompts. On the tested controller layout, use **A** to confirm, the **left stick** to move and **Y** to jump. Tap the keyboard icon for keys such as F1. See the [DirectInput settings](../docs/IOS.md#touch-controller).
+| L.A. Noire (32-bit, Direct3D 9) | [la-noire.args](la-noire.args) | Plays on iPhone (A20 Pro) at the game's own limit of 30 fps, and 28 to 30 in busy streets at 720p. The engine before it fell to 12 to 25 fps in scenes that heavy. 1080p mostly holds 30 too, with the graphics chip nearly full. Tested for five minutes. That build used a modified copy with a hand-picked DLL list; **these settings, for an unmodified Steam copy, are untested** | Pauses of 0.1 to 0.2 seconds when some effects appear for the first time |
+| Lawn Mowing Simulator (64-bit, Unity 2021.1 IL2CPP, Direct3D 11) | [lawn-mowing-simulator.args](lawn-mowing-simulator.args) | Plays on iPhone (A20 Pro) at 53 to 60 fps in a level at 720p, where the engine before it ran at about 28. At 1080p, Frame Rate Auto settles on an even 30. Tested for two minutes, without the phone getting warm | Uses about 2.8 GB of memory in a level. Loading pauses for up to 0.7 seconds. Career asks for a company name: use the keyboard button beside the gear |
+| The Simpsons: Hit & Run (32-bit, Direct3D 8) | [simpsons-hit-and-run.args](simpsons-hit-and-run.args) | Plays on iPhone (A20 Pro) at 60 fps and 800x600, with a few dips to 51 to 55 early on. One full-screen stretch before play, probably a video, ran at 30. Tested for six minutes with the [Xbox icons](../docs/IOS-MODS.md#controller-button-icons) mod, on a build from before the faster engine. Memory stayed near 200 MB | Paired controller, iPad and later missions are untested. The tutorial shows keyboard prompts |
 
 ## Build one
 
@@ -52,6 +45,8 @@ Start with a private copy of a working PC installation containing `Simpsons.exe`
 ```
 
 Use the recipes captured during Mac play. Keep game files and recipes private. For a simulator build use `--sdk iphonesimulator --build` in a separate output directory and omit `--ipa` and `--game-zip`.
+
+The PC tutorial still displays keyboard prompts. On the tested controller layout, use **A** to confirm, the **left stick** to move and **Y** to jump. Tap the keyboard icon for keys such as F1. See the [DirectInput settings](../docs/IOS.md#touch-controller).
 
 The preset maps virtual Menu to Escape for pause and resume. On the Duo simulator, tapping the arrows selected New Game and Load Game, and tapping Options opened its submenu. The iOS host forwards mouse messages through subclassed window procedures. For controller prompts use the [Controller Button Icons conversion](../docs/IOS-MODS.md#controller-button-icons) with `--action-a`. A interacts and Y jumps with the tested PC bindings. The tutorial still contains keyboard text. On the Duo simulator the converted ZIP also imported directly from [Documents/mods](../docs/IOS-MODS.md#import-without-a-files-picker) with the Files picker closed.
 

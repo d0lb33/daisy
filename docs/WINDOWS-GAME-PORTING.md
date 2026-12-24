@@ -1,4 +1,4 @@
-# Porting a Windows game with DAISY
+# Porting a Windows game with Transplant
 
 Start with one reproducible scene on the Mac. Follow it through project generation, the simulator, and a signed device build. A game that draws a title screen can still fail on its first 3D scene, save, or audio initialization.
 
@@ -12,7 +12,7 @@ DAISY translates the Windows executable and selected DLLs to native code ahead o
 2. Does the runtime implement the Windows behavior they expect?
 3. Can this particular host display the output, play audio and deliver input?
 
-| Windows input | Mac test | iOS generator in this fork | First check |
+| Windows input | Mac test | iOS generator in Transplant | First check |
 |---|---|---|---|
 | Native x86, PE32 | `tools/build.py` with `--arch arm64` | `--sdk iphoneos`, `iphonesimulator` or `both` | Guest address space, TLS, exceptions, D3D9, library imports |
 | Native x86-64, PE32+ | `tools/daisy64.py` with `--arch arm64` | `--sdk iphoneos`, `iphonesimulator` or `both` | 64-bit module list, thunks, graphics backend, address reservation |
@@ -147,7 +147,7 @@ open "$app"
 
 Check `~/Library/Application Support/DAISY/last-build.log`, `~/Library/Logs/DAISY` and the app's game root. Copy relevant logs into this run's directory before another conversion replaces them. Check for `com.apple.security.app-sandbox`, the expected data location and working preference writes. A sandboxed app may still have network access.
 
-### When the Mac needs fork fixes
+### When the Mac needs Transplant's fixes
 
 The fork builds both the PE32 Mac executable and the iOS host. Use the installed application's prepared `data` tree as a source for a separate copy. `--auto` can add redistributables to the folder it scans.
 
@@ -207,7 +207,7 @@ Check the D3D11 log for the requested swap chain, window size in points, backing
 
 Use a local mouse as well as any remote desktop connection. Click one menu item, move to another, then click outside the window and switch back. A remote session can supply absolute positions even while local movement is disconnected. Press Command to release capture. A fresh click in the game can resume capture.
 
-If the game hides or repeatedly recenters the pointer in menus, quit it and try a fresh launch with the Mac window runtime from this fork.
+If the game hides or repeatedly recenters the pointer in menus, quit it and try a fresh launch with the Mac window runtime from Transplant.
 
 ```bash
 open --env W64_FREE_MOUSE=1 "$app"
@@ -388,7 +388,7 @@ xcrun atos -arch arm64 -o "$dwarf" -l "$image_load_address" "$absolute_pc"
 
 A guest Windows address has a different address space. Use the translated module map and guest trace for that address. Keep the first reliable reproducer and retest it after each fix.
 
-## Regression checks for the fork
+## Regression checks
 
 Run from the fork root. The SDK test uses the bundled PE fixtures, creates a temporary tree and removes it on exit. It builds four products and verifies both unsigned exports. The 64-bit probe expects a special host import for its arithmetic test. Use `tests/ipados64/demo/data/counter64.exe` as the standalone GUI smoke test.
 
