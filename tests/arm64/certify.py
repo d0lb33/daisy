@@ -153,6 +153,7 @@ def cases(mode):
         add('lea rax, [rip + 0x1234]'); add('lea r9, [rip - 8]'); add('lea ecx, [rip + 0x7ffffff0]')
     add('lahf'); add('sahf'); add('clc'); add('stc'); add('cmc'); add('cld'); add('std')
     add('xlatb')
+    add('pushfw'); add('popfw', 0, 'popf')
     for p in ('movs', 'stos', 'lods', 'scas', 'cmps'):
         for sz in 'bwd' + ('q' if mode == 64 else ''):
             add(f'{p}{sz}', 0, 'str')
@@ -754,6 +755,7 @@ def main():
     os.makedirs(work, exist_ok=True)
     rnd = random.Random(1)
     rnd_inv = random.Random(2)
+    rnd_flags16 = random.Random(3)  # preserve existing test vectors when adding 16-bit flag transfers
     all_cases = []   # (mode, text, undef, approx, run bytes, states, slot, taken offset)
     CODE64 = 0x7100100000   # where cert_x86 puts case k: CODE64 + 64 k (the lifted 64-bit cases use the same addresses)
     n32 = 0
@@ -779,7 +781,9 @@ def main():
             if t in PLAIN_X86:   # drop the lock prefix from the bytes the x86 half runs
                 j = rb.index(0xf0); assert j < 4, t; rb = rb[:j] + rb[j + 1:]
             # the invalid-operation cases draw from their own generator, so adding them left every other state as it was
-            all_cases.append((mode, t, undef, approx, rb, states(mode, adj, rnd_inv if adj == 'fpinv' else rnd), k, 0))
+            rng = rnd_inv if adj == 'fpinv' else rnd
+            if t in ('pushfw', 'popfw'): rng = rnd_flags16
+            all_cases.append((mode, t, undef, approx, rb, states(mode, adj, rng), k, 0))
             offs.append([0]); takens.append(0)
         for name, undef, adj, approx, (enc, T) in brs:
             k = len(offs); a = base + 64 * k

@@ -996,6 +996,15 @@ class Lifter:
         return ['edi = LD32(M, esp); esi = LD32(M, esp + 4); ebp = LD32(M, esp + 8); ebx = LD32(M, esp + 16);',
                 'edx = LD32(M, esp + 20); ecx = LD32(M, esp + 24); eax = LD32(M, esp + 28); esp += 32;']
 
+    # Operand-size override (66 9c/9d) transfers only the low word, including DF.
+    # POPF leaves the high EFLAGS bits (in particular ID) alone.
+    def i_pushf(self, i, o):
+        return [f'{self.SP} -= 2; ST16(M, {self.SP}, (uint16_t)(({EFL}) | 0x202u | (c->df << 10)));']
+
+    def i_popf(self, i, o):
+        return [f'{{ uint32_t fl = LD16(M, {self.SP}); {self.SP} += 2; c->df = (fl >> 10) & 1u;',
+                self.raw('fl & FL_ARITH'), '}']
+
     def i_pushfd(self, i, o): return self.push(f'({EFL}) | 0x202u | (c->df << 10) | c->idf')
     i_pushfq = i_pushfd
     def i_popfd(self, i, o):
