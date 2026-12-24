@@ -191,7 +191,7 @@ Press Command or switch apps to release. Click in the game to resume. With `PE2_
 
 ### Diagnose intermittent WASAPI sound
 
-For a Mac game using the w64 WASAPI output layer, quit the app and launch with `open --env W64_AUDIO_STATS=1 "$app"`. Compare startup against a steady scene. The log records buffer capacity and period in frames, then reports every 500 output callbacks as the game submits audio. An underrun counts a callback where DAISY had to insert silence. The longest callback gap can include a deliberate pause. Zero underruns cannot rule out silence supplied by the game or a downstream device glitch. This option records counts and timing only and leaves playback settings unchanged.
+For a Mac game using the w64 WASAPI output layer, quit the app and launch with `open --env W64_AUDIO_STATS=1 "$app"`. Compare startup against a steady scene. The log records buffer capacity and period in frames, then reports every 100 output callbacks for the first 30 seconds of submitted audio and every 500 callbacks thereafter. An underrun counts a callback where DAISY had to insert silence. The longest callback gap can include a deliberate pause. The guest counters report whole silent writes and adjacent identical non-silent writes of the same length, measured before DAISY applies volume. A repeated checksum can also reflect intentional repetition. Short glitches within a write and repeats that span multiple writes may go undetected. Compare the counters against the time of the symptom. This option logs counts and timing only, never audio, and leaves playback settings unchanged.
 
 ## 3. Freeze the module list and capture shaders
 

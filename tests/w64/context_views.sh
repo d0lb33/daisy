@@ -7,6 +7,8 @@ trap 'rm -rf "$temp"' EXIT
 llvm="${LLVM_BIN:-/opt/homebrew/opt/llvm/bin}"
 res=/Applications/DAISY.app/Contents/Resources
 export DAISY_SYS="${DAISY_SYS:-$res/kit/sys}" DAISY_OUT="$temp/run" DAISY_HOST=local
+clang -Wall -Werror -I w64 tests/w64/audio_stats.c -o "$temp/audio_stats"
+"$temp/audio_stats"
 mkdir "$temp/in"
 for spec in ole32:CoGetContextToken d3d11:D3D11CreateDevice user32:ClipCursor kernel32:ExitProcess; do
     dll=${spec%:*}
