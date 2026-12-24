@@ -22,14 +22,22 @@ void *w64_module(const char *), *w64_proc(void *, const char *);
 #define K(nm, ret, ...) W64(KERNEL32, nm, ret, __VA_ARGS__)
 static void err(uint32_t e) { *(uint32_t *)(w64_teb() + 0x68) = e; }
 /* handles: 0x100+fd = file; pointers below are objects */
-typedef struct { int kind; pthread_t t; int done; uint32_t code; int susp, nsusp; uint32_t tid; pthread_mutex_t m; pthread_cond_t c; void *f, *arg; int fd; uint64_t size; } obj;
+typedef struct { int kind; pthread_t t; int done; uint32_t code; int susp, nsusp; uint32_t tid; pthread_mutex_t m; pthread_cond_t c; void *f, *arg; int fd; uint64_t size;
+#if W64_LIFTED
+    cpu_t *guest_cpu;
+#endif
+} obj;
 void w64_wake(void);
 static __thread obj *g_self;
 void w64_tend(uint32_t r) { obj *o = g_self; if (!o) return; pthread_mutex_lock(&o->m); o->done = 1; o->code = r; pthread_cond_broadcast(&o->c); pthread_mutex_unlock(&o->m); w64_wake(); }
 K(ExitThread, void, uint32_t r) { w64_tend(r); pthread_exit(0); }
 K(FreeLibraryAndExitThread, void, void *h, uint32_t r) { w64_tend(r); pthread_exit(0); }
 static obj *g_th[1024]; static pthread_mutex_t g_thm = PTHREAD_MUTEX_INITIALIZER;
-static void reg(obj *o) { uint64_t t; pthread_threadid_np(0, &t); o->tid = (uint32_t)t; pthread_mutex_lock(&g_thm); for (int i = 0; i < 1024; i++) if (!g_th[i] || g_th[i]->done) { g_th[i] = o; break; } pthread_mutex_unlock(&g_thm); }
+static void reg(obj *o) {
+#if W64_LIFTED
+    o->guest_cpu = a64_cpu();
+#endif
+    uint64_t t; pthread_threadid_np(0, &t); o->tid = (uint32_t)t; pthread_mutex_lock(&g_thm); for (int i = 0; i < 1024; i++) if (!g_th[i] || g_th[i]->done) { g_th[i] = o; break; } pthread_mutex_unlock(&g_thm); }
 static void *trun(void *p) { obj *o = p; g_self = o; w64_thread_attach(); reg(o); pthread_mutex_lock(&o->m); while (o->susp) pthread_cond_wait(&o->c, &o->m); pthread_mutex_unlock(&o->m); uint32_t r = ((WINAPI64 uint32_t (*)(void *))A64_FN(o->f))(o->arg); pthread_mutex_lock(&o->m); o->done = 1; o->code = r; pthread_cond_broadcast(&o->c); pthread_mutex_unlock(&o->m); w64_wake(); return 0; }
 static uint64_t thr(void *f, void *arg, uint32_t *id, uint64_t stk, int susp) {
     obj *o = calloc(1, sizeof *o); o->susp = susp; o->kind = 1; o->f = f; o->arg = arg; pthread_mutex_init(&o->m, 0); pthread_cond_init(&o->c, 0);
@@ -792,8 +800,19 @@ static obj *tobj(obj *o) { return (uint64_t)o == (uint64_t)-2 ? cur() : (uint64_
 K(ResumeThread, uint32_t, obj *h) { obj *o = tobj(h); if (!o) { if (getenv("W64_NTRACE")) fprintf(stderr, "w64: ResumeThread(%p): not a thread handle\n", (void *)h); err(6); return ~0u; } pthread_mutex_lock(&o->m); int s = o->susp; if (s) { o->susp = 0; pthread_cond_broadcast(&o->c); pthread_mutex_unlock(&o->m); return 1; } pthread_mutex_unlock(&o->m); if (o->done) return ~0u; int p = o->nsusp; if (p) { o->nsusp--; thread_resume(pthread_mach_thread_np(o->t)); } return p; }
 K(SuspendThread, uint32_t, obj *h) { obj *o = tobj(h); if (!o || o->done) { err(6); return ~0u; } int p = o->nsusp; if (thread_suspend(pthread_mach_thread_np(o->t))) { err(5); return ~0u; } o->nsusp++; return p; }
 #ifdef __aarch64__
-/* another thread's registers are the program's register file on that thread, not reachable from here yet */
-K(GetThreadContext, int, obj *h, uint8_t *c) { err(50); return 0; }
+/* Read a suspended Windows thread's translated register file, not the host registers. */
+K(GetThreadContext, int, obj *h, uint8_t *c) {
+#if W64_LIFTED
+    extern void a64_thread_context(const cpu_t *, uint8_t *);
+    obj *o = tobj(h);
+    if (!o || o->done || o == g_self) { err(6); return 0; }
+    if (!c || !o->guest_cpu || !o->nsusp) { err(87); return 0; }
+    a64_thread_context(o->guest_cpu, c);
+    return 1;
+#else
+    err(50); return 0;
+#endif
+}
 K(SetThreadContext, int, obj *h, const uint8_t *c) { err(50); return 0; }
 #else
 K(GetThreadContext, int, obj *h, uint8_t *c) { obj *o = tobj(h); if (!o || o->done || o == g_self) { err(6); return 0; } x86_thread_state64_t t; mach_msg_type_number_t n = x86_THREAD_STATE64_COUNT; if (thread_get_state(pthread_mach_thread_np(o->t), x86_THREAD_STATE64, (thread_state_t)&t, &n)) { err(5); return 0; }

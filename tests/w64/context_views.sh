@@ -11,12 +11,15 @@ mkdir "$temp/in"
 for spec in ole32:CoGetContextToken d3d11:D3D11CreateDevice kernel32:ExitProcess; do
     dll=${spec%:*}
     printf 'LIBRARY %s.dll\nEXPORTS\n%s\n' "$dll" "${spec#*:}" > "$temp/$dll.def"
+    if [[ "$dll" == kernel32 ]]; then
+        printf '%s\n' CreateThread SuspendThread ResumeThread GetThreadContext Sleep >> "$temp/$dll.def"
+    fi
     "$llvm/llvm-dlltool" -m i386:x86-64 -d "$temp/$dll.def" -l "$temp/$dll.lib"
 done
 "$llvm/clang" -target x86_64-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -c tests/w64/context_views.c -o "$temp/test.obj"
 lld-link /subsystem:console /nodefaultlib /entry:entry /out:"$temp/in/test.exe" "$temp/test.obj" "$temp"/*.lib
 name="ContextViews$$"
 trap 'rm -rf "$temp" "build/app_$name"' EXIT
-"${PYTHON:-$res/py/arm64/bin/python3}" -I -B tools/daisy64.py "$temp/in" test.exe "$name" --arch arm64 --offline
+"${PYTHON:-$res/py/arm64/bin/python3}" -I -B tools/daisy64.py "$temp/in" test.exe "$name" --arch arm64 --offline --relocate-exe
 "$DAISY_OUT/$name.app/Contents/MacOS/$name"
-echo "PASS: COM context and D3D11 typed array views"
+echo "PASS: MMX, thread context, COM context and D3D11 typed array views"

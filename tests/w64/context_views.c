@@ -7,7 +7,33 @@ __declspec(dllimport) int CoGetContextToken(Token *);
 __declspec(dllimport) int D3D11CreateDevice(void *, U, void *, U, const U *, U, U, Device *, U *, void **);
 __declspec(dllimport) void ExitProcess(U);
 
+__declspec(dllimport) void *CreateThread(void *, Token, U (*)(void *), void *, U, U *);
+__declspec(dllimport) U SuspendThread(void *);
+__declspec(dllimport) U ResumeThread(void *);
+__declspec(dllimport) int GetThreadContext(void *, void *);
+__declspec(dllimport) void Sleep(U);
+static volatile U phase;
+static U worker(void *arg) {
+    phase = 1;
+    while (phase == 1) Sleep(1);
+    return 0;
+}
+
 void entry(void) {
+    volatile Token in = 0x123456789abcdef0ULL, out = 0;
+    __asm__ volatile("movq %1, %%mm1; movq %%mm1, %0; emms" : "=m"(out) : "m"(in) : "mm1");
+    if (out != in) ExitProcess(51);
+    void *thread = CreateThread(0, 0, worker, 0, 0, 0);
+    if (!thread) ExitProcess(52);
+    for (U j = 0; !phase && j < 2000; ++j) Sleep(1);
+    if (!phase || SuspendThread(thread) != 0) ExitProcess(53);
+    __declspec(align(16)) Token context[0x4d0/8];
+    context[0x30/8] = 0x100003;
+    int ok = GetThreadContext(thread, context);
+    phase = 2;
+    if (ResumeThread(thread) != 1) ExitProcess(54);
+    if (!ok || !context[0x98/8]) ExitProcess(55);
+
     Token t = 0;
     /* Before CoInitialize, success with a null token would crash COM consumers. */
     if (CoGetContextToken(&t) >= 0 && !t) ExitProcess(11);

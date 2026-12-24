@@ -376,13 +376,11 @@ class Lifter:
             return self.trap(rva, 0), True
         if self.bits == 32 and i.prefix[3] == 0x67:
             raise Unlifted('16-bit addressing')
-        if self.bits == 32:
-            # MMX and 3DNow! (32-bit programs: the Windows route and Linux i386 share this)
-            if m in THREEDNOW: raise Unlifted(f'3DNow! {m}')
-            if m in ('emms', 'femms'): return [], False   # the mm registers are kept apart from x87: nothing to free
-            # The m64 forms of these conversions have no explicit mm register.
-            if m in ('cvtpi2ps', 'cvtpi2pd') or any(self.is_mm(op) for op in ops):
-                return self.mmx(i, list(ops)), False
+        # Windows x64 codecs can still use MMX alongside SSE.
+        if self.bits == 32 and m in THREEDNOW: raise Unlifted(f'3DNow! {m}')
+        if m in ('emms', 'femms'): return [], False
+        if m in ('cvtpi2ps', 'cvtpi2pd') or any(self.is_mm(op) for op in ops):
+            return self.mmx(i, list(ops)), False
         W, SP, CX = self.W, self.SP, self.CX
         # control flow
         if m in JCC or m in ('jecxz', 'jrcxz') or m in LOOPS:
