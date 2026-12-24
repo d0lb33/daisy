@@ -79,7 +79,13 @@ static const char *DID_M[] = {"QueryInterface", "AddRef", "Release", "GetCapabil
     "GetObjectInfo", "GetDeviceInfo", "RunControlPanel", "Initialize", "CreateEffect", "EnumEffects", "GetEffectInfo",
     "GetForceFeedbackState", "SendForceFeedbackCommand", "EnumCreatedEffectObjects", "Escape", "Poll", "SendDeviceData",
     "EnumEffectsInFile", "WriteEffectToFile", "BuildActionMap", "SetActionMap", "GetImageInfo"};
-typedef struct { uint32_t vtbl, ref, kind, exclusive, acquired; int32_t lx, ly, lz; uint8_t lastbtn[8]; uint32_t seq; } didev;
+typedef struct { uint32_t offset, data, time, sequence, app; } di_event;
+enum { DI_QUEUE = 256 };
+typedef struct { uint32_t vtbl, ref, kind, exclusive, acquired; int32_t lx, ly, lz; uint8_t lastbtn[8]; uint32_t seq;
+    uint32_t size, offset[256]; /* canonical DIK / DIMOUSESTATE2 offset -> application offset */
+    di_event events[DI_QUEUE];
+    uint32_t head, count;
+} didev;
 static uint32_t g_di_vt, g_did_vt;
 NATIVE(dinput8, DirectInput8Create, 5) {
     if (!g_di_vt) g_di_vt = com_vtable("IDirectInput8A", DI_M, 11);
@@ -104,7 +110,32 @@ COM(IDirectInput8A, CreateDevice, 4) {
     *(uint32_t *)P(a[2]) = A32(d);
     return 0;
 }
-COM(IDirectInput8A, EnumDevices, 5) { return 0; }
+static void di_info(uint32_t *info, uint32_t kind, uint32_t size) {
+    uint32_t guid[] = {kind == 1 ? 0x6f1d2b61 : 0x6f1d2b60, 0x11cfd5a0, 0x4544c7bf, 0x5453};
+    memset(info, 0, size);
+    info[0] = size;
+    memcpy(info + 1, guid, 16); memcpy(info + 5, guid, 16);
+    info[9] = kind == 1 ? 0x413 : 0x212;
+    strcpy((char *)(info + 10), kind == 1 ? "Keyboard" : "Mouse");
+    strcpy((char *)(info + 75), kind == 1 ? "System Keyboard" : "System Mouse");
+}
+COM(IDirectInput8A, EnumDevices, 5) {
+    if (!a[2]) return 0x80070057;
+    if (getenv("PE2_INPUTLOG")) fprintf(stderr, "pe2: DInput enum class %u flags %#x\n", a[1], a[4]);
+    if (a[4] & 0x100) return 0; /* DIEDFL_FORCEFEEDBACK */
+    for (uint32_t kind = 1; kind <= 2; kind++) {
+        uint32_t cls = kind == 1 ? 3 : 2;
+        if (a[1] && a[1] != cls && a[1] != cls + 0x10) continue;
+        uint32_t *info = lo_alloc(580, 1);
+        if (!info) return 0x8007000e;
+        di_info(info, kind, 580);
+        uint32_t args[] = {A32(info), a[3]};
+        int more = pe2_callback(a[2], args, 2);
+        lo_free(info);
+        if (!more) break;
+    }
+    return 0;
+}
 COM(IDirectInput8A, GetDeviceStatus, 2) { return 0; }
 COM(IDirectInput8A, RunControlPanel, 3) { return 0; }
 COM(IDirectInput8A, Initialize, 3) { return 0; }
@@ -116,11 +147,49 @@ COM(IDirectInputDevice8A, AddRef, 1) { return ++((uint32_t *)P(a[0]))[1]; }
 COM(IDirectInputDevice8A, Release, 1) { didev *d = P(a[0]); uint32_t r = --d->ref;
     if (!r && d->acquired) { d->acquired = 0; if (d->kind == 2) pe2_set_mouse_capture(0); }   /* only the last reference lets go of the mouse */
     return r; }
+/* US enhanced keyboard. The DirectInput instance is the scan code, including
+   the high bit for extended keys. Mouse button instances start over at zero. */
+static const uint8_t di_keys[] = {
+    1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,
+    33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,
+    63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,87,88,
+    0x9c,0x9d,0xb5,0xb7,0xb8,0xc5,0xc7,0xc8,0xc9,0xcb,0xcd,0xcf,0xd0,0xd1,0xd2,0xd3,0xdb,0xdc,0xdd
+};
 COM(IDirectInputDevice8A, GetCapabilities, 2) {
-    uint32_t *c = P(a[1]); didev *d = P(a[0]); uint32_t sz = c[0]; memset(c + 1, 0, sz - 4);
-    c[1] = 5; c[2] = d->kind == 1 ? 0x13 : 0x12; c[3] = d->kind == 2 ? 3 : 0; c[4] = d->kind == 1 ? 128 : 8; return 0;
+    uint32_t *c = P(a[1]); didev *d = P(a[0]);
+    if (!a[1] || (c[0] != 44 && c[0] != 24)) return 0x80070057;
+    memset(c + 1, 0, c[0] - 4);
+    c[1] = 5; c[2] = d->kind == 1 ? 0x413 : 0x212;
+    c[3] = d->kind == 2 ? 3 : 0; c[4] = d->kind == 1 ? sizeof di_keys : 8;
+    return 0;
 }
-COM(IDirectInputDevice8A, EnumObjects, 4) { return 0; }
+COM(IDirectInputDevice8A, EnumObjects, 4) {
+    if (!a[1]) return 0x80070057;
+    didev *d = P(a[0]);
+    int keyboard = d->kind == 1;
+    uint32_t *info = lo_alloc(316, 1); /* DIDEVICEOBJECTINSTANCEA */
+    if (!info) return 0x8007000e;
+    for (unsigned i = 0; i < (keyboard ? sizeof di_keys : 11); i++) {
+        int axis = !keyboard && i < 3;
+        unsigned type = axis ? 1 : 4;
+        if (a[3] && !(a[3] & type)) continue;
+        unsigned instance = keyboard ? di_keys[i] : axis ? i : i - 3;
+        memset(info, 0, 316);
+        info[0] = 316;
+        info[1] = keyboard ? 0x55728220 : axis ? 0xa36d02e0 + i : 0xa36d02f0;
+        info[2] = keyboard ? 0x11cfd33c : 0x11cfc9f3;
+        info[3] = 0x4544c7bf; info[4] = 0x5453;
+        info[5] = keyboard ? instance : axis ? i * 4 : 12 + instance;
+        info[6] = (instance << 8) | type;
+        info[7] = axis ? 0x100 : 0;
+        if (axis) snprintf((char *)(info + 8), 260, "%c Axis", 'X' + i);
+        else snprintf((char *)(info + 8), 260, "%s %u", keyboard ? "Key" : "Button", instance);
+        uint32_t args[] = {A32(info), a[2]};
+        if (!pe2_callback(a[1], args, 2)) break;
+    }
+    lo_free(info);
+    return 0;
+}
 COM(IDirectInputDevice8A, GetProperty, 3) { return 0; }
 COM(IDirectInputDevice8A, SetProperty, 3) { return 0; }
 COM(IDirectInputDevice8A, Acquire, 1) {
@@ -135,38 +204,117 @@ static void pump_if_main(void) { if (pthread_main_np()) pe2_pump_events(); }
 COM(IDirectInputDevice8A, GetDeviceState, 3) {
     didev *d = P(a[0]); pump_if_main();
     if (!d->acquired) return 0x8007000C;           /* DIERR_NOTACQUIRED */
-    if (d->kind == 1) { memcpy(P(a[2]), pe2_dik, a[1] < 256 ? a[1] : 256); return 0; }
-    int32_t *m = P(a[2]); memset(m, 0, a[1]);
-    m[0] = pe2_mouse_dx; m[1] = pe2_mouse_dy; m[2] = pe2_mouse_dz; pe2_mouse_dx = pe2_mouse_dy = pe2_mouse_dz = 0;
-    for (int b = 0; b < (a[1] >= 20 ? 8 : 4); b++) { ((uint8_t *)P(a[2]))[12 + b] = pe2_mouse_btn[b] | pe2_mouse_press[b]; pe2_mouse_press[b] = 0; }
+    if (!a[2] || !a[1] || (d->size && a[1] != d->size)) return 0x80070057;
+    uint8_t *out = P(a[2]);
+    if (!d->size && a[1] > (d->kind == 1 ? 256 : 20)) return 0x80070057;
+    memset(out, 0, a[1]);
+    if (d->kind == 1) {
+        if (!d->size) memcpy(out, pe2_dik, a[1]);
+        else for (unsigned i = 0; i < 256; i++)
+            if (d->offset[i] != UINT32_MAX) out[d->offset[i]] = pe2_dik[i];
+    } else {
+        int32_t axes[] = {pe2_mouse_dx, pe2_mouse_dy, pe2_mouse_dz};
+        for (unsigned i = 0; i < 3; i++) {
+            uint32_t off = d->size ? d->offset[4*i] : 4*i;
+            if (off < a[1] && a[1] - off >= 4) memcpy(out + off, axes + i, 4);
+        }
+        pe2_mouse_dx = pe2_mouse_dy = pe2_mouse_dz = 0;
+        for (unsigned i = 0; i < 8; i++) {
+            uint32_t off = d->size ? d->offset[12+i] : 12+i;
+            if (off < a[1]) out[off] = pe2_mouse_btn[i] | pe2_mouse_press[i];
+            pe2_mouse_press[i] = 0;
+        }
+    }
     return 0;
+}
+/* Buffer the mapped events, including the original timestamp and sequence.
+   DIGDD_PEEK must leave the same event available to the next read, even if
+   a game reads only one axis at a time or a key is released in between. */
+static void di_queue(didev *d, unsigned index, uint32_t value, uint32_t time) {
+    uint32_t pos = d->size ? d->offset[index] : index;
+    if (pos == UINT32_MAX) return;
+    if (d->count == DI_QUEUE) {
+        d->head = (d->head + 1) % DI_QUEUE;
+        d->count--;
+    }
+    d->events[(d->head + d->count) % DI_QUEUE] = (di_event){pos, value, time, d->seq++, 0};
+    d->count++;
 }
 COM(IDirectInputDevice8A, GetDeviceData, 5) {
     didev *d = P(a[0]); pump_if_main();
-    uint32_t cap = *(uint32_t *)P(a[3]), n = 0, osz = a[1] ? a[1] : 20;
-    uint8_t *out = a[2] ? P(a[2]) : 0;
-    if (!d->acquired) { *(uint32_t *)P(a[3]) = 0; return 0x8007000C; }
-    #define EMIT(ofs, data) do { if (out && n < cap) { uint32_t *e = (uint32_t *)(out + n * osz); memset(e, 0, osz); e[0] = (ofs); e[1] = (data); e[2] = (uint32_t)(clock() / 1000); e[3] = d->seq++; } n++; } while (0)
+    if (!a[3] || (a[1] != 16 && a[1] != 20)) return 0x80070057;
+    uint32_t *count = P(a[3]);
+    if (!d->acquired) { *count = 0; return 0x8007000C; }
+    uint32_t now = (uint32_t)(pe2_clock_ns() / 1000000);
     if (d->kind == 1) {
-        uint8_t sc; int dn; uint32_t t, s;
-        while ((out ? n < cap : 1) && pe2_dik_pop(&sc, &dn, &t, &s)) { if (out) EMIT(sc, dn ? 0x80 : 0); else n++; }
+        uint8_t sc; int down; uint32_t t, seq;
+        while (pe2_dik_pop(&sc, &down, &t, &seq))
+            di_queue(d, sc, down ? 0x80 : 0, now);
     } else {
-        if (pe2_mouse_dx) { EMIT(0, (uint32_t)pe2_mouse_dx); pe2_mouse_dx = 0; }
-        if (pe2_mouse_dy) { EMIT(4, (uint32_t)pe2_mouse_dy); pe2_mouse_dy = 0; }
-        if (pe2_mouse_dz) { EMIT(8, (uint32_t)pe2_mouse_dz); pe2_mouse_dz = 0; }
-        for (int b = 0; b < 8 && out && n < cap; b++) if (pe2_mouse_press[b] && !pe2_mouse_btn[b] && !d->lastbtn[b]) {
-            /* pressed and released since the last read: report the press now, the release on the next read */
-            EMIT(12 + b, 0x80); d->lastbtn[b] = 0x80; pe2_mouse_press[b] = 0;
-        } else if (pe2_mouse_btn[b] != d->lastbtn[b]) {
-            pe2_mouse_press[b] = 0; EMIT(12 + b, pe2_mouse_btn[b]); d->lastbtn[b] = pe2_mouse_btn[b]; }
+        if (pe2_mouse_dx) di_queue(d, 0, pe2_mouse_dx, now);
+        if (pe2_mouse_dy) di_queue(d, 4, pe2_mouse_dy, now);
+        if (pe2_mouse_dz) di_queue(d, 8, pe2_mouse_dz, now);
+        pe2_mouse_dx = pe2_mouse_dy = pe2_mouse_dz = 0;
+        for (unsigned b = 0; b < 8; b++) {
+            if (pe2_mouse_press[b] && !pe2_mouse_btn[b] && !d->lastbtn[b]) {
+                di_queue(d, 12 + b, 0x80, now);
+                d->lastbtn[b] = 0x80;
+            } else if (pe2_mouse_btn[b] != d->lastbtn[b]) {
+                di_queue(d, 12 + b, pe2_mouse_btn[b], now);
+                d->lastbtn[b] = pe2_mouse_btn[b];
+            }
+            pe2_mouse_press[b] = 0;
+        }
     }
-    *(uint32_t *)P(a[3]) = n < cap ? n : cap;
+    uint32_t n = *count < d->count ? *count : d->count;
+    if (a[2]) for (unsigned i = 0; i < n; i++)
+        memcpy((uint8_t *)P(a[2]) + i * a[1], &d->events[(d->head + i) % DI_QUEUE], a[1]);
+    if (!(a[4] & 1)) {
+        d->head = (d->head + n) % DI_QUEUE;
+        d->count -= n;
+    }
+    *count = n;
     return 0;
 }
-COM(IDirectInputDevice8A, SetDataFormat, 2) { return 0; }
+COM(IDirectInputDevice8A, SetDataFormat, 2) {
+    didev *d = P(a[0]);
+    uint32_t *f = P(a[1]); /* DIDATAFORMAT, followed via rgodf by DIOBJECTDATAFORMAT entries */
+    if (!a[1] || f[0] != 24 || f[1] != 16 || !f[3] || !f[4] || !f[5] || f[4] > 256)
+        return 0x80070057;
+    uint32_t map[256];
+    memset(map, 0xff, sizeof map);
+    for (unsigned i = 0; i < f[4]; i++) {
+        const uint32_t *o = (const uint32_t *)P(f[5]) + 4*i;
+        unsigned type = o[2] & 255, instance = (o[2] >> 8) & 0xffff;
+        int axis = d->kind == 2 && (type & 3);
+        unsigned base = d->kind == 1 || axis ? 0 : 12;
+        unsigned limit = d->kind == 1 ? 256 : axis ? 3 : 8;
+        unsigned width = axis ? 4 : 1;
+        if (instance == 0xffff) {
+            if (axis && o[0]) instance = *(uint32_t *)P(o[0]) - 0xa36d02e0;
+            else for (instance = 0; instance < limit && map[base + instance * width] != UINT32_MAX; instance++) {}
+        }
+        if ((!axis && !(type & 12)) || instance >= limit) {
+            if (o[2] & 0x80000000u) continue; /* DIDFT_OPTIONAL */
+            return 0x80070057;
+        }
+        if (o[1] >= f[3] || f[3] - o[1] < width) return 0x80070057;
+        map[base + instance * width] = o[1];
+    }
+    memcpy(d->offset, map, sizeof map);
+    d->size = f[3];
+    d->head = d->count = 0;
+    if (getenv("PE2_INPUTLOG")) fprintf(stderr, "pe2: DInput kind %u format %u objects, %u bytes\n", d->kind, f[4], f[3]);
+    return 0;
+}
 COM(IDirectInputDevice8A, SetEventNotification, 2) { return 0; }
 COM(IDirectInputDevice8A, SetCooperativeLevel, 3) { didev *d = P(a[0]); d->exclusive = a[2] & 1; return 0; }
-COM(IDirectInputDevice8A, GetDeviceInfo, 2) { uint32_t *i = P(a[1]); uint32_t sz = i[0]; memset(i + 1, 0, sz - 4); return 0; }
+COM(IDirectInputDevice8A, GetDeviceInfo, 2) {
+    uint32_t *info = P(a[1]);
+    if (!a[1] || (info[0] != 580 && info[0] != 560)) return 0x80070057;
+    di_info(info, ((didev *)P(a[0]))->kind, info[0]);
+    return 0;
+}
 COM(IDirectInputDevice8A, GetObjectInfo, 4) { return 0x80070057; }
 COM(IDirectInputDevice8A, Poll, 1) { pump_if_main(); return 1; }   /* DI_NOEFFECT */
 /* keyboard and mouse have no force feedback: no effects to list or make (TrackMania asks EnumEffects at start-up; a
@@ -222,6 +370,19 @@ NATIVE(ole32, CoUninitialize, 0) { return 0; }
 extern uint32_t dxdiag_create(void);
 NATIVE(ole32, CoCreateInstance, 5) {
     uint32_t *g = P(a[0]);
+    static const uint32_t di8[] = {0x25e609e4, 0x11cfb259, 0x4544c7bf, 0x5453};
+    if (!memcmp(g, di8, 16)) {
+        static const uint32_t iid[] = {0xbf798030, 0x4da2483a, 0x645d99aa, 0x009736ed};
+        if (!a[4] || !a[3]) return 0x80004003;
+        *(uint32_t *)P(a[4]) = 0;
+        if (a[1]) return 0x80040110;
+        if (memcmp(P(a[3]), iid, 16)) {
+            if (getenv("PE2_INPUTLOG")) fprintf(stderr, "pe2: unsupported DirectInput8 IID %08x\n", *(uint32_t *)P(a[3]));
+            return 0x80004002;
+        }
+        uint32_t args[] = {0, 0x0800, a[3], a[4], 0};
+        return n_dinput8_DirectInput8Create(args);
+    }
     static const uint32_t ds[] = {0x47d4d946, 0x11cf62e8, 0x4544bc93, 0x5453};
     static const uint32_t ds8[] = {0x3901cc3f, 0x4fa484b5, 0x81aa35ba, 0x9ba0b872};
     extern uint32_t pe2_dsound_com_create(gp, gp, gp, int);

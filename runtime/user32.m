@@ -314,6 +314,7 @@ NATIVE(user32, ShowWindow, 2) {
     return was;
 }
 NATIVE(user32, UpdateWindow, 1) { return 1; }
+NATIVE(user32, IsWindow, 1) { return a[0] == HWND_DESKTOP || W(a[0]) != NULL; }
 NATIVE(user32, IsWindowVisible, 1) { wnd *w = W(a[0]); return w && w->visible; }
 NATIVE(user32, SetWindowPos, 7) {
     wnd *w = W(a[0]); if (!w) return 0;
@@ -399,6 +400,11 @@ NATIVE(user32, DefWindowProcA, 4) {
     case 0x20: return 0;
     default: return 0;
     }
+}
+NATIVE(user32, CallWindowProcA, 5) {
+    if (!a[0]) return 0;
+    if (a[0] == pe2_native_addr("user32.dll", "DefWindowProcA")) return n_user32_DefWindowProcA(a + 1);
+    return (uint32_t)pe2_callback(a[0], a + 1, 4);
 }
 NATIVE(user32, PeekMessageA, 5) {
     pe2_pump_events();
