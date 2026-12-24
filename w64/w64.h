@@ -7,7 +7,10 @@
 #include <CoreGraphics/CoreGraphics.h>
 #if TARGET_OS_IOS
 #import <UIKit/UIKit.h>
-static inline CGSize w64_screen(void) { return UIScreen.mainScreen.bounds.size; }
+/* The program's screen is the app's view, measured in the lines the player chose (user32.m), not in points: a phone has
+   too few points for a sharp picture. */
+CGSize w64_ios_guest(void);
+static inline CGSize w64_screen(void) { return w64_ios_guest(); }
 #else
 #include <dispatch/dispatch.h>
 #include <math.h>

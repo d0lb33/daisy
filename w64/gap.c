@@ -160,9 +160,9 @@ W64(advapi32, CheckTokenMembership, int, void *t, void *s, int *m) { *m = w64_si
 #define CRY(n) FAIL(crypt32, n, 0x80092004)
 CRY(CertNameToStrW) CRY(CryptMsgClose) CRY(CryptMsgGetParam) CRY(CryptQueryObject) CRY(CertGetEnhancedKeyUsage) CRY(CertGetIntendedKeyUsage) CRY(CertGetNameStringW)   /* stores, chains and the chain policy: cert.c */
 RET(wintrust, WinVerifyTrust, 0x800b0100)
-/* ---- devices: none listed */
+/* ---- devices: none listed (an empty set, not a failure: sys.m) */
 RET(cfgmgr32, CM_Get_DevNode_PropertyW, 0x25) RET(cfgmgr32, CM_MapCrToWin32Err, 1168) RET(setupapi, CM_Get_Device_IDW, 0xd) RET(setupapi, CM_Get_Device_ID_ListW, 0xd) RET(setupapi, CM_Locate_DevNodeW, 0xd) W64(setupapi, CM_Get_Device_ID_List_SizeW, uint32_t, uint32_t *n, void *f, uint32_t fl) { *n = 1; return 0; }
-RET(setupapi, SetupDiGetClassDevsExW, ~0ull) RET(setupapi, SetupDiGetClassDevsW, ~0ull) FAIL(setupapi, SetupDiGetDevicePropertyW, 1168) RET(setupapi, SetupDiOpenDevRegKey, ~0ull) FAIL(setupapi, SetupGetInfDriverStoreLocationW, 2) FAIL(setupapi, SetupDiGetDeviceInterfaceDetailW, 259)
+RET(setupapi, SetupDiGetClassDevsExW, 0x5e70) RET(setupapi, SetupDiGetClassDevsW, 0x5e70) FAIL(setupapi, SetupDiGetDevicePropertyW, 1168) RET(setupapi, SetupDiOpenDevRegKey, ~0ull) FAIL(setupapi, SetupGetInfDriverStoreLocationW, 2) FAIL(setupapi, SetupDiGetDeviceInterfaceDetailW, 259)
 #define HID(n) FAIL(hid, n, 1)
 HID(HidD_FreePreparsedData) HID(HidD_GetAttributes) HID(HidD_GetHidGuid) HID(HidD_GetManufacturerString) HID(HidD_GetPreparsedData) HID(HidD_GetProductString) HID(HidD_GetSerialNumberString) HID(HidP_GetButtonCaps) HID(HidP_GetCaps) HID(HidP_GetData) HID(HidP_GetValueCaps) HID(HidP_MaxDataListLength) HID(HidP_SetUsageValue) HID(HidP_SetUsages)
 /* ---- graphics side doors */

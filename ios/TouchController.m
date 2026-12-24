@@ -5,6 +5,7 @@
 #import "TouchController.h"
 #import "TouchState.h"
 #import "PerfMonitor.h"
+#include "../w64/pointer_state.h"
 #ifdef DAISY_IOS_DIAGNOSTICS
 #import "Diagnostics.h"
 #endif
@@ -65,6 +66,10 @@ static UIImage *symbol(NSString *name, CGFloat size) {
         [UIImageSymbolConfiguration configurationWithPointSize:size weight:UIImageSymbolWeightSemibold]];
 }
 
+// The runtime's own replace these: w64/user32.m and ios/user32_uikit.m.
+__attribute__((weak)) void daisy_key(int vk, int down, int ch) { (void)vk; (void)down; (void)ch; }
+__attribute__((weak)) int daisy_tap(UIWindow *from, CGPoint point) { (void)from; (void)point; return 0; }
+
 typedef NS_ENUM(NSInteger, PadPart) {
     Left, Right, Cross, AKey, BKey, XKey, YKey, LT, LB, RB, RT, Back, Start, Count
 };
@@ -83,6 +88,8 @@ static const uint16_t masks[] = {
 @property BOOL down;
 @property double lastTap;
 @property BOOL flash;
+@property CGPoint start;
+@property BOOL moved;                      // farther than a tap
 @property(nonatomic) UIImageView *thumb;   // sticks: moved, not redrawn, while a finger drags
 @end
 
@@ -211,6 +218,8 @@ static const CGFloat travel = .56, thumbSize = .5;
     _down = YES;
     _bits = _part <= Right && touch.timestamp-_lastTap > .3 ? 0 : masks[_part];
     _lastTap = touch.timestamp;
+    _start = [touch locationInView:self];
+    _moved = NO;
     if (_part > Cross) {
         _flash = YES;
         double time = _lastTap;
@@ -226,6 +235,8 @@ static const CGFloat travel = .56, thumbSize = .5;
     return YES;
 }
 - (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    CGPoint at = [touch locationInView:self];
+    if (hypot(at.x-_start.x,at.y-_start.y) > FINGER_SLOP) _moved = YES;
     if (_down && _part <= Cross) [self track:touch];
     return _down;
 }
@@ -243,7 +254,19 @@ static const CGFloat travel = .56, thumbSize = .5;
     [self press:NO];
     [self drawThumb];
 }
+// A stick does nothing with a short, still tap, and often covers a menu. The game gets it, once it can't become L3 or R3.
+- (void)passTap:(UITouch *)touch {
+    CGPoint at = [touch locationInView:self];
+    if (_part > Right || _bits || _moved || touch.timestamp-_lastTap > .25) return;
+    UIWindow *window = self.window;
+    CGPoint point = [self convertPoint:at toView:window];
+    double time = _lastTap;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (self.lastTap == time) daisy_tap(window, point);
+    });
+}
 - (void)endTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    [self passTap:touch];
     [self releaseKey];
     [self sendActionsForControlEvents:UIControlEventValueChanged];
 }
@@ -259,6 +282,8 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     *const fpsKey = @"DaisyPadFPS", *const hapticKey = @"DaisyPadHaptics",
     *const restKey = @"DaisyRestBetweenFrames", *const spinKey = @"DaisyRestWaitingThreads",
     *const statsKey = @"DaisyPerfDetails", *const metalKey = @"DaisyMetalHUD";
+static NSString *const linesKey = @"DaisyResolution";
+static const int lineChoices[] = {0, 540, 720, 900, 1080};
 
 // The runtime's own replace these where a game waiting on the clock (k32_core.c), or a thread waiting for another in a
 // loop (arm64/spin.h), can be given rests.
@@ -321,6 +346,209 @@ __attribute__((weak)) int pe2_spin_rest(int on) { (void)on; return 0; }
 }
 @end
 
+// The system keyboard as a Windows one. Each character goes to the game as the key a US keyboard types it with and as text;
+// one that no key types goes as text alone. Keys are sent one after another, each down long enough to be read.
+@interface DaisyKeyboard : UIView <UIKeyInput>
+@property(nonatomic,copy) void (^changed)(void);          // opened or closed
+- (void)press:(int)vk;
+- (void)letGo;
+@end
+typedef struct { int vk, shift, ch; } Typed;
+enum { Ctrl, Shift, Alt, Modifiers };
+enum { Off, Once, Locked };
+static const int modifierKeys[] = {0x11, 0x10, 0x12};
+@implementation DaisyKeyboard {
+    UIInputView *_bar;
+    UIButton *_mods[Modifiers];
+    int _held[Modifiers];
+    double _tapped[Modifiers];
+    NSMutableArray<NSValue *> *_queue;
+    BOOL _busy, _ownShift;
+    unsigned _run;                // counts letGo, so that a wait from before it ends there
+    Typed _now;
+    NSString *_hard;              // typed on a hardware keyboard, which the game has had already
+    double _hardTime;
+}
+@synthesize autocorrectionType, autocapitalizationType, spellCheckingType, smartQuotesType, smartDashesType, smartInsertDeleteType, inlinePredictionType, keyboardAppearance;
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    _queue = [NSMutableArray array];
+    self.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    self.spellCheckingType = UITextSpellCheckingTypeNo;
+    self.smartQuotesType = UITextSmartQuotesTypeNo;
+    self.smartDashesType = UITextSmartDashesTypeNo;
+    self.smartInsertDeleteType = UITextSmartInsertDeleteTypeNo;
+    self.inlinePredictionType = UITextInlinePredictionTypeNo;
+    return self;
+}
+- (BOOL)canBecomeFirstResponder { return YES; }
+- (BOOL)hasText { return YES; }                          // the game knows; Backspace always works
+- (BOOL)becomeFirstResponder {
+    BOOL open = [super becomeFirstResponder];
+    if (_changed) _changed();
+    return open;
+}
+- (BOOL)resignFirstResponder {
+    BOOL closed = [super resignFirstResponder];
+    if (closed) { [self letGo]; if (_changed) _changed(); }
+    return closed;
+}
+
+- (void)send:(Typed)key {
+    [_queue addObject:[NSValue valueWithBytes:&key objCType:@encode(Typed)]];
+    if (!_busy) [self next];
+}
+- (void)next {
+    if (!_queue.count) { _busy = NO; return; }
+    _busy = YES;
+    [_queue.firstObject getValue:&_now size:sizeof _now];
+    [_queue removeObjectAtIndex:0];
+    _ownShift = _now.shift && !_held[Shift];
+    if (_ownShift) daisy_key(0x10,1,0);
+    BOOL command = _held[Ctrl] || _held[Alt];              // Ctrl+C is a command, not a C
+    daisy_key(_now.vk,1,command && _now.vk ? 0 : _now.ch);
+    double start = CACurrentMediaTime();
+    [self wait:start frames:daisy_frames() then:@selector(lift)];
+}
+- (void)lift {
+    if (_now.vk) daisy_key(_now.vk,0,0);
+    if (_ownShift) daisy_key(0x10,0,0);
+    _ownShift = NO; _now.vk = 0;
+    for (int i=0; i<Modifiers; i++) if (_held[i] == Once) [self hold:i as:Off];
+    if (!_queue.count) { _busy = NO; return; }
+    [self wait:CACurrentMediaTime() frames:daisy_frames() then:@selector(next)];    // up for as long: "ll" is two presses
+}
+- (void)wait:(double)start frames:(uint64_t)frames then:(SEL)step {
+    __weak typeof(self) weak = self;
+    unsigned run = _run;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        typeof(self) me = weak;
+        if (!me || me->_run != run) return;
+        double t = CACurrentMediaTime()-start;
+        uint64_t now = daisy_frames();
+        if (t < .03 || (now && now < frames+2 && t < .1)) { [me wait:start frames:frames then:step]; return; }
+        if (step == @selector(lift)) [me lift]; else [me next];
+    });
+}
+- (void)press:(int)vk { [self send:(Typed){vk,0,0}]; }
+
+- (void)insertText:(NSString *)text {
+    if (_hard.length && [text isEqualToString:_hard] && CACurrentMediaTime()-_hardTime < .1) { _hard = nil; return; }
+    for (NSUInteger i=0; i<text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if (_held[Shift]) c = char_with_shift(c);
+        int shift, vk = key_of_char(c,&shift);
+        [self send:(Typed){vk, shift, c < 32 ? 0 : c}];    // Return and Tab: the runtime makes the character
+    }
+}
+- (void)deleteBackward {
+    if ([_hard isEqualToString:@"\b"] && CACurrentMediaTime()-_hardTime < .1) { _hard = nil; return; }
+    [self press:8];
+}
+// The app's root controller takes hardware keys, and this view isn't below it.
+- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    [self.window.rootViewController pressesBegan:presses withEvent:event];
+    for (UIPress *press in presses) if (press.key) {
+        _hard = press.key.keyCode == UIKeyboardHIDUsageKeyboardDeleteOrBackspace ? @"\b" :
+                press.key.keyCode == UIKeyboardHIDUsageKeyboardReturnOrEnter ? @"\n" : press.key.characters;
+        _hardTime = CACurrentMediaTime();
+    }
+}
+- (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    [self.window.rootViewController pressesEnded:presses withEvent:event];
+}
+- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    [self.window.rootViewController pressesCancelled:presses withEvent:event];
+}
+
+- (void)hold:(int)i as:(int)state {
+    if (!_held[i] != !state) daisy_key(modifierKeys[i],state != Off,0);
+    _held[i] = state;
+    UIButtonConfiguration *look = state ? UIButtonConfiguration.filledButtonConfiguration : UIButtonConfiguration.grayButtonConfiguration;
+    look.title = _mods[i].configuration.title;
+    look.contentInsets = _mods[i].configuration.contentInsets;
+    if (state == Locked) {
+        look.image = [UIImage systemImageNamed:@"lock.fill" withConfiguration:[UIImageSymbolConfiguration configurationWithScale:UIImageSymbolScaleSmall]];
+        look.imagePadding = 4;
+    }
+    _mods[i].configuration = look;
+    _mods[i].selected = state != Off;
+    _mods[i].accessibilityValue = state == Locked ? @"Locked" : state ? @"Held for one key" : nil;
+}
+- (void)modifier:(UIButton *)button {
+    int i = (int)button.tag;
+    double now = CACurrentMediaTime();
+    [self hold:i as:_held[i] == Off ? Once : _held[i] == Once && now-_tapped[i] < .4 ? Locked : Off];
+    _tapped[i] = now;
+}
+- (void)letGo {                                            // nothing stays down once the keyboard is gone
+    [_queue removeAllObjects];
+    _run++;
+    if (_now.vk) daisy_key(_now.vk,0,0);
+    if (_ownShift) daisy_key(0x10,0,0);
+    _now.vk = 0; _ownShift = NO; _busy = NO;
+    for (int i=0; i<Modifiers; i++) if (_held[i]) [self hold:i as:Off];
+}
+- (void)barKey:(UIButton *)button { [self press:(int)button.tag]; }
+- (void)done { [self resignFirstResponder]; }
+
+- (UIButton *)barButton:(NSString *)title icon:(NSString *)icon label:(NSString *)label tag:(int)tag action:(SEL)action {
+    UIButtonConfiguration *look = UIButtonConfiguration.grayButtonConfiguration;
+    look.title = title;
+    if (icon) look.image = [UIImage systemImageNamed:icon withConfiguration:[UIImageSymbolConfiguration configurationWithScale:UIImageSymbolScaleSmall]];
+    look.contentInsets = NSDirectionalEdgeInsetsMake(6,12,6,12);
+    UIButton *button = [UIButton buttonWithConfiguration:look primaryAction:nil];
+    button.tag = tag;
+    button.accessibilityLabel = label;
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [button.widthAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    return button;
+}
+- (UIView *)inputAccessoryView {
+    if (_bar) return _bar;
+    _bar = [[UIInputView alloc] initWithFrame:CGRectMake(0,0,320,50) inputViewStyle:UIInputViewStyleKeyboard];
+    _bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    UIStackView *keys = [UIStackView new];
+    keys.spacing = 6;
+    SEL key = @selector(barKey:), modifier = @selector(modifier:);
+    [keys addArrangedSubview:[self barButton:@"Esc" icon:nil label:@"Escape" tag:0x1b action:key]];
+    [keys addArrangedSubview:[self barButton:@"Tab" icon:nil label:@"Tab" tag:9 action:key]];
+    NSArray *titles = @[@"Ctrl",@"Shift",@"Alt"], *labels = @[@"Control",@"Shift",@"Alt"];
+    for (int i=0; i<Modifiers; i++) {
+        _mods[i] = [self barButton:titles[i] icon:nil label:labels[i] tag:i action:modifier];
+        _mods[i].accessibilityHint = @"Holds for the next key. Double-tap quickly to lock.";
+        [keys addArrangedSubview:_mods[i]];
+    }
+    NSArray *arrows = @[@"left",@"up",@"right",@"down"];     // 0x25 to 0x28
+    for (int i=0; i<4; i++) [keys addArrangedSubview:[self barButton:nil icon:[@"arrow." stringByAppendingString:arrows[i]]
+        label:[arrows[i] stringByAppendingString:@" arrow"].capitalizedString tag:0x25+i action:key]];
+    for (int i=1; i<=12; i++) {
+        NSString *name = [NSString stringWithFormat:@"F%d",i];
+        [keys addArrangedSubview:[self barButton:name icon:nil label:name tag:0x6f+i action:key]];
+    }
+    UIScrollView *scroll = [UIScrollView new];
+    scroll.showsHorizontalScrollIndicator = NO;
+    UIButton *done = [self barButton:@"Done" icon:nil label:@"Close keyboard" tag:0 action:@selector(done)];
+    UIButtonConfiguration *look = UIButtonConfiguration.plainButtonConfiguration;
+    look.title = @"Done";
+    done.configuration = look;
+    [done setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    for (UIView *view in @[scroll,done]) { view.translatesAutoresizingMaskIntoConstraints = NO; [_bar addSubview:view]; }
+    keys.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:keys];
+    UILayoutGuide *safe = _bar.safeAreaLayoutGuide, *inside = scroll.contentLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor], [scroll.trailingAnchor constraintEqualToAnchor:done.leadingAnchor],
+        [scroll.topAnchor constraintEqualToAnchor:_bar.topAnchor], [scroll.heightAnchor constraintEqualToConstant:50],
+        [done.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8], [done.centerYAnchor constraintEqualToAnchor:scroll.centerYAnchor],
+        [keys.leadingAnchor constraintEqualToAnchor:inside.leadingAnchor constant:8], [keys.trailingAnchor constraintEqualToAnchor:inside.trailingAnchor constant:-8],
+        [keys.topAnchor constraintEqualToAnchor:inside.topAnchor constant:6], [keys.bottomAnchor constraintEqualToAnchor:inside.bottomAnchor constant:-6],
+        [keys.heightAnchor constraintEqualToConstant:38]]];
+    return _bar;
+}
+@end
+
 // A settings list with fixed rows: each group is a title, its cells and a note.
 @interface DaisySettings : UITableViewController
 @property NSArray<NSArray *> *groups;
@@ -340,17 +568,29 @@ __attribute__((weak)) int pe2_spin_rest(int on) { (void)on; return 0; }
 }
 @end
 
+static BOOL covered;
+int daisy_covered(void) { return covered; }
+// How far the picture slides so that a point at y stays in sight above edge: to the middle of what is left, never past the keyboard's height.
+static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
+    return y <= edge-44 ? 0 : MIN(height-edge, y-edge/2);
+}
+
 @interface DaisyTouchPad : UIView <UIAdaptivePresentationControllerDelegate>
 @end
 
 @implementation DaisyTouchPad {
     DaisyKey *_keys[Count];
     UIView *_controls;
-    UIButton *_gear;
+    UIButton *_gear, *_type;
+    DaisyKeyboard *_keyboard;
+    CGPoint _touched;                // the last touch that went to the game, and when
+    double _touchedTime;
+    BOOL _offered;                   // the keyboard opened by itself, for a text field
     UILabel *_status, *_percent, *_fps;
     DaisyStats *_details;
     UISwitch *_show, *_autoHide, *_debug, *_counter, *_haptics, *_rest, *_spin, *_stats, *_metal;
     UISlider *_opacity;
+    UISegmentedControl *_lines;
     BOOL _asleep, _open, _pad;       // _pad: the game reads a controller
     CGRect _safe;
     NSTimer *_timer, *_fpsTimer;
@@ -365,12 +605,17 @@ __attribute__((weak)) int pe2_spin_rest(int on) { (void)on; return 0; }
     return toggle;
 }
 
-- (UIButton *)button:(NSString *)icon label:(NSString *)label {
+- (UIButton *)button:(NSString *)icon label:(NSString *)label action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     button.accessibilityLabel = label;
     button.tintColor = UIColor.whiteColor;
     [button setImage:symbol(icon,18) forState:UIControlStateNormal];
-    [button addTarget:self action:@selector(menu) forControlEvents:UIControlEventTouchUpInside];
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    button.backgroundColor = ink(0x101722,.73);
+    button.layer.cornerRadius = 22;
+    button.layer.borderWidth = 1;
+    button.layer.borderColor = ink(0xffffff,.42).CGColor;
+    [self addSubview:button];
     return button;
 }
 
@@ -386,6 +631,10 @@ __attribute__((weak)) int pe2_spin_rest(int on) { (void)on; return 0; }
     _debug = [self toggle:traceKey];
     if (pe2_clock_rest([prefs boolForKey:restKey])) _rest = [self toggle:restKey];
     if (pe2_spin_rest([prefs boolForKey:spinKey])) _spin = [self toggle:spinKey];
+    _lines = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"540", @"720", @"900", @"1080"]];
+    _lines.selectedSegmentIndex = 0;
+    for (int i = 1; i < 5; i++) if (lineChoices[i] == [prefs integerForKey:linesKey]) _lines.selectedSegmentIndex = i;
+    [_lines addTarget:self action:@selector(changed) forControlEvents:UIControlEventValueChanged];
     _percent = [UILabel new];
     _percent.font = [UIFont monospacedDigitSystemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleBody].pointSize weight:UIFontWeightRegular];
     _percent.textColor = UIColor.secondaryLabelColor;
@@ -435,6 +684,8 @@ __attribute__((weak)) int pe2_spin_rest(int on) { (void)on; return 0; }
     if (_pad) [groups addObject:@[@"Controller", @[[self row:@"Show Controls" with:_show], [self opacityRow],
         [self row:@"Auto-Hide" with:_autoHide], [self row:@"Haptics" with:_haptics]],
         @"Auto-Hide fades the controls 10 seconds after your last touch. Double-tap a stick for L3 or R3."]];
+    if (daisy_lines_used()) [groups addObject:@[@"Picture", @[[self row:@"Resolution" with:_lines]],
+        @"Auto lowers the resolution when the graphics chip can't keep up and raises it when there is room. The game may pause briefly when it changes."]];
     [groups addObject:@[@"Performance", @[[self row:@"FPS Counter" with:_counter], [self row:@"Performance Details" with:_stats],
         [self row:@"Metal HUD" with:_metal]],
         @"Details show what limits the frame rate. The Metal HUD is Apple's own and covers what the graphics chip does."]];
@@ -482,12 +733,12 @@ __attribute__((weak)) int pe2_spin_rest(int on) { (void)on; return 0; }
         [_controls addSubview:key];
         _keys[i] = key;
     }
-    _gear = [self button:@"gearshape.fill" label:@"Controller settings"];
-    _gear.backgroundColor = ink(0x101722,.73);
-    _gear.layer.cornerRadius = 22;
-    _gear.layer.borderWidth = 1;
-    _gear.layer.borderColor = ink(0xffffff,.42).CGColor;
-    [self addSubview:_gear];
+    _gear = [self button:@"gearshape.fill" label:@"Controller settings" action:@selector(menu)];
+    _type = [self button:@"keyboard" label:@"Keyboard" action:@selector(typing)];
+    _keyboard = [DaisyKeyboard new];
+    [self addSubview:_keyboard];
+    __weak typeof(self) weak = self;
+    _keyboard.changed = ^{ [weak typingChanged]; };
     _status = [UILabel new];
     _status.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightMedium];
     _status.layer.cornerRadius = 9;
@@ -513,11 +764,16 @@ __attribute__((weak)) int pe2_spin_rest(int on) { (void)on; return 0; }
     [nc addObserver:self selector:@selector(appear) name:@"DaisyFirstFrame" object:nil];
     [nc addObserver:self selector:@selector(reset) name:UIApplicationWillResignActiveNotification object:nil];
     [nc addObserver:self selector:@selector(reset) name:UISceneWillDeactivateNotification object:nil];
+    [nc addObserver:_keyboard selector:@selector(letGo) name:UIApplicationWillResignActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(field:) name:@"DaisyTextField" object:nil];
+    [nc addObserver:self selector:@selector(keyboardMoved:) name:UIKeyboardWillChangeFrameNotification object:nil];
     return self;
 }
 
 - (void)activate {
     _pad = YES;
+    _safe = CGRectNull;              // the keyboard button makes room for Menu
+    [self setNeedsLayout];
     [self appear];
 }
 // A game that never reads a controller still gets the settings and the numbers.
@@ -562,6 +818,7 @@ __attribute__((weak)) int pe2_spin_rest(int on) { (void)on; return 0; }
     _keys[Back].frame = box(center-54,top,54,46);
     _keys[Start].frame = box(center+54,top,54,46);
     _gear.frame = box(center,top,44,44);
+    _type.frame = box(center+(_pad ? 108 : 52),top,44,44);
     _status.frame = box(center,row+52,MIN(340,w),41);
     _fps.frame = box(center-116,top,62,22);
     [self placeDetails];
@@ -623,6 +880,11 @@ __attribute__((weak)) int pe2_spin_rest(int on) { (void)on; return 0; }
     haptics = _haptics.on;
     if (_rest) { [prefs setBool:_rest.on forKey:restKey]; pe2_clock_rest(_rest.on); }
     if (_spin) { [prefs setBool:_spin.on forKey:spinKey]; pe2_spin_rest(_spin.on); }
+    int lines = lineChoices[MAX(0, _lines.selectedSegmentIndex)];
+    [prefs setInteger:lines forKey:linesKey];
+    CGSize points = self.bounds.size;
+    CGFloat most = MIN(points.width, points.height) * UIScreen.mainScreen.scale;
+    if (most > 0) daisy_set_lines(lines, (int)most);
     [prefs setBool:_stats.on forKey:statsKey];
     [prefs setBool:_metal.on forKey:metalKey];
     daisy_metal_hud(_metal.on);
@@ -658,13 +920,55 @@ __attribute__((weak)) int pe2_spin_rest(int on) { (void)on; return 0; }
 }
 - (void)dealloc { [_timer invalidate]; [_fpsTimer invalidate]; }
 
+- (void)typing {
+    _offered = NO;
+    if (_keyboard.isFirstResponder) [_keyboard resignFirstResponder]; else [_keyboard becomeFirstResponder];
+}
+- (void)typingChanged {
+    BOOL open = _keyboard.isFirstResponder;
+    _type.tintColor = open ? accent() : UIColor.whiteColor;
+    _type.accessibilityValue = open ? @"Open" : nil;
+    if (!open) _offered = NO;
+    [self cover:open || _open];
+}
+- (void)cover:(BOOL)on {
+    if (covered == on) return;
+    covered = on;
+    [NSNotificationCenter.defaultCenter postNotificationName:@"DaisyCovered" object:nil];
+}
+// A text field of the program's took or lost the focus. After a tap the keyboard comes by itself, as in any app.
+- (void)field:(NSNotification *)note {
+    BOOL on = [note.object boolValue];
+    if (on && !_open && !_keyboard.isFirstResponder) {
+        if (CACurrentMediaTime()-_touchedTime < 1) _offered = [_keyboard becomeFirstResponder];
+        else { [self wake]; _type.tintColor = accent(); }
+    } else if (!on) {
+        if (_offered) [_keyboard resignFirstResponder];
+        else if (!_keyboard.isFirstResponder) _type.tintColor = UIColor.whiteColor;
+    }
+}
+// The picture slides up when the keyboard would cover what was tapped last. It keeps its size, and so the game's resolution.
+- (void)keyboardMoved:(NSNotification *)note {
+    UIView *view = self.window.rootViewController.view;
+    if (!view) return;
+    CGRect to = [self convertRect:[note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue] fromCoordinateSpace:self.window.screen.coordinateSpace];
+    CGFloat edge = _keyboard.isFirstResponder && CGRectGetMaxY(to) >= CGRectGetMaxY(self.bounds)-1 ? CGRectGetMinY(to) : CGRectGetMaxY(self.bounds);
+    CGFloat up = daisy_slide(_touched.y,edge,self.bounds.size.height);
+    CGRect bounds = view.bounds;
+    if (bounds.origin.y == up) return;
+    bounds.origin.y = up;
+    [UIView animateWithDuration:[note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue] animations:^{ view.bounds = bounds; }];
+}
+
 - (void)menu {
+    [_keyboard resignFirstResponder];
     UIViewController *root = self.window.rootViewController;
     if (!root || root.presentedViewController) return;
     [self reset];
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [self changed];
     _open = YES;
+    [self cover:YES];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[self settings]];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
     nav.preferredContentSize = CGSizeMake(480,560);
@@ -690,6 +994,7 @@ __attribute__((weak)) int pe2_spin_rest(int on) { (void)on; return 0; }
 - (void)presentationControllerDidDismiss:(UIPresentationController *)controller { [self settingsClosed]; }
 - (void)settingsClosed {
     _open = NO;
+    [self cover:NO];
     self.userInteractionEnabled = YES;
     [self wake];
 }
@@ -700,13 +1005,13 @@ __attribute__((weak)) int pe2_spin_rest(int on) { (void)on; return 0; }
     [self reset];
     [UIView animateWithDuration:.32 animations:^{
         self->_controls.alpha = 0;
-        self->_gear.alpha = .48;
+        self->_gear.alpha = self->_type.alpha = .48;
     }];
 }
 - (void)wake {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     _asleep = NO;
-    _gear.alpha = 1;
+    _gear.alpha = _type.alpha = 1;
     _controls.alpha = _show.on ? _opacity.value : 0;
     if (!_pad || (_show.on && _autoHide.on))
         [self performSelector:@selector(sleepPad) withObject:nil afterDelay:10];
@@ -714,6 +1019,10 @@ __attribute__((weak)) int pe2_spin_rest(int on) { (void)on; return 0; }
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *target = [super hitTest:point withEvent:event];
     if (target != self && target != _controls) return target;
+    if (event.type == UIEventTypeTouches) {
+        _touched = CGPointMake(point.x,point.y+self.window.rootViewController.view.bounds.origin.y);
+        _touchedTime = CACurrentMediaTime();
+    }
     // The gaps belong to the guest canvas, even on the first tap after a fade.
     // Defer revealing buttons until UIKit has assigned this touch to the canvas.
     if (_asleep && event.type == UIEventTypeTouches) {

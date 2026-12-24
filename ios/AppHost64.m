@@ -26,7 +26,9 @@
 extern const w64_mod *const app_mods[];
 extern void w64_prepare(const w64_mod *, int, char **);
 extern int w64_map_images(char *err, size_t errcap);
+extern void w64_ios_host_sized(UIView *host);
 extern void w64_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down);
+extern int w64_ios_wants_lock(void);
 
 __attribute__((weak)) const char *daisy64_ios_app_name = NULL;
 __attribute__((weak)) const char *daisy64_ios_sub = NULL;
@@ -103,6 +105,11 @@ static NSURL *prepareWritableDataDir(NSError **error) {
     ]];
 }
 
+- (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; w64_ios_host_sized(self.canvasHost); }
+/* PC games are made for a wide screen: a phone held upright when the game starts turns the picture, not the game. */
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+/* A program that holds the pointer gets an iPad's mouse as movement (w64/user32.m). iPadOS may refuse. */
+- (BOOL)prefersPointerLocked { return w64_ios_wants_lock(); }
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
 /* A thumb on a stick near an edge plays the game: iOS takes a second swipe there for its own gestures. */

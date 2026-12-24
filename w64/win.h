@@ -77,8 +77,16 @@ U(SetCaretPos, int, int x, int y) { g_car.x = x; g_car.y = y; blink(1); return 1
 U(GetCaretPos, int, int32_t *p) { p[0] = g_car.x; p[1] = g_car.y; return 1; }
 U(SetCaretBlinkTime, int, uint32_t t) { return 1; }
 /* focus */
+#if TARGET_OS_IOS
+/* a field to type in: the app offers its keyboard (ios/TouchController.m) */
+static int text_field(w64win *w) { return !(w->style & 0x800) && (!strcasecmp(w->cls, "Edit") || !strncasecmp(w->cls, "RichEdit", 8)); }
+#endif
 static w64win *g_cap, *g_hov;
-static w64win *setfocus(w64win *w) { w64win *o = g_focus; if (o == w) return o; g_focus = w; if (w) top(w)->lastf = w; if (W(o)) wsend(o, 8, (uint64_t)w, 0); if (g_focus == w && w) wsend(w, 7, (uint64_t)o, 0); if (trace()) fprintf(stderr, "focus %p %s\n", w, w ? w->cls : ""); return o; }
+static w64win *setfocus(w64win *w) { w64win *o = g_focus; if (o == w) return o; g_focus = w;
+#if TARGET_OS_IOS
+    { int was = W(o) && text_field(o), now = W(w) && text_field(w); if (was || now) dispatch_async(dispatch_get_main_queue(), ^{ [NSNotificationCenter.defaultCenter postNotificationName:@"DaisyTextField" object:@(now)]; }); }
+#endif
+    if (w) top(w)->lastf = w; if (W(o)) wsend(o, 8, (uint64_t)w, 0); if (g_focus == w && w) wsend(w, 7, (uint64_t)o, 0); if (trace()) fprintf(stderr, "focus %p %s\n", w, w ? w->cls : ""); return o; }
 U(SetFocus, void *, void *h) { w64win *w = W(h); if (h && !w) return 0; if (w && !usable(w)) return 0; return setfocus(w); }
 U(GetFocus, void *, void) { return W(g_focus) && g_focus->tid == self() ? g_focus : 0; }
 U(GetActiveWindow, void *, void) { return W(g_focus) ? top(g_focus) : 0; }
@@ -111,7 +119,7 @@ static int setpos(w64win *w, void *after, int x, int y, int cx, int cy, uint32_t
     int nx = f & 2 ? w->rx : x, ny = f & 2 ? w->ry : y, nw = f & 1 ? w->rw : cx, nh = f & 1 ? w->rh : cy; int mv = nx != ox || ny != oy, sz = nw != ow || nh != oh;
     if (w->parent) { if (vis && (mv || sz)) under(w); w->rx = nx; w->ry = ny; w->rw = nw; w->rh = nh; if (!(f & 4) && w->parent) { relink(w, after == (void *)-1 || after == (void *)-2 ? 0 : after); } if (vis && mv && !sz) invalall(w); }
 #if TARGET_OS_IOS
-    else { if (!nw || !nh) { nw = imax(nw, 1); nh = imax(nh, 1); } w->rx = nx; w->ry = ny; w->rw = nw; w->rh = nh; if (w->win && (mv || sz)) { on_main(^{ UIView *host = w64_ios_host_view(); if (host && !w->owner) w->win.frame = host.bounds; else w->win.frame = CGRectMake(nx, ny, nw, nh); }); } if (!(f & 4) && w->win && w->shown && !(f & 0x10)) on_main(^{ if (w->win.superview) [w->win.superview bringSubviewToFront:w->win]; }); }
+    else { if (!nw || !nh) { nw = imax(nw, 1); nh = imax(nh, 1); } w->rx = nx; w->ry = ny; w->rw = nw; w->rh = nh; if (w->win && (mv || sz)) { on_main(^{ UIView *host = w64_ios_host_view(); if (host && !w->owner) w->win.frame = host.bounds; else w->win.frame = w64_ios_rect(nx, ny, nw, nh); [w->win setNeedsLayout]; /* a size of its own is answered with the screen's */ }); } if (!(f & 4) && w->win && w->shown && !(f & 0x10)) on_main(^{ if (w->win.superview) [w->win.superview bringSubviewToFront:w->win]; }); }
 #else
     else { if (!nw || !nh) { nw = imax(nw, 1); nh = imax(nh, 1); } w->rx = nx; w->ry = ny; w->rw = nw; w->rh = nh; if (w->win && (mv || sz)) { NSRect c = w64_host_rect(nx, ny, nw, nh); on_main(^{ [w->win setFrame:[w->win frameRectForContentRect:c] display:YES]; }); } if (!(f & 4) && w->win && w->shown && !(f & 0x10)) on_main(^{ [w->win orderFront:nil]; }); }
 #endif
@@ -170,7 +178,7 @@ typedef struct hm hm; static void setmenu(w64win *w, hm *m); static hm *loadmenu
 static void mkns(w64win *o, uint32_t style, uint32_t ex, int x, int y, int w, int h) { (void)style; (void)ex;
     on_main(^{ @autoreleasepool {
         UIView *host = w64_ios_host_view();
-        CGRect fr = (host && !o->owner) ? host.bounds : CGRectMake(x, y, w, h);
+        CGRect fr = (host && !o->owner) ? host.bounds : w64_ios_rect(x, y, w, h);
         W64View *v = [[W64View alloc] initWithFrame:fr];
         v->w = o;
         v.backgroundColor = UIColor.blackColor;

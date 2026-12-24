@@ -59,7 +59,16 @@ static char *g_doc[0x10000 - 0x100];
 /* named pipes: below, after the events they signal */
 static int pipe_is(int fd); static void pipe_close(int fd); static uint64_t pipe_open(const char *name); static void share_close(int fd);
 static int pipe_rw(int fd, void *b, uint32_t n, uint32_t *got, uint64_t *ov, int wr);
+#if TARGET_OS_IOS
+#include "keep_log.h"
+#else
+#define keeplog_close(fd) 0
+#define keeplog_open(fd, writes) (void)0
+#define keeplog_dup(from, to) (void)0
+#define keeplog_write(fd, b, n) (void)0
+#endif
 K(CloseHandle, int, uint64_t h) { if (h > 0x10000) w64_unname(h); w64_timer_close((void *)h);
+    if (h >= 0x100 && h < 0x10000 && keeplog_close((int)h - 0x100)) return 1;
     if (h >= 0x100 && h < 0x10000) { pipe_close((int)h - 0x100); share_close((int)h - 0x100); void w64_iocp_forget(uint64_t); w64_iocp_forget(h); int r = !close((int)h - 0x100); char *d = g_doc[h - 0x100]; if (d) { g_doc[h - 0x100] = 0; unlink(d); free(d); } return r; }
     return 1; }
 /* condition variables live in the program's 8-byte slot as a pointer */
@@ -162,7 +171,20 @@ const char *w64_mod_realcase(const char *nm) { return mod_realcase(nm); }   /* l
 K(GetModuleFileNameA, uint32_t, void *h, char *b, uint32_t n) { const char *nm = w64_main ? w64_main->name : "app.exe"; const w64_mod *w64_mod_at(uint64_t), *q = h ? w64_mod_at((uint64_t)h) : 0; if (q) nm = q->name; else if (h && (uint64_t)h > 0x10000) nm = W64_NATNAME(h); nm = mod_realcase(nm); char s[512]; int k = snprintf(s, 512, W64_PATHFMT, w64_exedir(), nm); for (int i = 0; i <= k && i < (int)n; i++) b[i] = s[i]; if (k >= (int)n) { if (n) b[n - 1] = 0; err(122); return n; } return k; }
 K(GetModuleFileNameW, uint32_t, void *h, uint16_t *b, uint32_t n) { const char *nm = w64_main ? w64_main->name : "app.exe"; const w64_mod *w64_mod_at(uint64_t), *q = h ? w64_mod_at((uint64_t)h) : 0; if (q) nm = q->name; else if (h && (uint64_t)h > 0x10000) nm = W64_NATNAME(h); nm = mod_realcase(nm); char s[512]; snprintf(s, 512, W64_PATHFMT, w64_exedir(), nm); uint16_t t[512]; int k = mod_u16(s, t, 512); for (int i = 0; i <= k && i < (int)n; i++) b[i] = t[i]; if (k >= (int)n) { if (n) b[n - 1] = 0; err(122); return n; } return k; }
 K(GetSystemInfo, void, uint32_t *s) { memset(s, 0, 48); s[0] = 9; s[1] = 4096; ((uint64_t *)s)[1] = 0x10000; ((uint64_t *)s)[2] = 0x7ffffffeffffull; int n = 1; size_t z = 4; sysctlbyname("hw.logicalcpu", &n, &z, 0, 0); ((uint64_t *)s)[3] = n >= 64 ? ~0ull : (1ull << n) - 1; s[8] = n; s[9] = 8664; s[10] = 0x10000; ((uint16_t *)s)[22] = 6; }
-K(GlobalMemoryStatusEx, int, uint32_t *s) { uint64_t m = 0; size_t z = 8; sysctlbyname("hw.memsize", &m, &z, 0, 0); uint64_t *q = (uint64_t *)s; s[1] = 50; q[1] = m; q[2] = m / 2; q[3] = m * 2; q[4] = m; q[5] = 0x7ffffffe0000ull; q[6] = q[5] / 2; return 1; }
+/* what the system lets this app use before it stops it, or 0 where only the machine is the limit. A program that asks how
+   much memory there is chooses what to load by the answer. */
+#if TARGET_OS_IOS
+#include <mach/mach.h>
+#include <os/proc.h>
+#endif
+uint64_t w64_memory_limit(void) {
+    static _Atomic uint64_t known; uint64_t l = known; if (l) return l == 1 ? 0 : l;
+    const char *e = getenv("W64_MEMORY_MB"); l = e ? strtoull(e, 0, 0) << 20 : 0;
+#if TARGET_OS_IOS
+    if (!l) { task_vm_info_data_t v = {0}; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n); uint64_t left = os_proc_available_memory(); if (left) l = left + v.phys_footprint; }
+#endif
+    known = l ? l : 1; return l; }
+K(GlobalMemoryStatusEx, int, uint32_t *s) { uint64_t m = 0, l = w64_memory_limit(); size_t z = 8; sysctlbyname("hw.memsize", &m, &z, 0, 0); if (l && l < m) m = l; uint64_t *q = (uint64_t *)s; s[1] = 50; q[1] = m; q[2] = m / 2; q[3] = m * 2; q[4] = m; q[5] = 0x7ffffffe0000ull; q[6] = q[5] / 2; return 1; }
 K(GetCPInfo, int, uint32_t cp, uint32_t *i) { memset(i, 0, 20); i[0] = 1; ((uint8_t *)i)[4] = '?'; return 1; }
 K(GetConsoleMode, int, void *h, uint32_t *m) { err(6); return 0; }
 K(GetFileType, uint32_t, uint64_t h) { struct stat s; if (h < 0x100 || fstat((int)h - 0x100, &s)) return 0; return S_ISREG(s.st_mode) ? 1 : S_ISCHR(s.st_mode) ? 2 : 3; }
@@ -206,7 +228,8 @@ K(LocalFree, void *, void *p) { free(p); return 0; }
 /* reserve and commit are the same here: memory is only used when touched. Placement at 64 KB like Windows. */
 /* every reservation, so VirtualFree and a later commit find it; grows with the program (a fixed 16384 entries left the
    rest unrecorded: never freed, and a commit inside them made a new mapping) */
-static struct vae { uint64_t a, n; } *g_va; static int g_vacap; static pthread_mutex_t g_vam = PTHREAD_MUTEX_INITIALIZER;
+static struct vae { uint64_t a, n, only; } *g_va;   /* only: the bytes asked for, while nothing in it was committed */
+static int g_vacap; static pthread_mutex_t g_vam = PTHREAD_MUTEX_INITIALIZER;
 /* On arm64 the program's code runs as lifted blocks, never from its own pages: they are never executable, so a jump into
    them faults and is handled (a64glue.c). Executable requests become readable ones there. */
 #if defined(__aarch64__)
@@ -235,15 +258,35 @@ K(VirtualAlloc, void *, uint64_t a, uint64_t n, uint32_t t, uint32_t p) {
     if (!n || n > 1ull << 46 || a > 1ull << 47) { err(87); return 0; }
     if (a && (t & 0x2000)) { n += a & 0xffff; a &= ~0xffffull; }   /* a reservation starts on the 64 KB allocation granularity, as on Windows */
     n = ((a & 4095) + n + 4095) & ~4095ull; a &= ~4095ull; pthread_mutex_lock(&g_vam); void *r = 0;
-    for (int i = 0; a && i < g_vacap; i++) if (g_va[i].n && a >= g_va[i].a && a + n <= g_va[i].a + g_va[i].n) { if (t & 0x2000) { pthread_mutex_unlock(&g_vam); err(487); return 0; } if (t & 0x1000) { uint64_t lo = hp_lo(a), hi = hp_hi(a + n);   /* a host page shared with other Windows pages keeps read+write */
+    for (int i = 0; a && i < g_vacap; i++) if (g_va[i].n && a >= g_va[i].a && a + n <= g_va[i].a + g_va[i].n) { if (t & 0x2000) { pthread_mutex_unlock(&g_vam); err(487); return 0; } if (t & 0x1000) { g_va[i].only = 0; uint64_t lo = hp_lo(a), hi = hp_hi(a + n);   /* a host page shared with other Windows pages keeps read+write */
         if (mprotect((void *)lo, hi - lo, (lo != a || hi != a + n) ? pr | PROT_READ | PROT_WRITE : pr) == 0) r = (void *)a; } pthread_mutex_unlock(&g_vam); return r; }
     if (a) { uint64_t w = hp_lo(a), wn = hp_hi(a + n) - w; void *q = mmap((void *)w, wn, t & 0x1000 ? pr : PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (q != (void *)w) { if (q != MAP_FAILED) munmap(q, wn); r = 0; } else { r = (void *)a; n = a + n - w; a = w; } }
     else { /* well above 4 GB, where Windows puts them: engines compress pointers on that assumption */ static uint64_t hint = 0x20000000000ull; uint8_t *m = mmap((void *)hint, n + 0x10000, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0); if (m != MAP_FAILED) { if ((uint64_t)m >= hint && (uint64_t)m < hint + (1ull << 40)) hint = (uint64_t)m + n + 0x10000; uint64_t b = ((uint64_t)m + 0xffff) & ~0xffffull; if (b > (uint64_t)m) munmap(m, b - (uint64_t)m); uint64_t e = (uint64_t)m + n + 0x10000; if (e > b + n) munmap((void *)(b + n), e - b - n); if (t & 0x1000) mprotect((void *)b, n, pr); r = (void *)b; } }
-    if (r) { int i = 0; while (i < g_vacap && g_va[i].n) i++; if (i == g_vacap) { int nc = g_vacap ? g_vacap * 2 : 16384; struct vae *nv = realloc(g_va, sizeof *nv * (size_t)nc); if (nv) { memset(nv + g_vacap, 0, sizeof *nv * (size_t)(nc - g_vacap)); g_va = nv; g_vacap = nc; } } if (i < g_vacap) { g_va[i].a = a ? a : (uint64_t)r; g_va[i].n = hp_hi(n); } } else err(8);
+    if (r) { int i = 0; while (i < g_vacap && g_va[i].n) i++; if (i == g_vacap) { int nc = g_vacap ? g_vacap * 2 : 16384; struct vae *nv = realloc(g_va, sizeof *nv * (size_t)nc); if (nv) { memset(nv + g_vacap, 0, sizeof *nv * (size_t)(nc - g_vacap)); g_va = nv; g_vacap = nc; } } if (i < g_vacap) { g_va[i].a = a ? a : (uint64_t)r; g_va[i].n = hp_hi(n); g_va[i].only = !a && !(t & 0x1000) ? n : 0; } } else { err(8);
+        static int said; if (!a && said < 8) { said++; uint64_t sum = 0; for (int i = 0; i < g_vacap; i++) sum += g_va[i].n; fprintf(stderr, "w64: no addresses left for %llu MB (the program holds %llu MB)\n", (unsigned long long)n >> 20, (unsigned long long)sum >> 20); } }
     if (getenv("W64_VA")) fprintf(stderr, "VA %llx+%llx t%x p%x -> %p\n", a, n, t, p, r);
     pthread_mutex_unlock(&g_vam); return r; }
-K(VirtualFree, int, uint64_t a, uint64_t n, uint32_t t) { if (getenv("W64_VA")) fprintf(stderr, "VF %llx+%llx t%x\n", a, n, t); int ok = 0; pthread_mutex_lock(&g_vam); for (int i = 0; i < g_vacap; i++) if (g_va[i].n && a >= g_va[i].a && a < g_va[i].a + g_va[i].n) { if (t & 0x8000) { munmap((void *)g_va[i].a, g_va[i].n); g_va[i].n = 0; } else { uint64_t end = g_va[i].a + g_va[i].n, s = a & ~4095ull, e; if (!n) { s = g_va[i].a; e = end; } else { if (n > end - a) break; e = (a + n + 4095) & ~4095ull; } s = hp_hi(s); e = hp_lo(e);   /* only whole host pages are dropped: a shared one still holds committed Windows pages */
+/* Windows has no plain way to ask for an address on a boundary, so a program that wants n bytes on an A boundary reserves
+   A - 4096 bytes more than it needs, rounds the address up, and keeps the rest for nothing. Unity takes 512 MB this way
+   for each 256 MB region; a phone has a few GB of addresses for everything, and ran out while the engine started. Such a
+   program then says which part it wants by decommitting exactly that part of a reservation it never committed. That
+   request does nothing else, so what lies outside it is given back. */
+static int va_trim(struct vae *v, uint64_t a, uint64_t n) {
+    uint64_t A = v->only + 4096 - n, ps = (uint64_t)getpagesize();
+    if (!v->only || !n || n >= v->only || A < 0x10000 || (A & (A - 1)) || a != ((v->a + A - 1) & ~(A - 1)) || ((a | n) & (ps - 1))) return 0;
+    uint64_t end = v->a + v->n;
+    if (a > v->a) munmap((void *)v->a, a - v->a);
+    if (end > a + n) munmap((void *)(a + n), end - a - n);
+    v->a = a; v->n = n; v->only = 0; return 1;
+}
+/* the reservation that holds a, for VirtualQuery: neighbours look like one region to the system */
+int w64_va_at(uint64_t a, uint64_t *base, uint64_t *end) {
+    int ok = 0; pthread_mutex_lock(&g_vam);
+    for (int i = 0; i < g_vacap && !ok; i++) if (g_va[i].n && a >= g_va[i].a && a - g_va[i].a < g_va[i].n) { *base = g_va[i].a; *end = g_va[i].a + g_va[i].n; ok = 1; }
+    pthread_mutex_unlock(&g_vam); return ok;
+}
+K(VirtualFree, int, uint64_t a, uint64_t n, uint32_t t) { if (getenv("W64_VA")) fprintf(stderr, "VF %llx+%llx t%x\n", a, n, t); int ok = 0; pthread_mutex_lock(&g_vam); for (int i = 0; i < g_vacap; i++) if (g_va[i].n && a >= g_va[i].a && a < g_va[i].a + g_va[i].n) { if (t & 0x8000) { munmap((void *)g_va[i].a, g_va[i].n); g_va[i].n = 0; } else if (!va_trim(&g_va[i], a, n)) { uint64_t end = g_va[i].a + g_va[i].n, s = a & ~4095ull, e; if (!n) { s = g_va[i].a; e = end; } else { if (n > end - a) break; e = (a + n + 4095) & ~4095ull; } s = hp_hi(s); e = hp_lo(e);   /* only whole host pages are dropped: a shared one still holds committed Windows pages */
             if (e > s && mmap((void *)s, e - s, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) break; } ok = 1; break; } pthread_mutex_unlock(&g_vam); return ok; }
 K(DisableThreadLibraryCalls, int, void *h) { return 1; }
 const char *w64_pgetenv(const char *); char **w64_penv(void); void w64_penv_changed(void);
@@ -302,6 +345,7 @@ static uint64_t cfile(const char *w, uint32_t acc, uint32_t disp, uint32_t sh) {
     int had = access(p, F_OK) == 0; if (disp == 1) fl |= O_CREAT | O_EXCL; else if (disp == 2) fl |= O_CREAT | O_TRUNC; else if (disp == 4) fl |= O_CREAT; else if (disp == 5) fl |= O_TRUNC;
     int d = open(p, fl, 0644); if (d < 0) { herrp(p); return ~0ull; }
     if (!share_open(d, acc, sh)) { close(d); err(32); return ~0ull; }
+    keeplog_open(d, (fl & O_ACCMODE) != O_RDONLY);
     err(had && (disp == 2 || disp == 4) ? 183 : 0); return 0x100 + d; }
 K(CreateFileA, uint64_t, const char *n, uint32_t acc, uint32_t sh, void *sa, uint32_t disp, uint32_t fl, void *t) { return cfile(n, acc, disp, sh); }
 K(CreateFileW, uint64_t, const uint16_t *n, uint32_t acc, uint32_t sh, void *sa, uint32_t disp, uint32_t fl, void *t) { char b[1024]; if (!wide(n, b, 1024)) return ~0ull; uint64_t h = cfile(b, acc, disp, sh);
@@ -313,7 +357,7 @@ K(CreateFileW, uint64_t, const uint16_t *n, uint32_t acc, uint32_t sh, void *sa,
    (w64_io_done). Before, the event was never set: a program waiting on it waited forever. */
 int w64_io_done(uint64_t h, uint64_t *ov, uint32_t n, uint32_t status);
 K(ReadFile, int, uint64_t h, void *b, uint32_t n, uint32_t *got, uint64_t *ov) { if (ov && h >= 0x100 && h < 0x10000 && pipe_is(FD(h))) return pipe_rw(FD(h), b, n, got, ov, 0); ssize_t r = ov ? pread(FD(h), b, n, ov[2]) : read(FD(h), b, n); if (got) *got = r < 0 ? 0 : (uint32_t)r; if (r < 0) { herr(); return 0; } if (ov) { if (!r && n) { ov[0] = 38; ov[1] = 0; err(38); return 0; } return w64_io_done(h, ov, (uint32_t)r, 0); } return 1; }
-K(WriteFile, int, uint64_t h, const void *b, uint32_t n, uint32_t *got, uint64_t *ov) { if (ov && h >= 0x100 && h < 0x10000 && pipe_is(FD(h))) return pipe_rw(FD(h), (void *)b, n, got, ov, 1); ssize_t r = ov ? pwrite(FD(h), b, n, ov[2]) : write(FD(h), b, n); if (got) *got = r < 0 ? 0 : (uint32_t)r; if (r < 0) { herr(); return 0; } if (ov) return w64_io_done(h, ov, (uint32_t)r, 0); return 1; }
+K(WriteFile, int, uint64_t h, const void *b, uint32_t n, uint32_t *got, uint64_t *ov) { if (ov && h >= 0x100 && h < 0x10000 && pipe_is(FD(h))) return pipe_rw(FD(h), (void *)b, n, got, ov, 1); ssize_t r = ov ? pwrite(FD(h), b, n, ov[2]) : write(FD(h), b, n); if (r > 0) keeplog_write(FD(h), b, (size_t)r); if (got) *got = r < 0 ? 0 : (uint32_t)r; if (r < 0) { herr(); return 0; } if (ov) return w64_io_done(h, ov, (uint32_t)r, 0); return 1; }
 K(GetFileSizeEx, int, uint64_t h, int64_t *o) { struct stat s; if (fstat(FD(h), &s)) { herr(); return 0; } *o = s.st_size; return 1; }
 K(GetFileSize, uint32_t, uint64_t h, uint32_t *hi) { struct stat s; if (fstat(FD(h), &s)) { herr(); return ~0u; } if (hi) *hi = (uint32_t)(s.st_size >> 32); err(0); return (uint32_t)s.st_size; }
 K(SetFilePointer, uint32_t, uint64_t h, int32_t lo, int32_t *hi, uint32_t m) { int64_t o = hi ? (int64_t)*hi << 32 | (uint32_t)lo : lo; off_t r = lseek(FD(h), o, m); if (r < 0) { err(131); return ~0u; } if (hi) *hi = (int32_t)(r >> 32); err(0); return (uint32_t)r; }
@@ -847,7 +891,7 @@ K(OpenThread, void *, uint32_t a, int i, uint32_t t) { obj *r = 0; if (t == *(ui
    does not let the name go while the other is open, and a copy that closes its source keeps the count as it was. */
 static void nmref(uint64_t h) { pthread_mutex_lock(&g_nmm); for (int i = 0; i < 256; i++) if (g_nm[i].refs && g_nm[i].h == h) { g_nm[i].refs++; break; } pthread_mutex_unlock(&g_nmm); }
 K(DuplicateHandle, int, void *a, uint64_t h, void *b, uint64_t *o, uint32_t x, int i, uint32_t f) {
-    if (h >= 0x100 && h < 0x10000) { int d = dup(FD(h)); if (f & 1) w_KERNEL32_CloseHandle(h); if (d < 0) { herr(); return 0; } if (o) *o = 0x100 + d; return 1; }
+    if (h >= 0x100 && h < 0x10000) { int d = dup(FD(h)); keeplog_dup(FD(h), d); if (f & 1) w_KERNEL32_CloseHandle(h); if (d < 0) { herr(); return 0; } if (o) *o = 0x100 + d; return 1; }
     if (h == (uint64_t)-2) { if (o) *o = (uint64_t)cur(); return 1; }
     if (o) *o = h; if (!(f & 1) && h > 0x10000) nmref(h); return 1; }
 K(GetVersionExA, int, uint32_t *o) { o[1] = 10; o[2] = 0; o[3] = 19045; o[4] = 2; return 1; }

@@ -69,5 +69,19 @@ class Monitor(unittest.TestCase):
         self.assertEqual(perf.hitch_cause({**hitch, 'parts': {**parts, 'pipelines': 60}}), 'making pipelines')
 
 
+class Lines(unittest.TestCase):
+    """The automatic resolution: down when the graphics chip or memory is short, up only after a calm time."""
+    def test_steps(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, 'lines')
+            sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
+            subprocess.run(['xcrun', '--sdk', 'macosx', 'clang', '-target', 'arm64-apple-ios18.0-macabi', '-isystem', f'{sdk}/System/iOSSupport/usr/include',
+                            '-iframework', f'{sdk}/System/iOSSupport/System/Library/Frameworks', '-fobjc-arc', '-O1', '-Wall', '-Werror', '-I', os.path.join(ROOT, 'ios'),
+                            *(x for f in ('UIKit', 'Foundation', 'QuartzCore', 'Metal') for x in ('-framework', f)),
+                            os.path.join(HERE, 'lines.m'), os.path.join(ROOT, 'ios', 'PerfMonitor.m'), '-o', exe], check=True)
+            r = subprocess.run([exe], capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

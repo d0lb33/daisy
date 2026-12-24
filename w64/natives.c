@@ -89,4 +89,5 @@ W64(KERNEL32, VirtualQuery, uint64_t, const void *a, uint64_t *i, uint64_t n) {
 #endif
     uint32_t pr = b.protection & 4 ? (b.protection & 2 ? 0x40 : 0x20) : b.protection & 2 ? 4 : b.protection & 1 ? 2 : 1; const w64_mod *w64_mod_at(uint64_t); const w64_mod *m = w64_mod_at(ad);
     uint8_t *tb = w64_teb(); if (tb) { uint64_t hi = *(uint64_t *)(tb + 8), lo = *(uint64_t *)(tb + 16); if (ad >= lo && ad < hi) { if (q < lo) q = lo; sz = hi - q; } }
-    i[0] = ad; i[1] = m ? m->base : q; ((uint32_t *)i)[4] = pr; i[3] = q + sz - ad; ((uint32_t *)i)[8] = 0x1000; ((uint32_t *)i)[9] = pr; ((uint32_t *)i)[10] = m ? 0x1000000 : 0x20000; return 48; }
+    int w64_va_at(uint64_t, uint64_t *, uint64_t *); uint64_t vb, ve; if (!m && w64_va_at(ad, &vb, &ve)) { if (q + sz > ve) sz = ve - q; q = vb > q ? (sz -= vb - q, vb) : q; } else vb = q;
+    i[0] = ad; i[1] = m ? m->base : vb; ((uint32_t *)i)[4] = pr; i[3] = q + sz - ad; ((uint32_t *)i)[8] = 0x1000; ((uint32_t *)i)[9] = pr; ((uint32_t *)i)[10] = m ? 0x1000000 : 0x20000; return 48; }

@@ -77,6 +77,8 @@ For standalone VA-ceiling and signal PC-redirect testing without your own 64-bit
 
 On the iPhone this was measured on (iOS 27.3, the app loaded by another app), addresses end at `0x7180000000`, about 5 GB below that is free, and almost everything lower is taken. A device build puts the modules just under the top; a simulator build, which is a Mac process, puts them at 1 TB. If a device has no room there, the app says which ranges it does have free, on screen and in the log: build again with `--base64` in one of them. The program itself moves too when it has a relocation table, because its usual `0x140000000` is where a large app's own image lies. The addresses are part of the translated code, so `--sdk both` translates twice. The app takes these ranges before it does anything else.
 
+What the program reserves while it runs has to fit there too. A 64-bit Unity player keeps each allocator in regions of 256 MB on a 256 MB boundary and asks Windows for 512 MB to place each one: twenty allocators ask for about 10 GB before the first frame, and the engine crashes when one is refused. Two things handle this. `VirtualFree` in `w64/k32.c` gives back the part of such a reservation the program does not use, for any program. `tools/unity_regions.py` changes the region size in the translated engine to 32 MB, which a device or simulator build does by itself for `UnityPlayer.dll`; the game's own file stays as it is. An engine it does not recognise is translated unchanged and the build prints a warning. If the log says `no addresses left`, start here.
+
 List every DLL the program loads by name, with its path inside the game folder if it is not beside the program. The build tool names each 64-bit DLL it was not asked to translate.
 
 ### Building a 64-bit game again
@@ -226,6 +228,22 @@ the last input may need a first D-pad or stick movement.
   after the last release. Touches between controls go straight to the game,
   including the first tap that wakes the pad. Turn off **Show Controls** to
   use the entire canvas for pointer input. The gear remains accessible.
+- A tap on the game moves the mouse there, waits until the game has had a frame to
+  see it, then clicks. A drag holds the left button. A two-finger tap is a right
+  click and a two-finger drag scrolls. A short, still tap on a stick goes to the
+  game too, because sticks often cover menu items. Buttons and the D-pad keep theirs.
+- While a game holds the pointer (hidden, and clipped to a point or put back to one
+  place every frame), a drag turns the view and a tap clicks without moving the
+  pointer. `w64/pointer_state.h` decides this for both runtimes. In 64-bit games an
+  iPad's mouse is locked too, if iPadOS allows it, until the game lets go or the
+  settings or the keyboard open.
+- The keyboard button next to the gear opens the iOS keyboard. Characters reach the
+  game as US-layout keys and as text; accented letters and emoji are text only. The
+  bar above it has Esc, Tab, Ctrl, Shift, Alt, arrows and F1 to F12. Ctrl, Shift and
+  Alt hold for one key, or stay down after a double-tap. A tapped `Edit` or
+  `RichEdit` field in a 64-bit program opens the keyboard by itself. Fields a game
+  draws itself, such as Unity's, need the button. The picture may slide up but
+  keeps its size and resolution.
 - **Haptics** taps when a button goes down.
 - **Input Log** shows the player-one read count, packet number, recent
   buttons and stick axes. Changes read by the game also go to stderr in the

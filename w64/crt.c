@@ -1,5 +1,6 @@
 /* The C runtime names 64-bit programs import (msvcrt and the api-ms-win-crt family). Windows long is 32-bit. */
 #include "w64.h"
+#include <TargetConditionals.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -120,8 +121,20 @@ C(sprintf, int, char *o, const char *s, ...) { mva a; __builtin_ms_va_start(a, s
 C(__stdio_common_vsprintf, int, uint64_t opt, char *o, uint64_t cap, const char *s, void *loc, mva ap) { int n = vfmt(o, o ? cap : 0, s, ap); return (opt & 2) || (uint64_t)n < cap ? n : -1; }
 C(__stdio_common_vsprintf_s, int, uint64_t opt, char *o, uint64_t cap, const char *s, void *loc, mva ap) { int n = vfmt(o, cap, s, ap); if ((uint64_t)n >= cap) { fprintf(stderr, "w64: vsprintf_s overflow\n"); abort(); } return n; }
 C(__stdio_common_vfprintf, int, uint64_t opt, void *f, const char *s, void *loc, mva ap) { return vfpr(f, s, ap); }
+/* Unity sends its output, and ours with it, to a file of its own by reopening stdout and stderr. On iOS both stay in the
+   app's log, which is the one a player can share (ios/Diagnostics.m). */
+static FILE *reopen(const char *p, const char *m, FILE *f) {
+#if TARGET_OS_IOS
+    if (p && (f == stdout || f == stderr || f == g_err())) {
+        fprintf(stderr, "w64: the program's log %s stays here\n", p);
+        if (f == stdout) { fflush(stdout); dup2(2, 1); setvbuf(stdout, 0, _IOLBF, 0); }
+        return f;
+    }
+#endif
+    return freopen(p, m, f);
+}
 C(fopen, void *, const char *p, const char *m) { return Fo(fopen(path(p), m)); }
-C(freopen, void *, const char *p, const char *m, void *f) { return Fo(freopen(p ? path(p) : 0, m, F(f))); }
+C(freopen, void *, const char *p, const char *m, void *f) { return Fo(reopen(p ? path(p) : 0, m, F(f))); }
 C(_fdopen, void *, int d, const char *m) { return Fo(fdopen(d, m)); }
 C(fclose, int, void *f) { FILE *x = F(f); if (x == g_err() || x == stdin || x == stdout) return fflush(x); return fclose(x); }
 C(fread, uint64_t, void *p, uint64_t a, uint64_t b, void *f) { return fread(p, a, b, F(f)); }
@@ -465,10 +478,10 @@ C(fputwc, uint16_t, uint16_t c, void *f) { fputc(c, F(f)); return c; }
 C(fgetwc, uint16_t, void *f) { int c = fgetc(F(f)); return c < 0 ? 0xffff : c; }
 C(rewind, void, void *f) { rewind(F(f)); }
 C(setbuf, void, void *f, char *b) { setbuf(F(f), b); }
-C(freopen_s, int, void **o, const char *p, const char *m, void *f) { FILE *r = freopen(path(p), m, F(f)); *o = r ? Fo(r) : 0; return r ? 0 : errno; }
+C(freopen_s, int, void **o, const char *p, const char *m, void *f) { FILE *r = reopen(path(p), m, F(f)); *o = r ? Fo(r) : 0; return r ? 0 : errno; }
 C(fopen_s, int, void **o, const char *p, const char *m) { FILE *r = fopen(path(p), m); *o = r ? Fo(r) : 0; return r ? 0 : errno; }
 C(_wfopen_s, int, void **o, const uint16_t *p, const uint16_t *m) { FILE *r = fopen(wpath(p), nrw(m)); *o = r ? Fo(r) : 0; return r ? 0 : errno; }
-C(_wfreopen, void *, const uint16_t *p, const uint16_t *m, void *f) { FILE *r = freopen(wpath(p), nrw(m), F(f)); return r ? Fo(r) : 0; }
+C(_wfreopen, void *, const uint16_t *p, const uint16_t *m, void *f) { FILE *r = reopen(wpath(p), nrw(m), F(f)); return r ? Fo(r) : 0; }
 C(_wfsopen, void *, const uint16_t *p, const uint16_t *m, int s) { FILE *r = fopen(wpath(p), nrw(m)); return r ? Fo(r) : 0; }
 C(_fsopen, void *, const char *p, const char *m, int s) { FILE *r = fopen(path(p), m); return r ? Fo(r) : 0; }
 static int oflags(int fl) { int o = fl & 3; if (fl & 8) o |= O_APPEND; if (fl & 0x100) o |= O_CREAT; if (fl & 0x200) o |= O_TRUNC; if (fl & 0x400) o |= O_EXCL; return o; }
@@ -490,7 +503,8 @@ C(_set_fmode, int, int m) { return 0; }
 C(_open_osfhandle, int, int64_t h, int f) { return (int)h - 0x100; }
 C(_lseek, int32_t, int d, int32_t o, int w) { return (int32_t)lseek(d, o, w); }
 C(_dup, int, int d) { return dup(d); }
-C(_dup2, int, int a, int b) { return dup2(a, b) < 0 ? -1 : 0; }
+C(_dup2, int, int a, int b) { if (TARGET_OS_IOS && b == 2) return 0;   /* the app's log stays */
+    return dup2(a, b) < 0 ? -1 : 0; }
 C(_kbhit, int, void) { return 0; }
 C(_getcwd, char *, char *b, int n) { const char *w64_cwdwin(void), *c = w64_cwdwin(); int k = strlen(c) + 1; if (!b) b = malloc(n > k ? n : k); else if (n < k) return 0; strcpy(b, c); return b; }
 C(_chdir, int, const char *p) { return chdir(path(p)); }

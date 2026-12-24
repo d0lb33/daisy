@@ -334,6 +334,51 @@ static const char *limitOf(double fps, double gpuShare, double threadShare, int 
     if (threadShare > .85) return thermal > 1 ? "processor, hot" : "processor";
     return "waiting";
 }
+// The next size for a program that draws `lines` and kept the graphics chip busy for this share of the last five seconds.
+// Down at once when it cannot keep up or memory runs out; up only after a calm quarter of a minute, because each change
+// makes the program build its pictures again. A step up that had to be taken back is tried again later and later.
+int daisy_next_lines(int lines, int most, double busy, double fps, uint32_t free_mb, daisy_steps *s) {
+    static const int step[] = {480, 540, 600, 660, 720, 810, 900};
+    enum { N = sizeof step / sizeof *step };
+    int at = 0;
+    while (at < N - 1 && step[at + 1] <= lines) at++;
+    if (s->hold > 0) { s->hold--; return lines; }
+    if (busy > .88 || (free_mb && free_mb < 200)) {
+        if (s->wait) s->calm = -(s->wait = MIN(s->wait * 2, 60)); else s->calm = 0;
+        s->hold = 1;
+        return at ? step[at - 1] : lines;
+    }
+    if (busy > .55 || fps < 25 || (free_mb && free_mb < 700)) { s->calm = MIN(s->calm, 0); return lines; }
+    if (++s->calm < 3 || at == N - 1 || step[at + 1] > most) return lines;
+    s->calm = 0; s->hold = 1;
+    if (!s->wait) s->wait = 6;
+    return step[at + 1];
+}
+static _Atomic int linesNow = DAISY_LINES, linesChosen, linesMost = 900, linesUsed;
+static void useLines(int n) {
+    if (n == linesNow) return;
+    linesNow = n;
+    dispatch_async(dispatch_get_main_queue(), ^{ [NSNotificationCenter.defaultCenter postNotificationName:@"DaisyResolutionChanged" object:nil]; });
+}
+int daisy_lines(void) { linesUsed = 1; return linesNow; }
+int daisy_lines_used(void) { return linesUsed; }
+void daisy_set_lines(int lines, int most) {
+    BOOL changed = lines != linesChosen;
+    linesChosen = lines;
+    linesMost = most;
+    if (lines) useLines(MIN(lines, most)); else if (changed || linesNow > most) useLines(MIN(DAISY_LINES, most));
+}
+
+// Graphics memory counts against the same limit as the program's own.
+static void memoryKinds(void) {
+    task_vm_info_data_t vm = {0};
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n);
+    static id<MTLDevice> device;
+    if (!device) device = MTLCreateSystemDefaultDevice();
+    fprintf(stderr, "perf: memory: %llu MB graphics (%llu MB of it Metal resources), %llu MB everything else, %llu MB of that compressed\n", vm.ledger_tag_graphics_footprint >> 20,
+            (uint64_t)device.currentAllocatedSize >> 20, (vm.phys_footprint - MIN(vm.phys_footprint, (uint64_t)vm.ledger_tag_graphics_footprint)) >> 20, vm.compressed >> 20);
+}
 static void memoryNow(uint32_t *used, uint32_t *left) {
     task_vm_info_data_t vm = {0};
     mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
@@ -451,6 +496,13 @@ static void report(mark *m, double now, uint32_t hitchesNow) {
     fprintf(stderr, "perf: device: %u MB used, %u more allowed; thermal %d%s; battery %.0f%%%s\n", used, available, thermal,
             NSProcessInfo.processInfo.lowPowerModeEnabled ? ", low power mode" : "", 100 * device.batteryLevel,
             device.batteryState == UIDeviceBatteryStateCharging || device.batteryState == UIDeviceBatteryStateFull ? ", charging" : "");
+    memoryKinds();
+    static daisy_steps steps;
+    if (linesUsed && !linesChosen && s.n > 60) {
+        int was = linesNow, next = daisy_next_lines(was, linesMost, s.gpu / s.seconds, fps, available, &steps);
+        if (next != was) fprintf(stderr, "perf: resolution: %d lines, was %d (graphics busy %.0f%% of the time)\n", next, was, 100 * s.gpu / s.seconds);
+        useLines(next);
+    }
     static double before[3];
     double waits[3];
     pe2_spin_times(waits);

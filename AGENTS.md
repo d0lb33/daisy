@@ -4,7 +4,7 @@
 
 Make it practical to take a legally owned Windows game from a working Mac baseline to a playable, diagnosable native ARM64 iPhone or iPad app. DAISY translates PE32 and PE32+ guest code ahead of time. Keep the device path independent of Wine, a VM, CPU JIT and a tethered debugger.
 
-A successful port should be reproducible from a clean checkout, a private game directory and a short options file. L.A. Noire was the first end-to-end test for this integration. Its executable names, DLL choices, graphics settings and account configuration belong in the private port record. Prefer fixes based on Windows API behavior, shader state or host capabilities. Verify them with small independent fixtures.
+A successful port should be reproducible from a clean checkout, a private game directory and a short options file. L.A. Noire was the first end-to-end test for this integration. Recommended settings and test results of games that have run on a device are public, in [games](games/README.md). Account configuration, local paths and everything else about a port belong in the private port record. Prefer fixes based on Windows API behavior, shader state or host capabilities. Verify them with small independent fixtures.
 
 ## Start here
 
@@ -17,12 +17,14 @@ A successful port should be reproducible from a clean checkout, a private game d
 
 | Area | Starting points |
 |---|---|
+| Recommended settings per game, and what was tested | `games/`, `tests/ios/test_games.py` |
 | Intake, dependency discovery and Mac baseline | `tools/intake.py`, `tools/build.py`, `tools/daisy64.py` |
 | Guest translation, imports and memory layout | `pe2mac/`, `runtime/arm64/glue.c`, `runtime/k32_core.c`, `w64/` |
 | Xcode projects, SDK selection, build identity and export | `tools/build_ios.py`, `tools/ios_shaderlib.py`, `tools/package_ios.py` |
 | Launch, writable data and crash evidence | `ios/AppHost.m`, `ios/AppHost64.m`, `ios/seed_data.m`, `ios/Diagnostics.m` |
 | Slim apps, game zip and first-launch import | `tools/game_data.py`, `ios/game_import.m`, `ios/ImportUI.m` |
 | Unity and D3D11 shaders for iOS | `tools/unity_shaders.py`, `tools/build_dx11lib.py`, `tools/convert_learned_stages.py`, `pe2mac/dxbc.py` |
+| Addresses a 64-bit game reserves | `w64/k32.c` (`VirtualAlloc`), `w64/vm_free.h`, `tools/unity_regions.py` |
 | D3D9, Metal and audio | `runtime/d3d9_device.m`, `runtime/d3d9_draw.m`, `runtime/d3d9_shader.c`, `runtime/d3d9_ff.c`, `runtime/dsound.c` |
 | Performance HUD, frame logs and their report | `ios/PerfMonitor.m`, `tools/perf_report.py` |
 | Virtual pad, physical controllers and pointer input | `ios/TouchController.m`, `ios/TouchState.h`, `ios/user32_uikit.m`, `w64/xpad_state.h` |

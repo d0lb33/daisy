@@ -1,0 +1,12 @@
+LANoire.exe
+--auto
+--name
+LANoire
+--display-name
+L.A. Noire
+--device-family
+universal
+--steam-appid
+110800
+--provision-steam
+--external-data
