@@ -90,12 +90,21 @@ static const uint16_t masks[] = {
 @property BOOL flash;
 @property CGPoint start;
 @property BOOL moved;                      // farther than a tap
+@property CGPoint home;                    // where it rests
+@property CGSize usual;                    // its size by default
+@property BOOL floats;                     // sticks: the center goes to the finger, and follows one that drifts away
+@property BOOL held;                       // a finger began here, which may have slid to another button since
+@property(weak) DaisyKey *slid;            // that button
 @property(nonatomic) UIImageView *thumb;   // sticks: moved, not redrawn, while a finger drags
 @end
 
 // How far the thumb moves, and its size, as parts of the ring's radius. It may cross the rim, so it is a view of its
 // own: drawn inside the ring's view it was cut off at the edge.
 static const CGFloat travel = .56, thumbSize = .5;
+// Ring radii from the center at which a floating stick starts to follow the finger. Full tilt is at .64, so turning back
+// from there is quick.
+static const CGFloat leash = 1.3;
+static double played;                      // when a control last did something in the game
 
 @implementation DaisyKey
 - (CGFloat)ring { return MIN(self.bounds.size.width,self.bounds.size.height)/2 - 5; }
@@ -127,12 +136,11 @@ static const CGFloat travel = .56, thumbSize = .5;
     [super layoutSubviews];
     if (_part <= Right && _thumb.bounds.size.width != 2*[self ring]*thumbSize+16) [self drawThumb];
 }
-// Round targets, a little larger than they look for the controls a thumb rests on. The corners stay with the game.
-- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
-    CGFloat x = point.x-CGRectGetMidX(self.bounds), y = point.y-CGRectGetMidY(self.bounds);
-    if (_part <= Cross) return hypot(x,y) <= self.bounds.size.width/2 + 12;
-    if (_part <= YKey) return hypot(x,y) <= self.bounds.size.width*.57;
-    return [super pointInside:point withEvent:event];
+// How far a point of the pad is from the control. The pad gives a touch to the nearest one.
+- (CGFloat)gap:(CGPoint)point {
+    CGFloat w = self.bounds.size.width/2, h = self.bounds.size.height/2;
+    CGFloat x = fabs(point.x-self.center.x), y = fabs(point.y-self.center.y);
+    return _part <= YKey ? MAX(0,hypot(x,y)-w) : hypot(MAX(0,x-w),MAX(0,y-h));
 }
 - (void)drawRect:(CGRect)rect {
     CGFloat x = self.bounds.size.width/2, y = self.bounds.size.height/2;
@@ -182,10 +190,10 @@ static const CGFloat travel = .56, thumbSize = .5;
         }
         CGContextRestoreGState(ctx);
     } else if (_part >= Back) {
-        UIImage *icon = symbol(_part == Start ? @"line.3.horizontal" : @"rectangle.on.rectangle", 15);
+        UIImage *icon = symbol(_part == Start ? @"line.3.horizontal" : @"rectangle.on.rectangle", 15*self.bounds.size.height/46);
         [[icon imageWithTintColor:lit ? fill : light] drawAtPoint:CGPointMake(x-icon.size.width/2,y-icon.size.height/2)];
     } else {
-        UIFont *font = [UIFont systemFontOfSize:face ? r*.91 : 15 weight:UIFontWeightHeavy];
+        UIFont *font = [UIFont systemFontOfSize:face ? r*.91 : 15*self.bounds.size.height/49 weight:UIFontWeightHeavy];
         NSDictionary *attrs = @{NSFontAttributeName:font, NSForegroundColorAttributeName:lit ? fill : light};
         CGSize size = [names[_part] sizeWithAttributes:attrs];
         [names[_part] drawAtPoint:CGPointMake(x-size.width/2,y-size.height/2) withAttributes:attrs];
@@ -193,10 +201,14 @@ static const CGFloat travel = .56, thumbSize = .5;
 }
 
 - (void)track:(UITouch *)touch {
-    CGPoint pt = [touch locationInView:self];
+    CGPoint pt = [touch locationInView:self.superview];
     CGFloat r = self.bounds.size.width/2 - 5;
-    double x = (pt.x-CGRectGetMidX(self.bounds))/r, y = (pt.y-CGRectGetMidY(self.bounds))/r;
+    double x = (pt.x-self.center.x)/r, y = (pt.y-self.center.y)/r;
     double length = hypot(x,y);
+    if (_floats && length > leash) {
+        x *= leash/length; y *= leash/length; length = leash;
+        self.center = CGPointMake(pt.x-x*r, pt.y-y*r);
+    }
     uint16_t before = _bits;
     if (_part == Cross) {
         _bits = 0;
@@ -215,30 +227,52 @@ static const CGFloat travel = .56, thumbSize = .5;
     [self sendActionsForControlEvents:UIControlEventValueChanged];
 }
 - (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
-    _down = YES;
-    _bits = _part <= Right && touch.timestamp-_lastTap > .3 ? 0 : masks[_part];
-    _lastTap = touch.timestamp;
-    _start = [touch locationInView:self];
+    CGPoint at = [touch locationInView:self.superview];
+    BOOL again = touch.timestamp-_lastTap <= .3 && hypot(at.x-_start.x,at.y-_start.y) < 70;     // L3 or R3
+    _start = at;
     _moved = NO;
+    _held = YES;
+    if (_floats) { [self.layer removeAllAnimations]; self.center = at; }
+    [self push:touch.timestamp];
+    if (_part <= Right && !again) _bits = 0;
+    if (_part > Cross || _bits) tap(.7);       // a button, or a stick's L3 or R3
+    [self drawThumb];
+    [self track:touch];
+    return YES;
+}
+- (void)push:(double)time {
+    _down = YES;
+    _bits = masks[_part];
+    _lastTap = time;
     if (_part > Cross) {
         _flash = YES;
-        double time = _lastTap;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             if (self.lastTap == time) { self.flash = NO; [self setNeedsDisplay]; }
         });
     }
-    if (_part > Cross || _bits) tap(.7);       // a button, or a stick's L3 or R3
     [self setNeedsDisplay];
-    [self drawThumb];
-    [self track:touch];
     [self press:YES];
-    return YES;
+}
+// A thumb rolls from one of A, B, X and Y to another without leaving the screen.
+- (void)slide:(CGPoint)at time:(double)time {
+    DaisyKey *from = _slid ?: self, *to = nil;
+    if (_part < AKey || _part > YKey || [from gap:at] <= 0) return;
+    for (DaisyKey *key in self.superview.subviews)
+        if (key.part >= AKey && key.part <= YKey && !key.down && [key gap:at] <= 0) to = key;
+    if (!to) return;
+    [from releaseKey];
+    _held = YES;
+    _slid = to == self ? nil : to;
+    [to push:time];
+    tap(.7);
+    [self sendActionsForControlEvents:UIControlEventValueChanged];
 }
 - (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
-    CGPoint at = [touch locationInView:self];
+    CGPoint at = [touch locationInView:self.superview];
     if (hypot(at.x-_start.x,at.y-_start.y) > FINGER_SLOP) _moved = YES;
     if (_down && _part <= Cross) [self track:touch];
-    return _down;
+    else if (_held) [self slide:at time:touch.timestamp];
+    return _held;
 }
 - (void)press:(BOOL)in {
     if (_part <= Cross) return;
@@ -248,20 +282,24 @@ static const CGFloat travel = .56, thumbSize = .5;
 }
 - (void)releaseKey {
     BOOL was = _down;
-    _down = NO; _bits = 0; _offset = CGPointZero;
+    _down = _held = NO; _bits = 0; _offset = CGPointZero;
+    DaisyKey *slid = _slid;
+    _slid = nil;
+    [slid releaseKey];
     [self setNeedsDisplay];
     if (!was) return;
     [self press:NO];
     [self drawThumb];
 }
-// A stick does nothing with a short, still tap, and often covers a menu. The game gets it, once it can't become L3 or R3.
+// A stick does nothing with a short, still tap, and often covers a menu. The game gets it: at once in a menu, and while
+// the controls are in use when it can't become L3 or R3 any more.
 - (void)passTap:(UITouch *)touch {
-    CGPoint at = [touch locationInView:self];
+    CGPoint at = [touch locationInView:self.superview];
     if (_part > Right || _bits || _moved || touch.timestamp-_lastTap > .25) return;
     UIWindow *window = self.window;
-    CGPoint point = [self convertPoint:at toView:window];
+    CGPoint point = [self.superview convertPoint:at toView:window];
     double time = _lastTap;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, CACurrentMediaTime()-played < 3 ? 300*NSEC_PER_MSEC : 0), dispatch_get_main_queue(), ^{
         if (self.lastTap == time) daisy_tap(window, point);
     });
 }
@@ -281,7 +319,9 @@ static NSString *const showKey = @"DaisyPadShow", *const autoKey = @"DaisyPadAut
     *const opacityKey = @"DaisyPadOpacity", *const traceKey = @"DaisyPadTrace",
     *const fpsKey = @"DaisyPadFPS", *const hapticKey = @"DaisyPadHaptics",
     *const restKey = @"DaisyRestBetweenFrames", *const spinKey = @"DaisyRestWaitingThreads",
-    *const statsKey = @"DaisyPerfDetails", *const metalKey = @"DaisyMetalHUD";
+    *const statsKey = @"DaisyPerfDetails", *const metalKey = @"DaisyMetalHUD",
+    *const modeKey = @"DaisyPadMode", *const floatKey = @"DaisyPadFloat", *const layoutKey = @"DaisyPadLayout";
+typedef NS_ENUM(NSInteger, PadMode) { Always, Fades, Touched, Hidden };
 static NSString *const linesKey = @"DaisyResolution";
 static const int lineChoices[] = {0, 540, 720, 900, 1080};
 static NSString *const rateKey = @"DaisyFrameRate";
@@ -558,7 +598,8 @@ static const int modifierKeys[] = {0x11, 0x10, 0x12};
 #endif
 @interface DaisySettings : UITableViewController
 @property NSArray<NSArray *> *groups;
-@property UITableViewCell *share, *mods;
+@property UITableViewCell *share, *mods, *layout;
+@property(copy) void (^edit)(void);
 @end
 @implementation DaisySettings
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return self.groups.count; }
@@ -568,6 +609,7 @@ static const int modifierKeys[] = {0x11, 0x10, 0x12};
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return [self.groups[section][2] length] ? self.groups[section][2] : nil; }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
+    if (self.layout && [table cellForRowAtIndexPath:path] == self.layout) self.edit();
 #ifdef DAISY_MODS
     if ([table cellForRowAtIndexPath:path] == self.mods && daisy_mod_root())
         [self.navigationController pushViewController:daisy_mod_controller(daisy_mod_root()) animated:YES];
@@ -585,6 +627,16 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     return y <= edge-44 ? 0 : MIN(height-edge, y-edge/2);
 }
 
+// What the player can move, resize and hide. A, B, X and Y stay together.
+enum { Faces = Cross+1, Shoulders, Pieces = Shoulders+6 };
+static NSString *const pieces[Pieces] = {
+    @"Left Stick", @"Right Stick", @"D-pad", @"A, B, X and Y", @"LT", @"LB", @"RB", @"RT", @"View", @"Menu"
+};
+static int piece_of(PadPart part) { return part <= Cross ? part : part <= YKey ? Faces : Shoulders+part-LT; }
+// The center is a part of the safe area's width and height. Wide and narrow screens have a layout each.
+typedef struct { CGFloat x, y, size; BOOL moved, hidden; } Place;
+static const CGFloat smallest = .6, largest = 1.6;
+
 @interface DaisyTouchPad : UIView <UIAdaptivePresentationControllerDelegate>
 @end
 
@@ -599,10 +651,24 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     BOOL _offered;                   // the keyboard opened by itself, for a text field
     UILabel *_status, *_percent, *_fps;
     DaisyStats *_details;
-    UISwitch *_show, *_autoHide, *_debug, *_counter, *_haptics, *_rest, *_spin, *_stats, *_metal;
+    UISwitch *_float, *_debug, *_counter, *_haptics, *_rest, *_spin, *_stats, *_metal;
     UISlider *_opacity;
-    UISegmentedControl *_lines, *_rate;
+    UISegmentedControl *_mode, *_lines, *_rate;
     BOOL _asleep, _open, _pad, _touchKeys, _menuEscape, _menuDown;
+    Place _places[2][Pieces];
+    BOOL _narrow;
+    CGFloat _zoneTop;                // sticks float below this
+    CGPoint _usual[Pieces];          // where each belongs by default
+    int _preview;                    // counts the times the hidden controls showed themselves
+    BOOL _previewing, _editing;
+    int _chosen;                     // the piece being edited, or -1
+    CGPoint _grab;
+    UIView *_shade;
+    UIVisualEffectView *_editor;
+    UILabel *_editorName;
+    UISlider *_editorSize;
+    UIButton *_editorHide;
+    CAShapeLayer *_outline;
     xpad _sent;                      // previous touch state for keyboard transitions
     CGRect _safe;
     NSTimer *_timer, *_fpsTimer;
@@ -634,8 +700,11 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
 // The switches hold the settings, so they exist before the sheet that shows them.
 - (void)buildSettings {
     NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
-    _show = [self toggle:showKey];
-    _autoHide = [self toggle:autoKey];
+    _mode = [[UISegmentedControl alloc] initWithItems:@[@"Always", @"Auto", @"Pressed", @"Off"]];
+    _mode.selectedSegmentIndex = [prefs objectForKey:modeKey] ? MIN(MAX([prefs integerForKey:modeKey],Always),Hidden) :
+        ![prefs boolForKey:showKey] ? Hidden : [prefs boolForKey:autoKey] ? Fades : Always;       // two switches, before
+    [_mode addTarget:self action:@selector(modeChanged) forControlEvents:UIControlEventValueChanged];
+    _float = [self toggle:floatKey];
     _haptics = [self toggle:hapticKey];
     _counter = [self toggle:fpsKey];
     _stats = [self toggle:statsKey];
@@ -697,10 +766,26 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     DaisySettings *list = [[DaisySettings alloc] initWithStyle:UITableViewStyleInsetGrouped];
     list.title = @"Settings";
     NSMutableArray *groups = [NSMutableArray array];
-    if (_pad) [groups addObject:@[@"Controller", @[[self row:@"Show Controls" with:_show], [self opacityRow],
-        [self row:@"Auto-Hide" with:_autoHide], [self row:@"Haptics" with:_haptics]],
-        _touchKeys ? @"Left stick moves with WASD. D-pad sends arrows. Menu confirms (Enter), B goes back (Esc). A sends Space, X and Y click left and right. LB holds Shift, RB holds Space. Triggers hold S and W. Right stick uses the number pad." :
-        @"Auto-Hide fades the controls 10 seconds after your last touch. Double-tap a stick for L3 or R3."]];
+    if (_pad) {
+        NSMutableArray *rows = [NSMutableArray arrayWithArray:@[[self row:@"Show" with:_mode], [self row:@"Floating Sticks" with:_float],
+            [self opacityRow], [self row:@"Haptics" with:_haptics]]];
+        if (!self.hidden) {                          // not in the launcher: the pad comes with the game
+            list.layout = [self row:@"Edit Layout…" with:nil];
+            UIListContentConfiguration *item = (UIListContentConfiguration *)list.layout.contentConfiguration;
+            item.textProperties.color = UIColor.tintColor;
+            item.image = [UIImage systemImageNamed:@"hand.draw"];
+            list.layout.contentConfiguration = item;
+            list.layout.selectionStyle = UITableViewCellSelectionStyleDefault;
+            list.layout.accessibilityTraits = UIAccessibilityTraitButton;
+            [rows addObject:list.layout];
+            __weak typeof(self) weak = self;
+            list.edit = ^{ [weak editLayout]; };
+        }
+        NSString *show = @"Auto fades the controls 10 seconds after your last touch. Pressed shows only what you press. ";
+        [groups addObject:@[@"Controller", rows, [show stringByAppendingString:_touchKeys ?
+            @"A floating stick starts where your thumb lands. Left stick moves with WASD. D-pad sends arrows. Menu confirms (Enter), B goes back (Esc). A sends Space, X and Y click left and right. LB holds Shift, RB holds Space. Triggers hold S and W. Right stick uses the number pad." :
+            @"Floating sticks start where your thumb lands, on that side of the screen. Double-tap a stick for L3 or R3."]]];
+    }
 #ifdef DAISY_MODS
     if (daisy_mod_root()) {
         list.mods = [UITableViewCell new];
@@ -747,10 +832,12 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     // A Mac has no touch screen, so the controls start hidden there.
-    [NSUserDefaults.standardUserDefaults registerDefaults:@{showKey:@(!TARGET_OS_MACCATALYST),autoKey:@YES,opacityKey:@.84,hapticKey:@YES,restKey:@YES,spinKey:@YES}];
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{showKey:@(!TARGET_OS_MACCATALYST),autoKey:@YES,opacityKey:@.84,floatKey:@YES,hapticKey:@YES,restKey:@YES,spinKey:@YES}];
     _touchKeys = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"DaisyTouchInput"] isEqual:@"keyboard"];
     _menuEscape = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"DaisyMenuEscape"] boolValue];
     _pad = _touchKeys;
+    _chosen = -1;
+    [self loadLayout];
     _controls = [UIView new];
     [self addSubview:_controls];
     for (int i=0; i<Count; i++) {
@@ -800,6 +887,7 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     [nc addObserver:self selector:@selector(reset) name:UISceneWillDeactivateNotification object:nil];
     [nc addObserver:_keyboard selector:@selector(letGo) name:UIApplicationWillResignActiveNotification object:nil];
     [nc addObserver:self selector:@selector(field:) name:@"DaisyTextField" object:nil];
+    [nc addObserver:self selector:@selector(padConnected) name:@"GCControllerDidConnectNotification" object:nil];
     [nc addObserver:self selector:@selector(keyboardMoved:) name:UIKeyboardWillChangeFrameNotification object:nil];
     return self;
 }
@@ -829,7 +917,7 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     CGFloat left=CGRectGetMinX(area), right=CGRectGetMaxX(area), center=CGRectGetMidX(area);
     CGFloat top=CGRectGetMinY(area)+30, bottom=CGRectGetMaxY(area)-10;
     CGFloat scale=MIN(1.15,MAX(.8,MIN(w/820,h/435)));
-    BOOL narrow = w < 580;
+    BOOL narrow = _narrow = w < 580;
     CGFloat reach = 92*scale, inner = narrow ? reach : 213*scale;
     CGFloat upper = bottom - (narrow ? 224 : 162)*scale;
     CGFloat lower = bottom - 65*scale;
@@ -851,11 +939,81 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     }
     _keys[Back].frame = box(center-54,top,54,46);
     _keys[Start].frame = box(center+54,top,54,46);
+    _zoneTop = narrow ? CGRectGetMidY(area) : row+30;
+    for (int i=0; i<Count; i++) {
+        _keys[i].home = _keys[i].center;
+        _keys[i].usual = _keys[i].bounds.size;
+        if (i <= Cross || i >= LT) _usual[piece_of(i)] = _keys[i].center;
+    }
+    _usual[Faces] = CGPointMake(fx,upper);
+    for (int i=0; i<Pieces; i++) [self place:i];
+    [self present];
     _gear.frame = box(center,top,44,44);
     _type.frame = box(center+(_pad ? 108 : 52),top,44,44);
     _status.frame = box(center,row+52,MIN(340,w),41);
     _fps.frame = box(center-116,top,62,22);
     [self placeDetails];
+    if (_editing) { [self placeEditor]; [self choose:-1]; }
+}
+
+// Puts a piece where the player wants it, inside the screen whatever its size.
+- (void)place:(int)piece {
+    Place p = _places[_narrow][piece];
+    CGFloat size = p.size ?: 1;
+    CGPoint usual = _usual[piece];
+    CGPoint to = p.moved ? CGPointMake(_safe.origin.x+p.x*_safe.size.width,_safe.origin.y+p.y*_safe.size.height) : usual;
+    CGRect all = CGRectNull;
+    CGPoint offset[Count];
+    for (int i=0; i<Count; i++) if (piece_of(i) == piece) {
+        // A key's place in its piece. Only A, B, X and Y have one.
+        CGFloat step = _keys[AKey].usual.width*.82;
+        offset[i] = piece != Faces ? CGPointZero : CGPointMake(i == BKey ? step : i == XKey ? -step : 0, i == AKey ? step : i == YKey ? -step : 0);
+        CGSize s = _keys[i].usual;
+        all = CGRectUnion(all,box(offset[i].x*size,offset[i].y*size,s.width*size,s.height*size));
+    }
+    CGRect room = CGRectInset(_safe,2,2);
+    if (p.moved || size != 1) {
+        to.x = MIN(MAX(to.x,CGRectGetMinX(room)-CGRectGetMinX(all)),CGRectGetMaxX(room)-CGRectGetMaxX(all));
+        to.y = MIN(MAX(to.y,CGRectGetMinY(room)-CGRectGetMinY(all)),CGRectGetMaxY(room)-CGRectGetMaxY(all));
+    }
+    for (int i=0; i<Count; i++) if (piece_of(i) == piece) {
+        DaisyKey *key = _keys[i];
+        key.bounds = CGRectMake(0,0,key.usual.width*size,key.usual.height*size);
+        key.center = key.home = CGPointMake(to.x+offset[i].x*size,to.y+offset[i].y*size);
+        key.hidden = p.hidden && !_editing;
+    }
+    if (piece == _chosen) [self outline];
+}
+- (void)loadLayout {
+    memset(_places,0,sizeof _places);
+    NSDictionary *saved = [NSUserDefaults.standardUserDefaults dictionaryForKey:layoutKey];
+    for (int n=0; n<2; n++) {
+        NSDictionary *layout = saved[n ? @"narrow" : @"wide"];
+        if (![layout isKindOfClass:NSDictionary.class]) continue;
+        for (int i=0; i<Pieces; i++) {
+            NSDictionary *p = layout[pieces[i]];
+            if (![p isKindOfClass:NSDictionary.class]) continue;
+            double size = [p[@"size"] doubleValue];
+            _places[n][i] = (Place){[p[@"x"] doubleValue],[p[@"y"] doubleValue],size ? MIN(MAX(size,smallest),largest) : 1,p[@"x"] && p[@"y"],[p[@"hidden"] boolValue]};
+        }
+    }
+}
+- (void)saveLayout {
+    NSMutableDictionary *saved = [NSMutableDictionary dictionary];
+    for (int n=0; n<2; n++) {
+        NSMutableDictionary *layout = [NSMutableDictionary dictionary];
+        for (int i=0; i<Pieces; i++) {
+            Place p = _places[n][i];
+            NSMutableDictionary *d = [NSMutableDictionary dictionary];
+            if (p.moved) { d[@"x"] = @(p.x); d[@"y"] = @(p.y); }
+            if (p.size && p.size != 1) d[@"size"] = @(p.size);
+            if (p.hidden) d[@"hidden"] = @YES;
+            if (d.count) layout[pieces[i]] = d;
+        }
+        if (layout.count) saved[n ? @"narrow" : @"wide"] = layout;
+    }
+    if (saved.count) [NSUserDefaults.standardUserDefaults setObject:saved forKey:layoutKey];
+    else [NSUserDefaults.standardUserDefaults removeObjectForKey:layoutKey];
 }
 
 - (void)placeDetails {           // under the settings button, or under the input log while that shows
@@ -892,6 +1050,8 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     if (_touchKeys) [self sendKeys:(xpad){0}];
     for (int i=0; i<Count; i++) {
         [_keys[i] releaseKey];
+        [_keys[i].layer removeAllAnimations];
+        _keys[i].center = _keys[i].home;
         _keys[i].lastTap = 0;
         _keys[i].flash = NO;
     }
@@ -938,8 +1098,8 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
 }
 - (void)changed {
     NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
-    [prefs setBool:_show.on forKey:showKey];
-    [prefs setBool:_autoHide.on forKey:autoKey];
+    [prefs setInteger:_mode.selectedSegmentIndex forKey:modeKey];
+    [prefs setBool:_float.on forKey:floatKey];
     [prefs setBool:_debug.on forKey:traceKey];
     [prefs setBool:_counter.on forKey:fpsKey];
     [prefs setBool:_haptics.on forKey:hapticKey];
@@ -958,9 +1118,13 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     [prefs setBool:_metal.on forKey:metalKey];
     daisy_metal_hud(_metal.on);
     [prefs setFloat:_opacity.value forKey:opacityKey];
-    _autoHide.enabled = _opacity.enabled = _show.on;
+    _opacity.enabled = _mode.selectedSegmentIndex != Hidden;
+    _float.enabled = _mode.selectedSegmentIndex != Hidden;
+    // In keyboard mode the right stick is the number pad, and a drag there turns the view as the mouse.
+    _keys[Left].floats = _float.on;
+    _keys[Right].floats = _float.on && !_touchKeys;
     _percent.text = [NSString stringWithFormat:@"%.0f%%",_opacity.value*100];
-    _controls.alpha = _show.on ? _opacity.value : 0;
+    [self present];
     os_unfair_lock_lock(&padLock);
     logging = _debug.on;
     if (!logging) recentTime = 0;
@@ -986,6 +1150,44 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
     } else if (!_debug.on) {
         [_timer invalidate]; _timer = nil;
     }
+}
+- (void)modeChanged {
+    [self changed];
+    if (_mode.selectedSegmentIndex == Touched) [self preview:4];         // behind the sheet too, to see what it does
+}
+- (void)present {
+    PadMode mode = _mode.selectedSegmentIndex;
+    _controls.alpha = _editing ? 1 : mode == Hidden || _asleep ? 0 : _opacity.value;
+    for (int i=0; i<Count; i++) {
+        BOOL hidden = _places[_narrow][piece_of(i)].hidden;
+        _keys[i].hidden = hidden && !_editing;
+        _keys[i].alpha = _editing ? (hidden ? .3 : 1) : mode == Touched && !_keys[i].down && !_previewing ? 0 : 1;
+    }
+}
+// Shows controls that are only seen when pressed for a moment, so the player knows where they are.
+- (void)preview:(double)seconds {
+    int turn = ++_preview;
+    _previewing = YES;
+    [self present];
+    __weak typeof(self) weak = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        typeof(self) me = weak;
+        if (!me || me->_preview != turn) return;
+        me->_previewing = NO;
+        [UIView animateWithDuration:.4 animations:^{ [me present]; }];
+    });
+}
+// After a touch: what is up fades if it should, and a stick that floated goes home.
+- (void)settle:(DaisyKey *)key {
+    if (key.down) { if (key.alpha < 1) { [key.layer removeAnimationForKey:@"opacity"]; key.alpha = 1; } return; }
+    BOOL fades = _mode.selectedSegmentIndex == Touched && !_previewing && !_editing;
+    BOOL away = key.part <= Right && !CGPointEqualToPoint(key.center,key.home);
+    if (fades && key.alpha > 0)
+        [UIView animateWithDuration:.3 delay:.08 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{ key.alpha = 0; } completion:^(BOOL done) { if (!key.down) key.center = key.home; }];
+    else if (away && !fades)
+        [UIView animateWithDuration:.18 delay:0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{ key.center = key.home; } completion:nil];
 }
 - (void)dealloc { [_timer invalidate]; [_fpsTimer invalidate]; }
 
@@ -1064,43 +1266,273 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
 - (void)presentationControllerDidDismiss:(UIPresentationController *)controller { [self settingsClosed]; }
 - (void)settingsClosed {
     _open = NO;
-    [self cover:NO];
     self.userInteractionEnabled = YES;
+    if (_editing) return;
+    [self cover:NO];
     [self wake];
+    if (_pad && _mode.selectedSegmentIndex == Touched) [self preview:2.5];
 }
 - (void)sleepPad {
-    if (_open) return;
+    if (_open || _editing) return;
     for (int i=0; i<Count; i++) if (_keys[i].down) return;
-    _asleep = YES;
-    [self reset];
+    BOOL quiet = _pad && _mode.selectedSegmentIndex >= Touched;         // nothing on the picture: the two buttons almost too
+    _asleep = _mode.selectedSegmentIndex != Touched;
+    if (_asleep) [self reset];
     [UIView animateWithDuration:.32 animations:^{
-        self->_controls.alpha = 0;
-        self->_gear.alpha = self->_type.alpha = .48;
+        [self present];
+        self->_gear.alpha = self->_type.alpha = quiet ? .2 : .48;
     }];
 }
 - (void)wake {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    if (_editing) return;
     _asleep = NO;
     _gear.alpha = _type.alpha = 1;
-    _controls.alpha = _show.on ? _opacity.value : 0;
-    if (!_pad || (_show.on && _autoHide.on))
+    [self present];
+    if (!_pad || _mode.selectedSegmentIndex != Always)
         [self performSelector:@selector(sleepPad) withObject:nil afterDelay:10];
+}
+- (void)padConnected {               // a real controller: the drawn one leaves the picture
+    if (_pad && _mode.selectedSegmentIndex == Fades) dispatch_async(dispatch_get_main_queue(), ^{ [self sleepPad]; });
+}
+// The nearest control a finger is on, or close to: a thumb is not precise.
+- (DaisyKey *)keyAt:(CGPoint)point {
+    DaisyKey *best = nil;
+    CGFloat least = 0;
+    for (int i=0; i<Count; i++) {
+        CGFloat gap = [_keys[i] gap:point];
+        if (_keys[i].hidden || gap > (i <= YKey ? 12 : 8) || (best && gap >= least)) continue;
+        best = _keys[i]; least = gap;
+    }
+    return best;
+}
+// The stick that floats on this side of the screen. The middle and the top stay with the game.
+- (DaisyKey *)stickAt:(CGPoint)point {
+    CGFloat middle = CGRectGetMidX(_safe), reach = _safe.size.width*.44;
+    BOOL left = point.x < middle;
+    if (point.y < _zoneTop || (left ? point.x > CGRectGetMinX(_safe)+reach : point.x < CGRectGetMaxX(_safe)-reach)) return nil;
+    DaisyKey *best = nil;
+    for (int i=Left; i<=Right; i++) {
+        DaisyKey *key = _keys[i];
+        if (!key.floats || key.hidden || (key.home.x < middle) != left) continue;
+        if (!best || hypot(point.x-key.home.x,point.y-key.home.y) < hypot(point.x-best.home.x,point.y-best.home.y)) best = key;
+    }
+    return best.held ? nil : best;       // a second finger there is the game's
 }
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *target = [super hitTest:point withEvent:event];
-    if (target != self && target != _controls) return target;
-    if (event.type == UIEventTypeTouches) {
-        _touched = CGPointMake(point.x,point.y+self.window.rootViewController.view.bounds.origin.y);
-        _touchedTime = CACurrentMediaTime();
+    if (_editing) return !_shade || _shade.hidden ? nil : [target isDescendantOfView:_editor] ? target : self;
+    if (!self.userInteractionEnabled || self.hidden) return nil;
+    BOOL ours = target == self || [target isDescendantOfView:_controls];
+    if (target && !ours) return target;
+    if (_pad && _mode.selectedSegmentIndex != Hidden && !_keyboard.isFirstResponder) {
+        DaisyKey *key = _asleep ? nil : [self keyAt:point];     // faded buttons take nothing; a floating stick shows itself
+        key = key ?: [self stickAt:point];
+        if (key) {
+            if (key.part <= Right) [self touched:point event:event];
+            return key;
+        }
     }
+    [self touched:point event:event];
     // The gaps belong to the guest canvas, even on the first tap after a fade.
     // Defer revealing buttons until UIKit has assigned this touch to the canvas.
-    if (_asleep && event.type == UIEventTypeTouches) {
+    if ((_asleep || _gear.alpha < 1) && event.type == UIEventTypeTouches) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (self->_asleep && !self->_open) [self wake];
+            if ((self->_asleep || self->_gear.alpha < 1) && !self->_open) [self wake];
         });
     }
     return nil;
+}
+- (void)touched:(CGPoint)point event:(UIEvent *)event {
+    if (event.type != UIEventTypeTouches) return;
+    _touched = CGPointMake(point.x,point.y+self.window.rootViewController.view.bounds.origin.y);
+    _touchedTime = CACurrentMediaTime();
+}
+
+// ---- The layout editor: the game waits behind a shade, and every control can be dragged, resized or hidden.
+- (void)editLayout {
+    _editing = YES;                  // before the sheet is gone, so that the game stays covered
+    [_over dismissViewControllerAnimated:YES completion:^{ [self settingsClosed]; [self startEditing]; }];
+}
+- (UIButton *)editorButton:(NSString *)title action:(SEL)action strong:(BOOL)strong {
+    UIButtonConfiguration *look = strong ? UIButtonConfiguration.filledButtonConfiguration : UIButtonConfiguration.grayButtonConfiguration;
+    look.title = title;
+    look.buttonSize = UIButtonConfigurationSizeSmall;
+    look.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    if (strong) { look.baseBackgroundColor = accent(); look.baseForegroundColor = ink(0x071018,1); }
+    else look.baseForegroundColor = UIColor.whiteColor;
+    UIButton *button = [UIButton buttonWithConfiguration:look primaryAction:nil];
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+- (void)buildEditor {
+    _shade = [UIView new];
+    _shade.backgroundColor = ink(0x05090f,.62);
+    _shade.userInteractionEnabled = NO;
+    [self insertSubview:_shade atIndex:0];
+    _editor = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterialDark]];
+    _editor.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    _editor.layer.cornerRadius = 20;
+    _editor.clipsToBounds = YES;
+    [self insertSubview:_editor aboveSubview:_shade];
+    _editorName = [UILabel new];
+    _editorName.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    _editorName.textColor = UIColor.whiteColor;
+    _editorName.textAlignment = NSTextAlignmentCenter;
+    _editorName.adjustsFontSizeToFitWidth = YES;
+    _editorSize = [UISlider new];
+    _editorSize.minimumValue = smallest; _editorSize.maximumValue = largest;
+    _editorSize.minimumTrackTintColor = accent();
+    _editorSize.accessibilityLabel = @"Size";
+    _editorSize.minimumValueImage = [symbol(@"minus.magnifyingglass",13) imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+    _editorSize.maximumValueImage = [symbol(@"plus.magnifyingglass",13) imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+    [_editorSize addTarget:self action:@selector(resized) forControlEvents:UIControlEventValueChanged];
+    _editorHide = [self editorButton:@"Hide" action:@selector(hidePiece) strong:NO];
+    UIStackView *tools = [[UIStackView alloc] initWithArrangedSubviews:@[_editorSize,_editorHide]];
+    tools.spacing = 12;
+    [_editorHide.widthAnchor constraintEqualToConstant:68].active = YES;
+    UIStackView *ends = [[UIStackView alloc] initWithArrangedSubviews:@[[self editorButton:@"Cancel" action:@selector(cancelEditing) strong:NO],
+        [self editorButton:@"Reset" action:@selector(resetLayout) strong:NO], [self editorButton:@"Done" action:@selector(finishEditing) strong:YES]]];
+    ends.spacing = 8;
+    ends.distribution = UIStackViewDistributionFillEqually;
+    UIStackView *rows = [[UIStackView alloc] initWithArrangedSubviews:@[_editorName,tools,ends]];
+    rows.axis = UILayoutConstraintAxisVertical;
+    rows.spacing = 8;
+    rows.frame = CGRectMake(14,10,272,108);
+    rows.distribution = UIStackViewDistributionFillEqually;
+    [_editor.contentView addSubview:rows];
+    _outline = [CAShapeLayer layer];
+    _outline.fillColor = nil;
+    _outline.strokeColor = accent().CGColor;
+    _outline.lineWidth = 2;
+    _outline.lineDashPattern = @[@6,@4];
+    [_controls.layer addSublayer:_outline];
+}
+- (void)startEditing {
+    [_keyboard resignFirstResponder];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    _editing = YES;
+    _asleep = NO;
+    [self reset];
+    [self cover:YES];
+    if (!_editor) [self buildEditor];
+    _shade.hidden = _editor.hidden = NO;
+    _gear.alpha = _type.alpha = .4;  // they stay where they are, and on top of a control put there
+    [self placeEditor];
+    [self choose:-1];
+    [self present];
+}
+- (void)placeEditor {
+    _shade.frame = self.bounds;
+    // Above or below, wherever it covers less of the controls: what is behind it can't be dragged.
+    CGRect best = CGRectZero;
+    CGFloat least = CGFLOAT_MAX;
+    for (int n=0; n<3; n++) {
+        CGFloat y = n == 0 ? CGRectGetMinY(_safe)+(_narrow ? 128 : 62) : n == 1 ? CGRectGetMaxY(_safe)-136 : CGRectGetMidY(_safe)-64;
+        CGRect panel = CGRectMake(CGRectGetMidX(_safe)-150,y,300,128);
+        CGFloat covered = 0;
+        for (int i=0; i<Pieces; i++) {
+            CGRect r = CGRectIntersection(panel,[self frameOf:i]);
+            if (!CGRectIsNull(r)) covered += r.size.width*r.size.height;
+        }
+        if (covered < least) { best = panel; least = covered; }
+    }
+    _editor.frame = best;
+}
+- (void)choose:(int)piece {
+    _chosen = piece;
+    BOOL any = piece >= 0;
+    Place p = any ? _places[_narrow][piece] : (Place){0};
+    _editorName.text = any ? pieces[piece] : @"Drag to move. Tap to resize or hide.";
+    _editorSize.enabled = _editorHide.enabled = any;
+    _editorSize.value = p.size ?: 1;
+    UIButtonConfiguration *look = _editorHide.configuration;
+    look.title = p.hidden ? @"Show" : @"Hide";
+    _editorHide.configuration = look;
+    [self outline];
+}
+- (CGRect)frameOf:(int)piece {
+    CGRect all = CGRectNull;
+    for (int i=0; i<Count; i++) if (piece_of(i) == piece) all = CGRectUnion(all,box(_keys[i].center.x,_keys[i].center.y,_keys[i].bounds.size.width,_keys[i].bounds.size.height));
+    return all;
+}
+- (void)outline {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _outline.hidden = _chosen < 0 || !_editing;
+    if (_chosen >= 0) _outline.path = [UIBezierPath bezierPathWithRoundedRect:CGRectInset([self frameOf:_chosen],-5,-5) cornerRadius:16].CGPath;
+    [CATransaction commit];
+}
+- (void)resized {
+    if (_chosen < 0) return;
+    CGFloat size = _editorSize.value;
+    if (fabs(size-1) < .04) size = 1;
+    Place *p = &_places[_narrow][_chosen];
+    if (size == 1 && p->size && p->size != 1) tap(.4);
+    p->size = size;
+    [self place:_chosen];
+}
+- (void)hidePiece {
+    if (_chosen < 0) return;
+    _places[_narrow][_chosen].hidden ^= YES;
+    [self choose:_chosen];
+    [self present];
+}
+- (void)resetLayout {
+    memset(_places[_narrow],0,sizeof _places[_narrow]);
+    [UIView animateWithDuration:.2 animations:^{ for (int i=0; i<Pieces; i++) [self place:i]; }];
+    [self choose:-1];
+    [self present];
+}
+- (void)cancelEditing { [self loadLayout]; [self endEditing]; }
+- (void)finishEditing { [self saveLayout]; [self endEditing]; }
+- (void)endEditing {
+    _editing = NO;
+    _chosen = -1;
+    for (int i=0; i<Pieces; i++) [self place:i];
+    [self outline];
+    _shade.hidden = _editor.hidden = YES;
+    [self cover:NO];
+    [self wake];
+    if (_mode.selectedSegmentIndex == Touched) [self preview:2.5];
+}
+- (void)grab:(CGPoint)at {
+    int best = -1;
+    CGFloat least = 16;
+    for (int i=0; i<Pieces; i++) {
+        CGRect r = [self frameOf:i];
+        CGFloat gap = hypot(MAX(0,fabs(at.x-CGRectGetMidX(r))-r.size.width/2),MAX(0,fabs(at.y-CGRectGetMidY(r))-r.size.height/2));
+        if (gap < least) { best = i; least = gap; }
+    }
+    [self choose:best];
+    if (best < 0) return;
+    CGRect r = [self frameOf:best];
+    _grab = CGPointMake(CGRectGetMidX(r)-at.x,CGRectGetMidY(r)-at.y);
+    tap(.5);
+}
+- (void)drag:(CGPoint)at {
+    if (_chosen < 0 || _safe.size.width <= 0 || _safe.size.height <= 0) return;
+    CGPoint to = CGPointMake(at.x+_grab.x,at.y+_grab.y), usual = _usual[_chosen];
+    Place *p = &_places[_narrow][_chosen];
+    BOOL home = hypot(to.x-usual.x,to.y-usual.y) < 10;           // it snaps back to its own place
+    if (home && p->moved) tap(.6);
+    p->moved = !home;
+    p->x = (to.x-_safe.origin.x)/_safe.size.width;
+    p->y = (to.y-_safe.origin.y)/_safe.size.height;
+    [self place:_chosen];
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_editing) [self grab:[touches.anyObject locationInView:self]]; else [super touchesBegan:touches withEvent:event];
+}
+- (void)dropped { [UIView animateWithDuration:.2 animations:^{ [self placeEditor]; }]; }
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_editing) [self dropped]; else [super touchesEnded:touches withEvent:event];
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_editing) [self dropped]; else [super touchesCancelled:touches withEvent:event];
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_editing) [self drag:[touches.anyObject locationInView:self]]; else [super touchesMoved:touches withEvent:event];
 }
 - (void)cancel:(DaisyKey *)key {
     os_unfair_lock_lock(&padLock);
@@ -1135,7 +1567,9 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
         touch_publish(&state,p,CACurrentMediaTime());
         os_unfair_lock_unlock(&padLock);
     }
-    if (!held) [self wake];
+    if (touch_bits(p) || p.lx || p.ly || p.rx || p.ry) played = CACurrentMediaTime();
+    if (!held || _asleep) [self wake];
+    for (int i=0; i<Count; i++) [self settle:_keys[i]];
 }
 @end
 

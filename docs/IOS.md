@@ -332,17 +332,30 @@ regenerate the project. In gamepad modes the overlay appears when the game first
 Games that switch prompts based on
 the last input may need a first D-pad or stick movement.
 
-- Drag either stick to move or look. Double-tap a stick for L3 or R3 and hold
-  the second tap to keep it pressed. LT and RT apply full trigger pressure.
+- A stick starts wherever a thumb lands on its side of the screen, below the shoulder
+  buttons, and follows a thumb that drifts away. It returns to its place on release.
+  The middle and the top of the screen stay with the game. Turn off **Floating Sticks**
+  to use only the drawn sticks. In keyboard mode the right stick never floats, because
+  a drag there turns the view.
+- Double-tap a stick for L3 or R3 and hold the second tap to keep it pressed. LT and RT
+  apply full trigger pressure.
+- A near miss counts for the nearest button. A thumb can roll between A, B, X and Y
+  without leaving the screen.
 - The two overlapping rectangles and the three lines are View and Menu.
-- Tap the gear for the settings sheet. Auto-Hide waits ten seconds
-  after the last release. Touches between controls go straight to the game,
-  including the first tap that wakes the pad. Turn off **Show Controls** to
-  use the entire canvas for pointer input. The gear remains accessible.
+- Tap the gear for the settings sheet. **Show** has four choices. *Always* keeps the
+  controls up. *Auto*, the default, fades them ten seconds after the last release, or
+  when a controller connects. A floating stick still answers while they are faded; the
+  buttons need a first touch, which goes to the game. *Pressed* draws only what is being
+  pressed, and every control still works. *Off* gives the entire canvas to pointer input.
+  The gear always remains accessible.
+- **Edit Layout** covers the game and lets each control be dragged, resized or hidden.
+  A, B, X and Y move together. A control snaps back near its own place, and Reset
+  restores them all. Wide and narrow screens have separate layouts, kept as parts of the
+  safe area. The game is not paused, so open its own pause menu first.
 - A tap on the game moves the mouse there, waits until the game has had a frame to
   see it, then clicks. A drag holds the left button. A two-finger tap is a right
-  click and a two-finger drag scrolls. A short, still tap on a stick goes to the
-  game too, because sticks often cover menu items. Buttons and the D-pad keep theirs.
+  click and a two-finger drag scrolls. A short, still tap where a stick is or floats
+  goes to the game too, because menu items are often there. Buttons and the D-pad keep theirs.
 - While a game holds the pointer (hidden, and clipped to a point or put back to one
   place every frame), a drag turns the view and a tap clicks without moving the
   pointer. `w64/pointer_state.h` decides this for both runtimes. In 64-bit games an
@@ -355,7 +368,7 @@ the last input may need a first D-pad or stick movement.
   `RichEdit` field in a 64-bit program opens the keyboard by itself. Fields a game
   draws itself, such as Unity's, need the button. The picture may slide up but
   keeps its size and resolution.
-- **Haptics** taps when a button goes down.
+- **Haptics** taps when a button, L3 or R3 goes down.
 - In gamepad modes, **Input Log** shows the player-one read count, packet number, recent
   buttons and stick axes. Changes read by the game also go to stderr in the
   session log when diagnostics are enabled. Input logging is off by default.

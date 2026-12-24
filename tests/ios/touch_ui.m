@@ -42,6 +42,131 @@ static xpad readPad(void) {
     return pad;
 }
 
+static void begin(DaisyTouchPad *hud, DaisyKey *key, SamplePoint *touch, double time, CGPoint at) {
+    touch.point = at; touch.timestamp = time;
+    assert([(UIControl *)key beginTrackingWithTouch:(id)touch withEvent:nil]);
+    dispatchInput(hud, key, UIControlEventValueChanged);
+}
+static void move(DaisyTouchPad *hud, DaisyKey *key, SamplePoint *touch, CGPoint at) {
+    touch.point = at;
+    assert([(UIControl *)key continueTrackingWithTouch:(id)touch withEvent:nil]);
+    dispatchInput(hud, key, UIControlEventValueChanged);
+}
+static void end(DaisyTouchPad *hud, DaisyKey *key, SamplePoint *touch) {
+    [(UIControl *)key endTrackingWithTouch:(id)touch withEvent:nil];
+    dispatchInput(hud, key, UIControlEventValueChanged);
+}
+#define near(a,b) (hypot((a).x-(b).x,(a).y-(b).y) < 1)
+
+// Floating sticks, forgiving buttons, the mode that shows only what is pressed, and the layout editor. 951 x 669.
+static void checkPad(DaisyTouchPad *hud) {
+    NSArray<DaisyKey *> *keys = [[hud valueForKey:@"_controls"] subviews];
+    DaisyKey *left = keys[Left], *right = keys[Right], *a = keys[AKey], *b = keys[BKey], *x = keys[XKey];
+    UISegmentedControl *mode = [hud valueForKey:@"_mode"];
+    UISwitch *floating = [hud valueForKey:@"_float"];
+    SamplePoint *touch = [SamplePoint new];
+    [hud reset];                         // RT was still held
+    settle(.05); [hud layoutIfNeeded]; [hud wake];            // the first read posts "ready", which lays it out again
+    // A thumb lands well away from the stick. Nothing moves until it does, and the stick is under it
+    CGPoint land = CGPointMake(300,330), home = left.home;
+    assert(near(left.center,home) && [hud hitTest:land withEvent:nil] == left);
+    begin(hud,left,touch,200,land);
+    assert(near(left.center,land) && !readPad().lx && !readPad().ly);
+    assert(![hud hitTest:CGPointMake(180,220) withEvent:nil]);          // a second finger there is the game's
+    CGFloat r = left.bounds.size.width/2-5;
+    move(hud,left,touch,CGPointMake(land.x+r*.7,land.y));
+    assert(readPad().lx == 32767 && !readPad().ly && near(left.center,land));
+    move(hud,left,touch,CGPointMake(land.x+r*4,land.y));                // it drifts: the stick follows
+    assert(readPad().lx == 32767 && left.center.x > land.x+r*2.5);
+    move(hud,left,touch,CGPointMake(land.x+r*2,land.y));                // and turns at once
+    assert(readPad().lx < -20000);
+    end(hud,left,touch);
+    assert(!readPad().lx && near(left.center,home));
+    // Double-tap anywhere for L3, but not two taps far apart
+    begin(hud,left,touch,210,land); end(hud,left,touch);
+    begin(hud,left,touch,210.2,CGPointMake(land.x+20,land.y)); assert(readPad().b == 64); end(hud,left,touch);
+    begin(hud,left,touch,220,land); end(hud,left,touch);
+    begin(hud,left,touch,220.2,CGPointMake(land.x-200,land.y)); assert(!readPad().b); end(hud,left,touch);
+    // The other side is the right stick's, both work at once, and the top and the middle stay with the game
+    assert([hud hitTest:CGPointMake(600,330) withEvent:nil] == right && ![hud hitTest:CGPointMake(475,500) withEvent:nil] && ![hud hitTest:CGPointMake(300,20) withEvent:nil]);
+    SamplePoint *other = [SamplePoint new];
+    begin(hud,left,touch,230,land); begin(hud,right,other,230,CGPointMake(600,330));
+    move(hud,left,touch,CGPointMake(land.x,land.y-60)); move(hud,right,other,CGPointMake(540,330));
+    assert(readPad().ly == 32767 && readPad().rx == -32767);
+    end(hud,left,touch); end(hud,right,other);
+    // Off: only the drawn sticks
+    [floating setOn:NO]; [hud changed];
+    assert(![hud hitTest:land withEvent:nil] && [hud hitTest:home withEvent:nil] == left);
+    begin(hud,left,touch,240,CGPointMake(home.x+40,home.y));
+    assert(near(left.center,home) && readPad().lx > 20000);
+    end(hud,left,touch);
+    [floating setOn:YES]; [hud changed];
+    // A near miss counts for the nearest button, and a thumb rolls from A to B and back
+    assert([hud hitTest:CGPointMake(a.center.x,a.center.y+a.bounds.size.height/2+9) withEvent:nil] == a);
+    begin(hud,a,touch,250,a.center); assert(readPad().b == 4096);
+    move(hud,a,touch,b.center); assert(readPad().b == 8192 && !a.down && b.down);
+    move(hud,a,touch,a.center); assert(readPad().b == 4096 && a.down && !b.down);
+    move(hud,a,touch,x.center); assert(readPad().b == 16384);
+    end(hud,a,touch); assert(!readPad().b && !a.down && !x.down);
+    // Faded: a floating stick still answers and brings the pad back; the buttons wait for that
+    [hud sleepPad];
+    UIView *group = [hud valueForKey:@"_controls"];
+    assert(group.alpha == 0 && [hud hitTest:land withEvent:nil] == left && [hud hitTest:a.center withEvent:nil] != a);
+    begin(hud,left,touch,260,land); assert(group.alpha > 0); end(hud,left,touch);
+    // Only what is pressed shows
+    mode.selectedSegmentIndex = Touched; [hud changed];
+    for (DaisyKey *key in keys) assert(key.alpha == 0 && [hud hitTest:key.center withEvent:nil] == key);
+    begin(hud,a,touch,270,a.center); assert(a.alpha == 1 && b.alpha == 0); 
+    begin(hud,left,other,270,land); assert(left.alpha == 1 && a.alpha == 1);
+    end(hud,left,other); end(hud,a,touch); assert(a.alpha == 0 && left.alpha == 0);
+    [hud sleepPad]; assert([hud hitTest:a.center withEvent:nil] == a);
+    [hud preview:.2]; assert(b.alpha == 1); settle(.5); assert(b.alpha == 0);
+    mode.selectedSegmentIndex = Hidden; [hud changed];
+    assert(![hud hitTest:a.center withEvent:nil] && ![hud hitTest:land withEvent:nil]);
+    mode.selectedSegmentIndex = Fades; [hud changed]; [hud wake];
+    // The editor: the game is covered, a piece moves as one, stays on the screen, and Cancel forgets
+    CGPoint was[Count];
+    for (int i=0; i<Count; i++) was[i] = keys[i].center;
+    [hud layoutIfNeeded]; [hud startEditing];
+    assert(daisy_covered() && [hud hitTest:a.center withEvent:nil] == hud && [hud hitTest:CGPointMake(475,500) withEvent:nil] == hud);
+    [hud grab:a.center]; [hud drag:CGPointMake(a.center.x-100,a.center.y-60)];
+    for (int i=0; i<Count; i++) {
+        BOOL face = i >= AKey && i <= YKey;
+        assert(near(keys[i].center,CGPointMake(was[i].x-(face ? 100 : 0),was[i].y-(face ? 60 : 0))));
+    }
+    [hud drag:CGPointMake(5000,5000)];
+    for (int i=AKey; i<=YKey; i++) assert(CGRectContainsRect(hud.bounds,keys[i].frame));
+    // The panel leaves a control that was dropped behind it, which could not be picked up again
+    UIView *panel = [hud valueForKey:@"_editor"];
+    [hud grab:left.center]; [hud drag:panel.center]; [hud dropped];
+    assert(!CGRectIntersectsRect(panel.frame,left.frame) && CGRectContainsRect(hud.bounds,panel.frame));
+    [hud cancelEditing];
+    assert(!daisy_covered());
+    for (int i=0; i<Count; i++) assert(near(keys[i].center,was[i]));
+    // Done keeps it: a moved and larger stick, a hidden button, in a new pad too
+    [hud layoutIfNeeded]; [hud startEditing];
+    [hud grab:left.center]; [hud drag:CGPointMake(400,400)];
+    UISlider *size = [hud valueForKey:@"_editorSize"];
+    CGFloat width = left.bounds.size.width;
+    size.value = 1.5; [hud resized];
+    [hud grab:keys[Back].center]; [hud hidePiece];
+    assert(!keys[Back].hidden && keys[Back].alpha < .5);                // still there to bring back
+    [hud finishEditing];
+    DaisyTouchPad *again = [[DaisyTouchPad alloc] initWithFrame:hud.bounds];
+    [again activate]; [again layoutIfNeeded];
+    for (DaisyTouchPad *pad in @[hud,again]) {
+        NSArray<DaisyKey *> *k = [[pad valueForKey:@"_controls"] subviews];
+        assert(near(k[Left].center,CGPointMake(400,400)) && fabs(k[Left].bounds.size.width-width*1.5) < 1);
+        assert(k[Back].hidden && [pad hitTest:was[Back] withEvent:nil] != k[Back]);
+    }
+    // A narrow screen has a layout of its own
+    again.frame = CGRectMake(0,0,390,844); [again layoutIfNeeded];
+    assert(![[[again valueForKey:@"_controls"] subviews][Back] isHidden]);
+    [hud startEditing]; [hud resetLayout]; [hud finishEditing];
+    for (int i=0; i<Count; i++) assert(near(keys[i].center,was[i]) && !keys[i].hidden);
+    assert(![NSUserDefaults.standardUserDefaults objectForKey:@"DaisyPadLayout"]);
+}
+
 int main(void) {
     @autoreleasepool {
         for (NSString *key in NSUserDefaults.standardUserDefaults.dictionaryRepresentation)      // what an earlier run left
@@ -49,8 +174,8 @@ int main(void) {
                 [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
 #if TARGET_OS_MACCATALYST
         DaisyTouchPad *first = [[DaisyTouchPad alloc] initWithFrame:CGRectMake(0,0,951,669)];
-        assert(![[first valueForKey:@"_show"] isOn]);                // hidden on a Mac until the player wants them
-        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"DaisyPadShow"];
+        assert([[first valueForKey:@"_mode"] selectedSegmentIndex] == Hidden);                // hidden on a Mac until the player wants them
+        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"DaisyPadShow"];     // as an earlier version saved it
 #endif
         DaisyTouchPad *hud = [[DaisyTouchPad alloc] initWithFrame:CGRectMake(0,0,951,669)];
         [hud appear];                        // a game that reads no controller: the settings button alone
@@ -62,19 +187,22 @@ int main(void) {
         assert([hud hitTest:gear.center withEvent:nil] == gear && [hud hitTest:type.center withEvent:nil] == type);
         [hud activate];
         [hud layoutIfNeeded];
+        UISegmentedControl *mode = [hud valueForKey:@"_mode"];
+        assert(mode.selectedSegmentIndex == Fades);
         CGPoint gap = CGPointMake(470,330);
         assert(![hud hitTest:gap withEvent:nil]);
-        UIView *group = hud.subviews.firstObject;
+        UIView *group = [hud valueForKey:@"_controls"];
         assert(group.subviews.count == Count);
         SamplePoint *touch = [SamplePoint new];
         touch.timestamp = 10;
         for (DaisyKey *key in group.subviews) {
             assert([hud hitTest:key.center withEvent:nil] == key);
-            CGFloat x = CGRectGetMidX(key.bounds), y = CGRectGetMidY(key.bounds);
-            touch.point = CGPointMake(x, y);
-            if (key.part <= Cross) touch.point = CGPointMake(x, 10);
+            CGPoint home = key.center;                      // points are the pad's, which every control tracks in
+            CGFloat y = CGRectGetMidY(key.bounds);
+            touch.point = home;
             UIControl *control = key;
             assert([control beginTrackingWithTouch:(id)touch withEvent:nil]);
+            if (key.part <= Cross) { touch.point = CGPointMake(home.x, home.y-y+10); assert([control continueTrackingWithTouch:(id)touch withEvent:nil]); }
             dispatchInput(hud, control, UIControlEventValueChanged);
             xpad p = readPad();
             if (key.part <= Right) {                     // the thumb follows, and nothing around it cuts it off
@@ -106,6 +234,7 @@ int main(void) {
         [a cancelTrackingWithEvent:nil];
         dispatchInput(hud, a, UIControlEventTouchCancel);
         assert(readPad().b == 0 && readPad().rt == 255);
+        checkPad(hud);
         [hud menu];                          // nothing to present it from here: the pad stays usable
         [hud reset];
         assert(!touch_bits(readPad()) && hud.userInteractionEnabled);
@@ -169,10 +298,12 @@ int main(void) {
         [hud setValue:@NO forKey:@"_menuEscape"];
         // A short, still tap on a stick reaches the game; a second one is L3, and a push is a push
         DaisyKey *stick = [DaisyKey new];
+        settle(.4); passed_taps = 0; played = 0;             // in a menu, the game has it at once
         stick.part = Left; stick.frame = CGRectMake(0,0,120,120);
         touch.timestamp = 100; touch.point = CGPointMake(60,60);
         [stick beginTrackingWithTouch:(id)touch withEvent:nil]; touch.timestamp = 100.1; [stick endTrackingWithTouch:(id)touch withEvent:nil];
-        settle(.4); assert(passed_taps == 1);
+        settle(.05); assert(passed_taps == 1);
+        played = CACurrentMediaTime();                       // in play, it waits to see whether a second tap comes
         for (int i=0; i<2; i++) {
             touch.timestamp = 110+i*.2; [stick beginTrackingWithTouch:(id)touch withEvent:nil];
             touch.timestamp += .05; [stick endTrackingWithTouch:(id)touch withEvent:nil];
@@ -230,15 +361,16 @@ int main(void) {
         list.view.frame = CGRectMake(0,0,480,1100);     // no UIApplication here, so no window
         [list.view layoutIfNeeded];
         assert(list.groups.count == 5 && list.navigationItem.rightBarButtonItem.action == @selector(closeSettings));
-        for (NSString *key in @[@"_show",@"_autoHide",@"_haptics",@"_counter",@"_stats",@"_metal",@"_rest",@"_spin",@"_debug",@"_opacity",@"_rate"]) {
+        for (NSString *key in @[@"_mode",@"_float",@"_haptics",@"_counter",@"_stats",@"_metal",@"_rest",@"_spin",@"_debug",@"_opacity",@"_rate"]) {
             UIView *control = [hud valueForKey:key];
             assert([control isDescendantOfView:list.tableView] && control.accessibilityLabel.length);
             CGRect at = [control convertRect:control.bounds toView:list.tableView];
             assert(at.size.width > 40 && CGRectGetMinX(at) > 0 && CGRectGetMaxX(at) < list.tableView.bounds.size.width);
         }
+        assert(!list.layout == hud.hidden);
         [hud sleepPad];
         assert(![hud hitTest:gap withEvent:nil]);
-        assert(![hud hitTest:group.subviews[AKey].center withEvent:nil]);
+        assert([hud hitTest:group.subviews[AKey].center withEvent:nil] == group.subviews[Right]);   // faded: the stick floats there
         [hud wake];
         assert([hud hitTest:a.center withEvent:nil] == a);
         // Keyboard mode shares a key between the stick and the trigger. Only the
