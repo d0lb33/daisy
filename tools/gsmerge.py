@@ -8,6 +8,7 @@ DATA = os.environ.get('DAISY_DATA') or os.path.join(os.path.dirname(os.path.dirn
 DXC = os.environ.get('DAISY_DXC', os.path.join(DATA, 'sc/bin/dxc'))
 LIB = os.environ.get('DAISY_DXLIB', os.path.join(DATA, 'sc/lib/libdxcompiler.dylib'))
 ASM = os.environ.get('DAISY_DXASM', os.path.join(DATA, 'dxilconv/dxasm'))
+MESH = 0x6d65736873686472   # the mesh form of merged stages <m> is named <m> ^ this (w64/d3d12.h mesh11)
 def text(p): return subprocess.run([DXC, '-dumpbin', p], capture_output=True, text=True, errors='replace').stdout
 def md(t): return {int(m[1]): m[2] for m in re.finditer(r'^!(\d+) = (?:distinct )?!\{(.*)\}\s*$', t, re.M)}
 def refs(s): return [None if x.strip() == 'null' else int(x.strip()[1:]) for x in s.split(',')]
@@ -140,7 +141,7 @@ def dxbc11(d):
             os.replace(t + '/b.dxc', f); n += 1
     if n or bad: print(f'{n} Direct3D 11 shaders converted to DXIL, {bad} not')
 def main(d):
-    dxbc11(d); ok = bad = 0
+    dxbc11(d); ok = bad = meshes = 0
     for p in sorted(glob.glob(d + '/*.reqm')):
         mh, vh, gh, rs = os.path.basename(p)[:-5].split('_'); req = f'{d}/vs_{mh}_{rs}.req'
         if os.path.exists(req): continue
@@ -166,5 +167,18 @@ def main(d):
         n = r[1]; s = ' '.join(map(str, [2 + len(n['slots']), n['nv'], n['vpp'], n['out'], *n['slots']])); os.makedirs(d + '/out', exist_ok=True)
         for f in (f'{d}/{mh}.pull', f'{d}/out/vx_{mh}_{rs}.pull'): open(f, 'w').write(s + '\n')
         open(req, 'w').close(); ok += 1
+        # where the device has mesh shaders, a geometry shader runs once per primitive as one (w64/d3d12.h mesh11); the vertex shader stays for the rest
+        if gh == '-' or not MESH: continue
+        try: r = stagemerge.merge(T(vh), lay, gs=passgs(T(vh), int(gh[1:]), d, vh) if gh[0] == 'p' else T(gh, 4), mesh=True)
+        except Exception as e: r = f'{type(e).__name__} {e}'
+        if isinstance(r, str): print(f'merged stages {mh}: no mesh shader, {r}'); continue
+        xh = f'{int(mh, 16) ^ MESH:016x}'
+        with tempfile.TemporaryDirectory() as t:
+            open(t + '/a.ll', 'w').write(r[0]); q = subprocess.run([ASM, t + '/a.ll', f'{d}/{xh}.dxc', LIB, 'inline'], capture_output=True, text=True)
+        if q.returncode: print(f'merged stages {mh}: mesh shader, assemble: {q.stdout[:200]}'); continue
+        n = r[1]; s = ' '.join(map(str, [2 + len(n['slots']), n['nv'], n['vpp'], n['out'], *n['slots']])) + f"\n{n['threads']} {n['inst']}"
+        for f in (f'{d}/{xh}.pull', f'{d}/out/vx_{xh}_{rs}.pull'): open(f, 'w').write(s + '\n')
+        open(f'{d}/vx_{xh}_{rs}.req', 'w').close(); meshes += 1
+    if meshes: print(f'{meshes} geometry shaders also as mesh shaders')
     print(f'{ok} geometry/tessellation stages merged, {bad} not')
 if __name__ == '__main__': main(sys.argv[1])

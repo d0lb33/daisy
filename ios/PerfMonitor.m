@@ -498,7 +498,7 @@ static void report(mark *m, double now, uint32_t hitchesNow) {
             device.batteryState == UIDeviceBatteryStateCharging || device.batteryState == UIDeviceBatteryStateFull ? ", charging" : "");
     memoryKinds();
     static daisy_steps steps;
-    if (linesUsed && !linesChosen && s.n > 60) {
+    if (linesUsed && !linesChosen && s.n >= 15) {     // three frames a second: a scene this slow needs it most
         int was = linesNow, next = daisy_next_lines(was, linesMost, s.gpu / s.seconds, fps, available, &steps);
         if (next != was) fprintf(stderr, "perf: resolution: %d lines, was %d (graphics busy %.0f%% of the time)\n", next, was, 100 * s.gpu / s.seconds);
         useLines(next);

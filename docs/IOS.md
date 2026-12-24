@@ -105,7 +105,7 @@ python3 tools/convert_learned_stages.py /path/to/mac/learn work/shaders/sc --sdk
 python3 tools/build_ios.py ... --sdk iphoneos --d3d11-shaders work/shaders
 ```
 
-The third step is for geometry and tessellation stages, which are merged into one vertex shader. That needs the vertex layout of the draw, which only a Mac run records in its `learn` folder. With `--stages`, every combination of a recorded shader's programs is made, not only those the run drew with. Skip the step when `stages.json` is an empty list. For another engine, use the `.dxbc` files of a Mac run's `learn` folder in place of the first step. Metal libraries are for one system only: make them again with `--sdk iphonesimulator` for the simulator.
+The third step is for geometry and tessellation stages, which are merged into one vertex shader. A geometry shader is also made into a mesh shader, which runs once per input primitive instead of once per output vertex; devices with an A14, M1 or later use it. Merging needs the vertex layout of the draw, which only a Mac run records in its `learn` folder. With `--stages`, every combination of a recorded shader's programs is made, not only those the run drew with. Skip the step when `stages.json` is an empty list. For another engine, use the `.dxbc` files of a Mac run's `learn` folder in place of the first step. Metal libraries are for one system only: make them again with `--sdk iphonesimulator` for the simulator.
 
 ### Steam in 64-bit programs
 
