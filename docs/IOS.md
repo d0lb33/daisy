@@ -214,7 +214,7 @@ A new renderer joins by taking its drawables from `daisy_next_drawable` and call
 
 ### Asset mods
 
-New projects include **Settings → Manage Mods** for PE32 and PE32+. See [package layouts, launch recovery and compatibility](IOS-MODS.md). Regenerate older projects once to include the runtime and settings. The game ZIP stays separate.
+New projects include **Settings → Manage Mods** for PE32 and PE32+. If the Files picker is unavailable, [put a mod ZIP in the game’s Documents/Mods folder](IOS-MODS.md#import-without-a-files-picker) and tap its name in Manage Mods. See [package layouts, launch recovery and compatibility](IOS-MODS.md). Regenerate older projects once to include the runtime and settings. The game ZIP stays separate.
 
 ### Touch controller
 

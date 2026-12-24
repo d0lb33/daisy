@@ -11,6 +11,10 @@
 @property(nonatomic, readonly) NSArray<NSString *> *order;
 @property(nonatomic, readonly) NSDictionary<NSString *, NSArray *> *conflicts;
 - (instancetype)initWithRoot:(NSURL *)root;
+/* Discover local packages without a document provider. The caller selects a
+   returned URL to import. Scanning never activates or extracts anything. */
+- (NSArray<NSURL *> *)pendingArchivesInDocuments:(NSURL *)documents error:(NSError **)error;
+- (NSString *)installLocal:(NSURL *)archive error:(NSError **)error;
 - (NSString *)install:(NSURL *)archive error:(NSError **)error;
 - (BOOL)remove:(NSString *)uid error:(NSError **)error;
 - (BOOL)setOrder:(NSArray *)ids error:(NSError **)error;
@@ -23,5 +27,5 @@
 void daisy_mod_skip_once(void);
 void daisy_mod_start(NSURL *root);
 NSURL *daisy_mod_root(void);
-BOOL daisy_unpack_mod(NSURL *archive, NSURL *freshDirectory, NSError **error);
+BOOL daisy_unpack_mod(int fd, NSURL *freshDirectory, NSError **error);
 NSDictionary *daisy_mod_package(NSURL *directory, NSError **error);

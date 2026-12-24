@@ -190,9 +190,7 @@ static NSString *readEntry(int fd, const zentry *z, Sink sink) {
 }
 
 /* Caller owns a newly-created UUID folder and discards it on any failure. */
-BOOL daisy_unpack_mod(NSURL *archive, NSURL *folder, NSError **error) {
-    int fd = open(archive.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) { *error = fail(10, @"Cannot open mod ZIP (%s).", strerror(errno)); return NO; }
+BOOL daisy_unpack_mod(int fd, NSURL *folder, NSError **error) {
     NSDictionary *entries = readDirectory(fd, YES, error);
     NSError *failure = nil;
     BOOL ok = entries != nil;
@@ -217,7 +215,6 @@ BOOL daisy_unpack_mod(NSURL *archive, NSURL *folder, NSError **error) {
         }
     }
     if (failure) *error = failure;
-    close(fd);
     return ok;
 }
 

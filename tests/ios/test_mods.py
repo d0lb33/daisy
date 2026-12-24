@@ -44,6 +44,42 @@ class Mods(unittest.TestCase):
         self.assertEqual(result.returncode, expect, result.stderr)
         return result.stderr
 
+    def test_documents_inbox(self):
+        docs = self.tmp / "Documents"
+        docs.mkdir()
+        self.probe("--inbox", docs)
+        folder = docs / "Mods"
+        self.assertTrue(folder.is_dir())
+        folder.rename(docs / "mods")
+        folder = docs / "mods"
+        package = {"manifest.json": '{"name":"Local"}', "files/example.txt": "one"}
+        first = self.package(package, folder / "A.ZIP")
+        original = first.read_bytes()
+        self.package(package, folder / "B.DaisyMod")
+        self.package(package, docs / "game.zip")
+        (folder / "link.zip").symlink_to(first)
+        (folder / "empty.zip").touch()
+        (folder / "nested.zip").mkdir()
+        (folder / ".copy.zip").write_bytes(original)
+        (folder / "readme").write_text("note")
+        self.assertEqual(self.probe("--inbox", docs).splitlines(), ["pending A.ZIP", "pending B.DaisyMod"])
+        result = self.probe("--inbox", docs, "mods/A.ZIP")
+        self.assertNotIn("pending A.ZIP", result)
+        self.assertEqual(first.read_bytes(), original)
+        self.assertEqual(self.probe("--inbox", docs), "pending B.DaisyMod\n")
+        self.package({**package, "files/second": "two"}, first)
+        self.assertIn("pending A.ZIP", self.probe("--inbox", docs))
+        self.probe("--inbox", docs, "mods/link.zip", expect=2)
+        self.package({"../escape": "unsafe"}, folder / "bad.zip")
+        self.probe("--inbox", docs, "mods/bad.zip", expect=2)
+        self.assertEqual(len(list((self.tmp / ".mods-game/packages").iterdir())), 1)
+
+    def test_documents_inbox_rejects_linked_folder(self):
+        docs = self.tmp / "Documents"
+        docs.mkdir()
+        (docs / "Mods").symlink_to(self.tmp, target_is_directory=True)
+        self.probe("--inbox", docs, expect=1)
+
     def test_profiles_lookup_union_writes_and_removal(self):
         stamps = {}
         for rel in ("Art/Tree.bin", "changed.ini", "deleted.dat"):

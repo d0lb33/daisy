@@ -53,7 +53,7 @@ Start with a private copy of a working PC installation containing `Simpsons.exe`
 
 Use the recipes captured during Mac play. Keep game files and recipes private. For a simulator build use `--sdk iphonesimulator --build` in a separate output directory and omit `--ipa` and `--game-zip`.
 
-The preset maps virtual Menu to Escape for pause and resume. On the Duo simulator, tapping the arrows selected New Game and Load Game, and tapping Options opened its submenu. The iOS host forwards mouse messages through subclassed window procedures. For controller prompts use the [Controller Button Icons conversion](../docs/IOS-MODS.md#controller-button-icons) with `--action-a`. A interacts and Y jumps with the tested PC bindings. The tutorial still contains keyboard text.
+The preset maps virtual Menu to Escape for pause and resume. On the Duo simulator, tapping the arrows selected New Game and Load Game, and tapping Options opened its submenu. The iOS host forwards mouse messages through subclassed window procedures. For controller prompts use the [Controller Button Icons conversion](../docs/IOS-MODS.md#controller-button-icons) with `--action-a`. A interacts and Y jumps with the tested PC bindings. The tutorial still contains keyboard text. On the Duo simulator the converted ZIP also imported directly from [Documents/mods](../docs/IOS-MODS.md#import-without-a-files-picker) with the Files picker closed.
 
 ## Add or update a game
 

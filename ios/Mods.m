@@ -2,6 +2,7 @@
 #import "../runtime/ModFS.h"
 #include <copyfile.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 static NSString *fold(NSString *s) { return s.precomposedStringWithCanonicalMapping.lowercaseString; }
@@ -111,15 +112,59 @@ static NSDictionary *winners(NSDictionary *installed, NSArray *order, NSMutableD
     [profiles removeObjectForKey:name];
     return [self save:_installed profiles:profiles current:profiles[_profile] ? _profile : profiles.allKeys.firstObject error:error];
 }
-- (NSString *)install:(NSURL *)archive error:(NSError **)error {
+/* The data container can move across app updates. Keep only a file identity
+   for discovery, never an absolute URL. This is not an integrity check. */
+static NSArray *archiveStamp(const struct stat *st) {
+    return @[@(st->st_ino), @(st->st_size), @(st->st_mtimespec.tv_sec), @(st->st_mtimespec.tv_nsec)];
+}
+- (NSArray<NSURL *> *)pendingArchivesInDocuments:(NSURL *)documents error:(NSError **)error {
+    NSFileManager *manager = fm();
+    NSArray *items = [manager contentsOfDirectoryAtURL:documents includingPropertiesForKeys:@[]
+                                               options:NSDirectoryEnumerationSkipsHiddenFiles error:error];
+    if (!items) return nil;
+    NSMutableArray *folders = [NSMutableArray array], *pending = [NSMutableArray array];
+    for (NSURL *item in items)
+        if ([fold(item.lastPathComponent) isEqual:@"mods"]) [folders addObject:item];
+    if (!folders.count) {
+        NSURL *folder = [documents URLByAppendingPathComponent:@"Mods" isDirectory:YES];
+        if (![manager createDirectoryAtURL:folder withIntermediateDirectories:NO attributes:nil error:error]) return nil;
+        return @[];
+    }
+    NSMutableSet *known = [NSMutableSet set];
+    for (NSDictionary *mod in _installed.allValues)
+        if (mod[@"sourceStamp"]) [known addObject:mod[@"sourceStamp"]];
+    for (NSURL *folder in folders) {
+        struct stat st;
+        if (lstat(folder.fileSystemRepresentation, &st) || !S_ISDIR(st.st_mode)) {
+            if (error) *error = problem(@"Documents/Mods must be a folder inside the app.");
+            return nil;
+        }
+        NSArray *files = [manager contentsOfDirectoryAtURL:folder includingPropertiesForKeys:@[]
+                                                   options:NSDirectoryEnumerationSkipsHiddenFiles error:error];
+        if (!files) return nil;
+        for (NSURL *url in files) {
+            NSString *ext = url.pathExtension.lowercaseString;
+            if (![ext isEqual:@"zip"] && ![ext isEqual:@"daisymod"]) continue;
+            if (lstat(url.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) continue;
+            if (![known containsObject:archiveStamp(&st)]) [pending addObject:url];
+        }
+    }
+    return [pending sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+        return [a.lastPathComponent localizedStandardCompare:b.lastPathComponent];
+    }];
+}
+
+- (NSString *)installFile:(int)fd stamp:(NSArray *)stamp error:(NSError **)error {
     NSString *uid = NSUUID.UUID.UUIDString, *dir = directoryFor(_root, uid);
     if (!mkdirs(dir.stringByDeletingLastPathComponent, error)) return nil;
     NSURL *url = [NSURL fileURLWithPath:dir isDirectory:YES];
     if (![fm() createDirectoryAtURL:url withIntermediateDirectories:NO attributes:nil error:error]) return nil;
-    NSDictionary *metadata = daisy_unpack_mod(archive, url, error) ? daisy_mod_package(url, error) : nil;
+    NSDictionary *metadata = daisy_unpack_mod(fd, url, error) ? daisy_mod_package(url, error) : nil;
     if (metadata) {
         NSMutableDictionary *mods = _installed.mutableCopy;
-        mods[uid] = metadata;
+        NSMutableDictionary *record = metadata.mutableCopy;
+        record[@"sourceStamp"] = stamp;
+        mods[uid] = record;
         if ([self save:mods profiles:_profiles current:_profile error:error]) {
             fprintf(stderr, "DAISY Mods: installed %s (%lu files), disabled%s%s\n", [metadata[@"name"] UTF8String],
                     (unsigned long)[metadata[@"files"] count], metadata[@"blocked"] ? ": " : "", [metadata[@"blocked"] UTF8String] ?: "");
@@ -128,6 +173,26 @@ static NSDictionary *winners(NSDictionary *installed, NSArray *order, NSMutableD
     }
     [fm() removeItemAtURL:url error:nil];
     return nil;
+}
+- (NSString *)importDescriptor:(int)fd error:(NSError **)error {
+    struct stat st;
+    NSString *uid = nil;
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode))
+        *error = problem(@"Cannot read this mod. Finish copying the archive and refresh the list.");
+    else
+        uid = [self installFile:fd stamp:archiveStamp(&st) error:error];
+    if (fd >= 0) close(fd);
+    return uid;
+}
+- (NSString *)installLocal:(NSURL *)archive error:(NSError **)error {
+    /* Recheck both components in case the folder changed after discovery. */
+    int dir = open(archive.URLByDeletingLastPathComponent.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    int fd = dir < 0 ? -1 : openat(dir, archive.lastPathComponent.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (dir >= 0) close(dir);
+    return [self importDescriptor:fd error:error];
+}
+- (NSString *)install:(NSURL *)archive error:(NSError **)error {
+    return [self importDescriptor:open(archive.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) error:error];
 }
 - (BOOL)remove:(NSString *)uid error:(NSError **)error {
     if (!_installed[uid] || ![[NSUUID alloc] initWithUUIDString:uid]) { *error = problem(@"Unknown mod."); return NO; }

@@ -2,9 +2,16 @@
 #import "Mods.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
+static NSURL *documents(void) {
+    return [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+}
+
 @interface DaisyModList : UITableViewController <UIDocumentPickerDelegate>
 @property DaisyMods *mods;
 @property NSArray *ids;
+@property NSArray<NSURL *> *pending;
+@property NSString *folderError;
+@property BOOL importing;
 @property NSDictionary *conflicts;
 @property (copy) dispatch_block_t finish;
 @end
@@ -15,7 +22,21 @@
     self.title = @"Mods";
     if (self.finish) self.navigationItem.rightBarButtonItem =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(done)];
+    self.refreshControl = [UIRefreshControl new];
+    [self.refreshControl addTarget:self action:@selector(scanFolder) forControlEvents:UIControlEventValueChanged];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(becameActive:)
+                                              name:UIApplicationDidBecomeActiveNotification object:nil];
     [self refresh:nil];
+}
+- (void)becameActive:(NSNotification *)note {
+    if (self.view.window && !self.importing) [self scanFolder];
+}
+- (void)scanFolder {
+    NSError *error = nil;
+    self.pending = [self.mods pendingArchivesInDocuments:documents() error:&error];
+    self.folderError = error.localizedDescription;
+    [self.refreshControl endRefreshing];
+    [self.tableView reloadData];
 }
 - (void)done { [self dismissViewControllerAnimated:YES completion:self.finish]; }
 - (void)refresh:(NSError *)error {
@@ -24,7 +45,7 @@
         if (![ids containsObject:uid]) [ids addObject:uid];
     self.ids = ids;
     self.conflicts = self.mods.conflicts;
-    [self.tableView reloadData];
+    [self scanFolder];
     if (error) {
         UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Mod change failed" message:error.localizedDescription
                                                            preferredStyle:UIAlertControllerStyleAlert];
@@ -32,16 +53,22 @@
         [self presentViewController:a animated:YES completion:nil];
     }
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 2; }
-- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section { return section ? self.ids.count : 2; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return 3; }
+- (NSInteger)tableView:(UITableView *)table numberOfRowsInSection:(NSInteger)section {
+    return section == 0 ? 2 : section == 1 ? self.pending.count : self.ids.count;
+}
 - (NSString *)tableView:(UITableView *)table titleForHeaderInSection:(NSInteger)section {
+    if (section == 1) return @"Documents/Mods";
     return section ? [NSString stringWithFormat:@"Installed · %lu enabled",(unsigned long)self.mods.order.count] : nil;
 }
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section {
     if (!section) return self.finish ? @"Changes apply when you play." :
         @"Save your game, close the app from the app switcher and reopen it to apply changes.";
+    if (section == 1) return self.folderError ?: (self.pending.count ?
+        @"Tap an archive to import it. The original stays in this folder." :
+        @"Copy a ZIP or .daisymod here and pull down to refresh. No file picker needed.");
     return self.ids.count ? @"The first enabled mod wins conflicts. Tap a name to reorder or remove it." :
-        @"Import an asset ZIP or .daisymod from Files. New mods start disabled.";
+        @"New mods start disabled.";
 }
 - (UITableViewCell *)tableView:(UITableView *)table cellForRowAtIndexPath:(NSIndexPath *)path {
     UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
@@ -51,6 +78,11 @@
         item.secondaryText = path.row ? @"ZIP or .daisymod" : self.mods.profile;
         item.image = [UIImage systemImageNamed:path.row ? @"square.and.arrow.down" : @"person.crop.circle"];
         c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else if (path.section == 1) {
+        item.text = self.pending[path.row].lastPathComponent;
+        item.secondaryText = @"Tap to import";
+        item.image = [UIImage systemImageNamed:@"doc.zipper"];
+        c.accessibilityTraits |= UIAccessibilityTraitButton;
     } else {
         NSString *uid = self.ids[path.row];
         NSDictionary *m = self.mods.installed[uid];
@@ -98,6 +130,10 @@
 }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
+    if (path.section == 1) {
+        [self importArchive:self.pending[path.row] local:YES];
+        return;
+    }
     if (!path.section && path.row) {
         UTType *custom = [UTType typeWithFilenameExtension:@"daisymod"] ?: UTTypeData;
         UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
@@ -139,27 +175,43 @@
     [self presentViewController:a animated:YES completion:nil];
 }
 - (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-    NSURL *url = urls.firstObject;
-    if (!url) return;
+    [self importArchive:urls.firstObject local:NO];
+}
+- (void)importArchive:(NSURL *)url local:(BOOL)local {
+    if (!url || self.importing) return;
+    self.importing = YES;
+    NSURL *root = self.mods.root;
     UINavigationController *nav = self.navigationController;
     nav.view.userInteractionEnabled = NO;
     nav.modalInPresentation = YES;
     self.title = @"Importing…";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
-        BOOL access = [url startAccessingSecurityScopedResource];
         NSError *coordError = nil;
         __block NSError *error = nil;
-        DaisyMods *next = [[DaisyMods alloc] initWithRoot:self.mods.root];
-        [[NSFileCoordinator new] coordinateReadingItemAtURL:url options:0 error:&coordError byAccessor:^(NSURL *file) {
-            [next install:file error:&error];
-        }];
-        if (access) [url stopAccessingSecurityScopedResource];
+        __block NSString *uid = nil;
+        DaisyMods *next = [[DaisyMods alloc] initWithRoot:root];
+        if (local) {
+            uid = [next installLocal:url error:&error];
+            fprintf(stderr, "DAISY Mods: Documents/Mods/%s %s\n", url.lastPathComponent.UTF8String,
+                    uid ? "imported" : error.localizedDescription.UTF8String);
+        } else {
+            BOOL access = [url startAccessingSecurityScopedResource];
+            [[NSFileCoordinator new] coordinateReadingItemAtURL:url options:0 error:&coordError byAccessor:^(NSURL *file) {
+                uid = [next install:file error:&error];
+            }];
+            if (access) [url stopAccessingSecurityScopedResource];
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             nav.view.userInteractionEnabled = YES;
             nav.modalInPresentation = self.finish != nil;
+            self.importing = NO;
             self.title = @"Mods";
             self.mods = next;
             [self refresh:error ?: coordError];
+            NSUInteger row = uid ? [self.ids indexOfObject:uid] : NSNotFound;
+            if (row != NSNotFound)
+                [self.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:row inSection:2]
+                                      atScrollPosition:UITableViewScrollPositionMiddle animated:YES];
         });
     });
 }
@@ -174,9 +226,16 @@ UIViewController *daisy_mod_controller(NSURL *root) {
 /* Recovery stays accessible even if a replacement crashes the guest on boot. */
 void daisy_mod_launch(UIViewController *host, NSURL *root, dispatch_block_t start) {
     DaisyMods *mods = [[DaisyMods alloc] initWithRoot:root];
-    if (!mods.order.count || daisy_mod_root()) { start(); return; }
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:mods.profile
-        message:mods.order.count == 1 ? @"1 mod enabled" : [NSString stringWithFormat:@"%lu mods enabled",(unsigned long)mods.order.count] preferredStyle:UIAlertControllerStyleAlert];
+    if (daisy_mod_root()) { start(); return; }
+    NSError *error = nil;
+    NSUInteger pending = [mods pendingArchivesInDocuments:documents() error:&error].count;
+    if (error) fprintf(stderr, "DAISY Mods: folder scan failed: %s\n", error.localizedDescription.UTF8String);
+    if (!mods.order.count && !pending) { start(); return; }
+    NSString *message = mods.order.count == 1 ? @"1 mod enabled" :
+        [NSString stringWithFormat:@"%lu mods enabled", (unsigned long)mods.order.count];
+    if (pending) message = [message stringByAppendingFormat:@"\n%lu %@ in Documents/Mods ready to import.",
+        (unsigned long)pending, pending == 1 ? @"archive" : @"archives"];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:mods.profile message:message preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"Play" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){ start(); }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Manage Mods" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){
         DaisyModList *list = (DaisyModList *)daisy_mod_controller(root);
@@ -185,7 +244,7 @@ void daisy_mod_launch(UIViewController *host, NSURL *root, dispatch_block_t star
         nav.modalInPresentation = YES;
         [host presentViewController:nav animated:YES completion:nil];
     }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Play Without Mods" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){
+    if (mods.order.count) [a addAction:[UIAlertAction actionWithTitle:@"Play Without Mods" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){
         daisy_mod_skip_once();
         start();
     }]];

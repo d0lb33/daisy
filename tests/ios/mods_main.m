@@ -17,6 +17,23 @@ int main(int argc, char **argv) {
         NSURL *root = [NSURL fileURLWithPath:@(argv[1]) isDirectory:YES];
         DaisyMods *m = [[DaisyMods alloc] initWithRoot:root];
         NSError *e = nil;
+        if (!strcmp(argv[2], "--inbox")) {
+            NSURL *docs = [NSURL fileURLWithPath:@(argv[3]) isDirectory:YES];
+            NSArray<NSURL *> *files = [m pendingArchivesInDocuments:docs error:&e];
+            if (!files) { NSLog(@"%@", e); return 1; }
+            if (argc == 5) {
+                NSURL *chosen = [docs URLByAppendingPathComponent:@(argv[4])];
+                NSString *uid = [m installLocal:chosen error:&e];
+                if (!uid) { NSLog(@"%@", e); return 2; }
+                assert(!m.order.count);
+                m = [[DaisyMods alloc] initWithRoot:root];
+                assert(m.installed[uid] && !m.order.count);
+                files = [m pendingArchivesInDocuments:docs error:&e];
+                assert(files);
+            }
+            for (NSURL *file in files) fprintf(stderr, "pending %s\n",file.lastPathComponent.UTF8String);
+            return 0;
+        }
         NSString *a = [m install:[NSURL fileURLWithPath:@(argv[2])] error:&e];
         if (argc == 3) {
             if (!a) { NSLog(@"%@", e); return 1; }
