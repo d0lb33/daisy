@@ -1103,6 +1103,7 @@ def main():
     p.add_argument("outdir", help="Output build directory for lifted objects and generated .xcodeproj")
     p.add_argument("exe", help="Main Windows executable filename inside gamedir")
     p.add_argument("dlls", nargs="*", help="Additional DLLs to lift, or --auto to discover automatically")
+    p.add_argument("--d3d8to9", metavar="DLL", help="Stage a supplied D3D8-to-9 bridge in the game copy (PE32 --auto)")
     p.add_argument("--auto", action="store_true", help="Automatically discover dependent DLLs")
     p.add_argument("--name", help="iOS app display / target name (default: stem of exe)")
     p.add_argument("--bundle-id", help="iOS bundle identifier (default: local.daisy.<name>)")
@@ -1170,6 +1171,10 @@ def main():
     modes = ["iphoneos", "iphonesimulator"] if args.sdk == "both" else [args.sdk]
 
     exe_path = find_exe(gamedir, args.exe)
+    if args.d3d8to9:
+        if not args.auto or is_pe64(exe_path):
+            p.error("--d3d8to9 requires a PE32 executable and --auto")
+        daisy_build.stage_d3d8to9(gamedir, args.d3d8to9)
     if is_pe64(exe_path):
         link_data(outdir, gamedir)
         env, _ = xcode_env("iphoneos")

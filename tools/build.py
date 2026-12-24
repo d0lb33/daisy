@@ -1,5 +1,6 @@
 # Rewrite a program's PE modules and link them with the runtime into one native macOS executable.
 #   build.py <gamedir> <outdir> <exe> <dll> ...
+#   build.py <gamecopy> <outdir> <exe> --auto --d3d8to9 <bridge.dll> --arch arm64
 #   build.py <gamedir> <outdir> <plugin.dll> --auto --plugin   a VST 2 plug-in DLL: the helper a converted plug-in's
 #                                                              shim starts (runtime/plughost.c), with the window layer
 import os, re, subprocess, sys
@@ -204,6 +205,40 @@ def crt_family(d):
     d = d.lower().split('.')[0]
     return d.startswith(('api-ms-win-crt-', 'ucrtbase', 'vcruntime')) or re.fullmatch(r'msvcr(t|\d*)d?', d) is not None
 
+def stage_d3d8to9(gamedir, bridge):
+    """Stage an explicitly selected x86 bridge before discovering VC runtimes and game imports."""
+    import struct
+    from pathlib import Path
+    sys.path.insert(0, HERE)
+    from pe2mac.rewrite import PE
+
+    try:
+        pe = PE(bridge)
+        header = struct.unpack_from('<I', pe.b, 0x3c)[0]
+        is_dll = struct.unpack_from('<H', pe.b, header + 22)[0] & 0x2000
+        imports = os_imports([bridge])
+        if not is_dll or not pe.exports.get('Direct3DCreate8') or 'Direct3DCreate9' not in imports.get('d3d9.dll', ()):
+            raise SystemExit(f'{bridge}: expected a PE32 bridge exporting Direct3DCreate8 and importing Direct3DCreate9')
+        index = lib_index(gamedir)
+        old = index.get('d3d8.dll')
+        if old:
+            if Path(old).read_bytes() != pe.b:
+                raise SystemExit(f'--d3d8to9 refuses to replace {old}. Use a separate game copy.')
+            return
+        dest = Path(gamedir) / 'd3d8.dll'
+        with dest.open('xb') as f:
+            try:
+                f.write(pe.b)
+                f.flush()
+            except OSError:
+                dest.unlink()
+                raise
+        lib_index.cache_clear()
+        print(f'Staged Direct3D 8 to 9 bridge: {dest}')
+    except (OSError, struct.error, IndexError, ValueError, TypeError) as exc:
+        raise SystemExit(f'Cannot stage --d3d8to9 {bridge}: {exc}') from exc
+
+
 def add_vc32(gamedir):
     """Microsoft's x86 Visual C++ runtime (kit/sys32) for a program that uses it without shipping it: the C runtime
     itself is runtime/crt32.c, but C++ exceptions, RTTI and the C++ library come from these DLLs, rewritten with the
@@ -245,16 +280,27 @@ def main():
     plugin = '--plugin' in sys.argv
     # --arch x86_64 (the default), arm64 (lifted to native Apple silicon code), or universal (both, in one binary)
     argv, arch = list(sys.argv), os.environ.get('DAISY_ARCH', 'x86_64')
+    if '--d3d8to9' in argv:
+        k = argv.index('--d3d8to9')
+        if k + 1 == len(argv) or argv[k + 1].startswith('--') or '--auto' not in argv:
+            raise SystemExit('Use --auto --d3d8to9 /path/to/d3d8.dll')
+        bridge = argv[k + 1]
+        del argv[k:k + 2]
+    else:
+        bridge = None
     if '--arch' in argv:
         k = argv.index('--arch'); arch = argv[k + 1]; del argv[k:k + 2]
     if arch not in ('x86_64', 'arm64', 'universal'): raise SystemExit(f'--arch {arch}: want x86_64, arm64 or universal')
     archs = ['x86_64', 'arm64'] if arch == 'universal' else [arch]
     gamedir, outdir, exe, dlls = argv[1], argv[2], argv[3], [a for a in argv[4:] if a != '--plugin']
     os.makedirs(outdir, exist_ok=True); optional = set()
+    if bridge is not None and dlls[:1] != ['--auto']:
+        raise SystemExit('--d3d8to9 requires --auto immediately after the executable')
     if dlls[:1] == ['--auto']:
         # names after --auto are modules no scan can find, needed as well: a 32-bit Unity game's Mono runtime and its
         # ahead-of-time images (<assembly>.dll.dll), whose names Mono makes while it runs (docs/UNITY.md 7)
         extra = [d.lower() for d in dlls[1:]]
+        if bridge is not None: stage_d3d8to9(gamedir, bridge)
         vc = add_vc32(gamedir)
         need, opt = auto_modules(gamedir, exe); need += [d for d in vc if d not in need and d not in opt]
         need += [d for d in extra if d not in need and d not in opt]; dlls = need + opt; optional = {prefix(d) for d in opt}

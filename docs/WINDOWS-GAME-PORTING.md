@@ -165,6 +165,24 @@ For PE32+ review `tools/daisy64.py` and [the Mac 64-bit notes](MAC64.md). Its ar
 
 **Mac checkpoint** — reach a menu, load into an interactive scene, move the character or camera, play a movie, verify sound with your ears, change a preference, and check a save after a cold relaunch. Record each separately. A static scan warning alone does not prove that the game executes an unsupported block.
 
+### Direct3D 8 on PE32
+
+For games importing `d3d8.dll!Direct3DCreate8`, the PE32 Mac and iOS builders can translate a supplied [d3d8to9](https://github.com/crosire/d3d8to9/releases/tag/v1.17.0) bridge with the program. DAISY supplies the Direct3D 9 device and Metal backend. This route needs a Windows x86 DLL, even for an ARM64 target. Check the release digest before use. The converter checks the DLL interface and leaves a different existing copy alone.
+
+Add `--auto --d3d8to9 /absolute/path/to/d3d8.dll` after the executable in either builder. Use a private staging copy. The option puts the bridge in the game directory before looking for Visual C++ dependencies. Set `DAISY_SYS32` to a directory with the x86 redistributables if your checkout lacks `sys32`. Include these files when preparing external game data. A bridge already present in the game directory can be discovered by `--auto` alone.
+
+To isolate the graphics path, build the SDK-free test on a Mac with LLVM, lld and the installed DAISY kit. Set `bridge` to the downloaded DLL.
+
+```bash
+export DAISY_SYS32="$HOME/Library/Application Support/DAISY/kit/sys32"
+"$py" -I -B tests/d3d8/staging.py "$bridge"
+tests/d3d8/build.sh "$work/D8Test"
+"$py" -I -B tools/build.py "$work/D8Test" "$work/D8Objects" triangle.exe \
+  --auto --d3d8to9 "$bridge" --arch arm64
+```
+
+Use the sandboxed wrapper and shader helper described above with the staged test directory as `data`. A passing run prints `D3D8 center ff8000 corner 204080` and exits successfully after presenting. This covers device creation, a fixed-function triangle and back-buffer readback. Games that assemble shaders with D3DX or use other device features need separate testing.
+
 ### Render in Retina pixels on a Mac
 
 For a PE32+ game built with `tools/daisy64.py`, add `--retina` and select the desired resolution in the game. The option enables the Mac app's high-resolution mode and sets `W64_RETINA=1` in its launch environment. When repackaging, preserve both `NSHighResolutionCapable` and the `LSEnvironment` entries before signing. When testing the bare binary, set `W64_RETINA=1` yourself.
