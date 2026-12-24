@@ -15,6 +15,7 @@
 #include "w64.h"
 #include <TargetConditionals.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -127,6 +128,22 @@ static const a64_reg *reg_at(uint64_t a) {
 
 /* ---------------------------------------------------------------- the dispatcher's tables */
 typedef void (*blk_t)(cpu_t *);
+/* the first of a module's sorted blocks at or after an address */
+static uint32_t first_at(const a64_reg *r, uint64_t a) {
+    const a64_entry64 *m = r->code->map; uint32_t lo = 0, hi = r->code->count;
+    while (lo < hi) { uint32_t mid = (lo + hi) / 2; if (m[mid].orig < a) lo = mid + 1; else hi = mid; }
+    return lo;
+}
+/* A large program has a million blocks. Where each 256 bytes of a module start among them is remembered (plus one; 0: not looked up yet),
+   so a search is over a few neighbours instead of the whole list. */
+static uint32_t *_Atomic g_near[256];
+static uint32_t near_at(const a64_reg *r, uint64_t b) {
+    size_t k = (size_t)(r - app_a64); if (k >= 256) return first_at(r, r->m->base + (b << 8));
+    uint32_t *t = atomic_load_explicit(&g_near[k], memory_order_acquire);
+    if (!t) { uint32_t *n = calloc((r->m->size >> 8) + 2, 4); if (!n) return first_at(r, r->m->base + (b << 8)); if (atomic_compare_exchange_strong(&g_near[k], &t, n)) t = n; else free(n); }
+    uint32_t v = __atomic_load_n(&t[b], __ATOMIC_RELAXED); if (!v) __atomic_store_n(&t[b], v = first_at(r, r->m->base + (b << 8)) + 1, __ATOMIC_RELAXED);
+    return v - 1;
+}
 #define A64_CBN 4096                             /* native entry slots (w64/a64entry.h) */
 __attribute__((visibility("hidden"))) uint64_t a64_cbtgt[A64_CBN];
 void a64_cbslots(void);
@@ -134,15 +151,10 @@ static blk_t block_at(uint64_t a) {
     /* one of the callback entry points below, handed back to the program (the previous filter or handler a Set...
        function returns): it stands for the program's own function */
     if (a - (uint64_t)(uintptr_t)a64_cbslots < 8 * A64_CBN) a = a64_cbtgt[(a - (uint64_t)(uintptr_t)a64_cbslots) / 8];
-    /* a small per-thread cache in front of the binary search: most transfers are returns to a few call sites */
-    static __thread struct { uint64_t a; blk_t f; } cache[4096];
-    unsigned h = (unsigned)((a >> 1) ^ (a >> 13)) & 4095;
-    if (cache[h].a == a && cache[h].f) return cache[h].f;
     const a64_reg *r = reg_at(a); if (!r) return 0;
-    const a64_entry64 *m = r->code->map; uint32_t lo = 0, hi = r->code->count;
+    const a64_entry64 *m = r->code->map; uint64_t b = (a - r->m->base) >> 8; uint32_t lo = near_at(r, b), hi = near_at(r, b + 1);
     while (lo < hi) { uint32_t mid = (lo + hi) / 2; if (m[mid].orig < a) lo = mid + 1; else hi = mid; }
     if (lo == r->code->count || m[lo].orig != a) return 0;
-    cache[h].a = a; cache[h].f = m[lo].fn;
     return m[lo].fn;
 }
 static const a64_thunk *g_thk; static unsigned long g_nthk;
@@ -226,10 +238,16 @@ static __attribute__((noreturn)) void no_code(cpu_t *c, uint64_t a) {
 void a64_go(cpu_t *c) {
     for (;;) {
         uint64_t a = c->eip;
-        blk_t f = block_at(a);
+        /* where each address leads, per thread, in front of the searches: a block of the program, or a function of ours (bit 0 set), which
+           would otherwise search the modules and then the thunks on every Windows call */
+        static __thread struct { uint64_t a; uintptr_t to; } seen[8192]; typeof(&seen[0]) e = &seen[((a >> 1) ^ (a >> 14)) & 8191];
+        if (e->a == a && e->to && !(e->to & 1)) MUSTTAIL return ((blk_t)e->to)(c);
+        int ours = e->a == a && e->to; blk_t f = ours ? 0 : block_at(a);
+        if (f && a - (uint64_t)(uintptr_t)a64_cbslots >= 8 * A64_CBN) { e->a = a; e->to = (uintptr_t)f; }
         if (f) MUSTTAIL return f(c);
         if (a == (uintptr_t)a64_end || a == (uintptr_t)w64_tramp_ret) return;
-        const a64_thunk *t = thunk_at(a);
+        const a64_thunk *t = ours ? (const a64_thunk *)(e->to & ~(uintptr_t)1) : thunk_at(a);
+        if (t && !ours) { e->a = a; e->to = (uintptr_t)t | 1; }
         if (t) {
             static int tr = -1; if (tr < 0) tr = getenv("W64_ITRACE") != 0;   /* debugging aid: every Windows call, its first arguments and result */
             if (tr) { uint64_t a1 = c->r[1], a2 = c->r[2]; t->thunk(c); fprintf(stderr, "w64: call %s(%#llx, %#llx) = %#llx from %#llx\n", t->name ? t->name : "?",

@@ -1,4 +1,5 @@
-// What a program sees when clears wait for the next pass and a staging resource is written while the GPU still reads it.
+// What a program sees when clears wait for the next pass, a staging resource is written while the GPU still reads it, a query is asked
+// over and over, and the memory of a discarded buffer comes back.
 #include "../../w64/d3d11.m"
 #undef NDEBUG
 id<MTLFence> pe2_present_fence; uint64_t w64_memory_limit(void) { return 0; }
@@ -38,4 +39,24 @@ int main(void) { @autoreleasepool {
     /* nothing reads it any more: the same memory again. After the GPU wrote it, writing waits for that */
     flush(1); assert(!CTX(Map, s, 0, 2, 0, m)); uint64_t was = m[0]; assert(!CTX(Map, s, 0, 2, 0, m) && m[0] == was);
     clear(b0, 1); CTX(CopyResource, s, b); assert(!CTX(Map, s, 0, 3, 0, m) && *(uint32_t *)m[0] == 0xff0000ff);
-    puts("staging ok"); return 0; } }
+    puts("staging ok");
+
+    /* an event with nothing before it since the last commit ends with that work, not with the next frame's; asking again and again rests */
+    id<MTLSharedEvent> hold = [g_dev newSharedEvent]; uint32_t qd[2] = {0, 0}, done = 0; obj *q = 0; assert(!w_ID3D11Device_CreateQuery(0, qd, &q) && CTX(GetData, q, &done, 4, 0) == 0x887a0001u);
+    flush(1); [cb() encodeWaitForEvent:hold value:1]; flush(0); CTX(End, q); assert(!g_cb);
+    double began = CACurrentMediaTime(); for (int i = 0; i < 60; i++) assert(CTX(GetData, q, &done, 4, 0) == 1 && !g_cb); assert(CACurrentMediaTime() - began > .015);
+    hold.signaledValue = 1; while (CTX(GetData, q, &done, 4, 0)) assert(CACurrentMediaTime() - began < 20); assert(done == 1);
+    /* with work before it, it ends with that work, and a program that says so does not send it */
+    clear(b0, 0); CTX(End, q); clear(b0, 1); assert(CTX(GetData, q, &done, 4, 1) == 1 && nclr && CTX(GetData, q, &done, 4, 0) <= 1 && !g_cb && !nclr); while (CTX(GetData, q, &done, 4, 0)) assert(CACurrentMediaTime() - began < 20);
+    puts("queries ok");
+
+    /* discarded memory comes back only once the GPU is past the work that could read it */
+    uint32_t bd[6] = {1000, 2, 4, 0x10000}; obj *k = 0, *out = 0; assert(!mkbuffer(bd, 0, &k)); void *first = k->buf.contents; uint32_t od[6] = {1000, 3, 0, 0x30000}; void *seen[8];
+    [cb() encodeWaitForEvent:hold value:2]; obj *copies[8];
+    for (uint32_t i = 0; i < 8; i++) { assert(!CTX(Map, k, 0, 4, 0, m)); seen[i] = (void *)m[0]; assert(seen[i] != first); for (uint32_t j = 0; j < i; j++) assert(seen[j] != seen[i]); *(uint32_t *)m[0] = 100 + i; assert(!mkbuffer(od, 0, &copies[i])); CTX(CopyResource, copies[i], k); if (i == 3) flush(0); }
+    flush(0); hold.signaledValue = 2; flush(1); while (g_done < g_ser - 1) usleep(100);
+    for (uint32_t i = 0; i < 8; i++) { assert(!CTX(Map, copies[i], 0, 1, 0, m) && *(uint32_t *)m[0] == 100 + i); }
+    assert(!CTX(Map, k, 0, 4, 0, m)); assert((void *)m[0] == first);
+    uint32_t v[250]; for (int i = 0; i < 250; i++) v[i] = i; CTX(UpdateSubresource, k, 0, 0, v, 0, 0); assert(!mkbuffer(od, 0, &out)); CTX(CopyResource, out, k); assert(!CTX(Map, out, 0, 1, 0, m) && !memcmp((void *)m[0], v, 1000));
+    bd[0] = 8 << 20; assert(!mkbuffer(bd, 0, &k)); for (int i = 0; i < 30; i++) CTX(Map, k, 0, 4, 0, m); assert(g_pooled <= 64u << 20);
+    puts("discards ok"); return 0; } }
