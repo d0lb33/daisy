@@ -61,7 +61,10 @@ static NSString *js(NSString *s) {   // a JSON string literal
     NSString *cmd = [m.body isKindOfClass:NSDictionary.class] ? m.body[@"cmd"] : nil;
     if ([cmd isEqual:@"loaded"]) { self.loaded = YES; [self sendReady]; if (self.src) [self chosen:self.src]; }
     else if ([cmd isEqual:@"choose"]) [self choose];
-    else if ([cmd isEqual:@"convert"]) { self.fullAccess = [m.body[@"full"] isKindOfClass:NSNumber.class] && [m.body[@"full"] boolValue]; [self convert]; }
+    else if ([cmd isEqual:@"convert"] && !self.converting) {
+        self.fullAccess = [m.body[@"full"] isKindOfClass:NSNumber.class] && [m.body[@"full"] boolValue];
+        [self convert:[m.body[@"experimental"] isEqual:@YES]];
+    }
     else if ([cmd isEqual:@"exe"] && !self.converting) { id p = m.body[@"path"]; self.exeChoice = [p isKindOfClass:NSString.class] && [p length] ? p : nil; }
     else if ([cmd isEqual:@"chooseExe"]) [self chooseExe];
     else if ([cmd isEqual:@"tools"]) {   // Apple's installer runs on its own; look again every 5 s until the compiler is there
@@ -124,12 +127,13 @@ static NSString *js(NSString *s) {   // a JSON string literal
 /* The malware check matched (tools/malscan.py): say which files, what each matched and what that means, and let the
    user decide. Don't Allow is the default (Return); Allow Anyway converts it, sandboxed whatever else is
    chosen (convert.sh). */
-- (void)warnFlagged:(NSString *)json {
+- (void)warnFlagged:(NSString *)json experimental:(BOOL)experimental {
     NSAlert *al = flaggedAlert(json);
     __weak App *me = self;
     [al beginSheetModalForWindow:self.win completionHandler:^(NSModalResponse rc) {
         if (rc != NSAlertSecondButtonReturn) return;   /* Don't Allow (Return) */
         me.allowFlagged = YES;
+        if (experimental) [me call:@"document.getElementById('experimental').click()"];
         [me call:@"document.getElementById('convert').click()"];   /* the normal Convert path, with the choice */
     }];
 }
@@ -161,8 +165,27 @@ NSAlert *flaggedAlert(NSString *json) {
     NSButton *yes = [al addButtonWithTitle:@"Allow Anyway"]; yes.keyEquivalent = @""; if (@available(macOS 11.0, *)) yes.hasDestructiveAction = YES;
     return al;
 }
-- (void)convert {
-    if (!self.src || self.converting) return; self.converting = YES; self.done = nil; __weak App *me = self; __block NSString *fail = nil;
+- (void)convert:(BOOL)experimental {
+    if (!self.src || self.converting) return;
+    self.converting = YES;
+    if (!experimental) { [self startConversion:NO]; return; }
+    NSAlert *alert = [NSAlert new];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = @"Use experimental compatibility mode?";
+    alert.informativeText = @"DAISY can continue past some incompatible DLLs and missing shader tools. "
+        @"The build may fail, or the game may crash, display graphics incorrectly, or corrupt saved games.\n\n"
+        @"Back up your saves first. The game will run in a sandbox.";
+    [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\r";
+    [alert addButtonWithTitle:@"Continue Anyway"].keyEquivalent = @"";
+    [alert beginSheetModalForWindow:self.win completionHandler:^(NSModalResponse response) {
+        if (response == NSAlertSecondButtonReturn) { [self startConversion:YES]; return; }
+        self.converting = NO;
+        self.allowFlagged = NO;
+        [self call:@"daisy.cancelled()"];
+    }];
+}
+- (void)startConversion:(BOOL)experimental {
+    self.done = nil; __weak App *me = self; __block NSString *fail = nil;
     NSMutableString *all = [NSMutableString new];   // the whole run, kept next to the tools for a failed conversion
     NSMutableString *notes = [NSMutableString new];
     NSMutableDictionary *env = [NSMutableDictionary new]; if (self.exeChoice) env[@"DAISY_EXE"] = self.exeChoice;
@@ -170,6 +193,7 @@ NSAlert *flaggedAlert(NSString *json) {
     self.allowFlagged = NO;
     __block NSString *flagged = nil;
     env[@"DAISY_FULL_ACCESS"] = self.fullAccess ? @"1" : @"0";   /* the checkbox decides, each conversion */
+    env[@"DAISY_FFLAG_DEBUG_COMPATIBILITY"] = experimental ? @"1" : @"0";
     [self run:@[self.src.path] env:env.count ? env : nil line:^(NSString *l) { if (![l hasPrefix:@"PROGRESS "]) [all appendFormat:@"%@\n", l];
         if ([l hasPrefix:@"DONE "]) me.done = [l substringFromIndex:5];
         else if ([l hasPrefix:@"FAILED: "]) fail = [l substringFromIndex:8];
@@ -191,7 +215,7 @@ NSAlert *flaggedAlert(NSString *json) {
                                 : [@"Conversion failed: " stringByAppendingString:fail ?: @"the converter stopped unexpectedly"];
         if (flagged && !me.done) msg = @"Not converted: DAISY's malware check flagged this download.";
         [me call:[NSString stringWithFormat:@"daisy.finish(%@,%@)", me.done ? @"true" : @"false", js(msg)]];
-        if (flagged && !me.done) [me warnFlagged:flagged];
+        if (flagged && !me.done) [me warnFlagged:flagged experimental:experimental];
     }];
 }
 // The Send logs button: the converter zips DAISY's own logs (names and home folder taken out) and uploads them.

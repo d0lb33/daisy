@@ -40,6 +40,7 @@ button{font:inherit;cursor:pointer}.choose{margin-top:18px;border:0;border-radiu
 <div class="file" id="fileRow"><div class="exe" id="kind">EXE</div><div style="min-width:0"><div class="filename" id="fileName"></div><div class="filesize" id="fileSize"></div></div><button class="remove" id="remove" aria-label="Remove">×</button></div>
 <div class="progs" id="progs"><div class="head">PROGRAM TO CONVERT</div><div id="progList"></div><button class="choose" id="exeChoose" type="button">Choose the program…</button></div>
 <label class="prow" id="fullRow"><input type="checkbox" id="fullAccess"><div><div class="pn">Full access</div><div class="pw">Off: the game runs in a sandbox with its own files and the files you choose. Turn on only for a program you trust that needs your other files.</div></div></label>
+<label class="prow"><input type="checkbox" id="experimental"><div><div class="pn">Experimental compatibility mode</div><div class="pw">For Windows games. Allow some incompatible DLLs and missing shader tools. Keeps the sandbox on and logs each warning.</div></div></label>
 <button class="convert" id="convert" disabled>Convert to Mac <span aria-hidden="true">→</span></button>
 <div class="prog" id="prog"><div class="row"><span id="stage">Preparing</span><span class="pct" id="pct">0%</span></div><div class="bar"><div class="fill" id="fill"></div></div></div>
 <div class="msg" id="msg"></div>
@@ -52,19 +53,22 @@ let state='checking',picked=false,doneShown=false,progs=[];   // checking | need
 const post=c=>window.webkit.messageHandlers.daisy.postMessage(c);
 const label={needtools:'Install Apple developer tools',installing:'Waiting for Apple developer tools…',checking:'Convert to Mac →',ready:'Convert to Mac →',busy:'Converting…'};
 function say(t,cls){msg.className='msg'+(cls?' '+cls:'');msg.style.display=t?'block':'none';msg.textContent=t||''}
-function paint(){const busy=state==='busy';convert.textContent=label[state];convert.disabled=busy||state==='checking'||state==='installing'||(state==='ready'&&!picked);drop.classList.toggle('busy',busy);$('progs').classList.toggle('busy',busy);$('remove').disabled=busy}
+const experimental=$('experimental'),full=$('fullAccess');
+experimental.onchange=()=>{if(experimental.checked)full.checked=false;paint()};
+function paint(){const busy=state==='busy';experimental.disabled=busy;full.disabled=busy||experimental.checked;convert.textContent=label[state];convert.disabled=busy||state==='checking'||state==='installing'||(state==='ready'&&!picked);drop.classList.toggle('busy',busy);$('progs').classList.toggle('busy',busy);$('remove').disabled=busy}
 // the game's programs, best first (DAISY's own pick first, so selecting it sends no override)
 function listProgs(list,sel){const box=$('progList');box.textContent='';list.forEach((c,i)=>{const l=document.createElement('label');l.className='prow';const r=document.createElement('input');r.type='radio';r.name='prog';r.checked=i===sel;r.onchange=()=>post({cmd:'exe',path:i?c.exe:''});const t=document.createElement('div'),n=document.createElement('div'),w=document.createElement('div');n.className='pn';n.textContent=c.exe;w.className='pw';w.textContent=c.why||'';t.append(n,w);l.append(r,t);box.appendChild(l)});$('progs').style.display='block'}
 function clear(){if(state==='busy')return;picked=false;progs=[];$('progs').style.display='none';row.style.display='none';prog.style.display='none';say('');$('dropTitle').textContent='Drop a program here';$('dropHint').textContent='A Windows or Linux program (.exe, folder, installer, archive, package), a Java .jar, an audio plug-in, or an old 32-bit Mac app';paint()}
 window.daisy={
  tools(ok){state=ok?'ready':(state==='installing'?'installing':'needtools');if(state==='needtools'){say('DAISY uses Apple’s free developer tools to build games. Install them once, then convert.');show(msg)}else if(ok&&!doneShown)say('');paint()},
- chosen(name,sz,kind){if(state==='busy')return;picked=true;doneShown=false;$('fileName').textContent=name;$('fileSize').textContent=sz;$('kind').textContent=kind;row.style.display='flex';progs=[];$('progs').style.display='none';prog.style.display='none';if(state==='ready')say('');$('dropTitle').textContent='Program selected';$('dropHint').textContent='Drop another to replace it';paint()},
+ chosen(name,sz,kind){if(state==='busy')return;experimental.checked=false;picked=true;doneShown=false;$('fileName').textContent=name;$('fileSize').textContent=sz;$('kind').textContent=kind;row.style.display='flex';progs=[];$('progs').style.display='none';prog.style.display='none';if(state==='ready')say('');$('dropTitle').textContent='Program selected';$('dropHint').textContent='Drop another to replace it';paint()},
  candidates(list,plausible){if(state==='busy'||!picked)return;progs=list||[];if(progs.length)listProgs(progs,0)},
  exeChosen(rel){let i=progs.findIndex(c=>c.exe===rel);if(i<0){progs.push({exe:rel,why:'chosen by you'});i=progs.length-1}listProgs(progs,i)},
  stage(t){$('stage').textContent=t},
  progress(n){n=Math.max(0,Math.min(100,n|0));$('fill').style.width=n+'%';$('pct').textContent=n+'%'},
  logsDone(kind,text){const r=$('logRes');$('logSend').disabled=false;$('logSend').textContent='Send logs';if(kind==='sent'){r.className='logres';r.textContent='Sent. Your report ID is '+text+'. Post it in #daisy on the NullMoth Discord so we can find it.'}else if(kind==='saved'){r.className='logres err';r.textContent='Could not reach NullMoth, so the logs were saved instead: '+text+'. You can attach that file in #daisy.'}else{r.className='logres err';r.textContent=text}},
- finish(ok,text){state='ready';doneShown=ok;paint();prog.classList.toggle('ok',ok);if(ok){daisy.progress(100);$('stage').textContent='Done';say(text,'ok');const b=document.createElement('button');b.className='choose';b.textContent='Show in Finder';b.onclick=()=>post({cmd:'reveal'});msg.appendChild(document.createElement('br'));msg.appendChild(b)}else{prog.style.display='none';say(text,'err')}show(msg)}
+ cancelled(){state='ready';experimental.checked=false;prog.style.display='none';say('Conversion cancelled.');paint()},
+ finish(ok,text){state='ready';experimental.checked=false;doneShown=ok;paint();prog.classList.toggle('ok',ok);if(ok){daisy.progress(100);$('stage').textContent='Done';say(text,'ok');const b=document.createElement('button');b.className='choose';b.textContent='Show in Finder';b.onclick=()=>post({cmd:'reveal'});msg.appendChild(document.createElement('br'));msg.appendChild(b)}else{prog.style.display='none';say(text,'err')}show(msg)}
 };
 const show=el=>requestAnimationFrame(()=>el.scrollIntoView({behavior:'smooth',block:'end'}));   // keep the bar and the result in view
 const pick=()=>{if(state!=='busy')post({cmd:'choose'})};
@@ -73,7 +77,7 @@ $('choose').addEventListener('click',e=>{e.stopPropagation();pick()});drop.addEv
 document.addEventListener('dragleave',()=>drop.classList.remove('over'));
 convert.addEventListener('click',()=>{if(convert.disabled)return;
  if(state==='needtools'){state='installing';paint();say('Follow Apple’s installer window. DAISY continues when it finishes.');post({cmd:'tools'});return}
- state='busy';doneShown=false;paint();say('');prog.classList.remove('ok');prog.style.display='block';daisy.stage('Preparing');daisy.progress(0);show(prog);post({cmd:'convert',full:$('fullAccess').checked})});
+ state='busy';doneShown=false;paint();say('');prog.classList.remove('ok');prog.style.display='block';daisy.stage('Preparing');daisy.progress(0);show(prog);post({cmd:'convert',full:full.checked,experimental:experimental.checked})});
 $('logsBtn').addEventListener('click',()=>{const p=$('logPanel');p.style.display=p.style.display==='block'?'none':'block';if(p.style.display==='block')show(p)});
 $('logSend').addEventListener('click',()=>{if(state==='busy'){$('logRes').className='logres err';$('logRes').textContent='Wait for the conversion to finish first.';return}$('logSend').disabled=true;$('logSend').textContent='Sending…';$('logRes').textContent='';post({cmd:'sendlogs',notes:$('logNotes').value,contact:$('logContact').value})});
 paint();post({cmd:'loaded'});

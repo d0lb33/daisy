@@ -129,6 +129,19 @@ find "$game" -type f \( -iname '*.exe' -o -iname '*.dll' \) -exec file {} + \
   >"$work/Logs/modules.txt"
 ```
 
+### Experimental compatibility mode
+
+In a Mac converter built from this fork, select **Experimental compatibility mode** before converting a Windows game. **Cancel** is the default. **Continue Anyway** applies to this conversion only. Back up your saves first. A build can fail, crash, render incorrectly or damage saves.
+
+For a scripted conversion, prefix the fork's `bash "$resources/convert.sh" "$game"` command below with `DAISY_FFLAG_DEBUG_COMPATIBILITY=1`. This explicitly opts in and prints the warning without prompting. Use the Resources directory of the build containing this change. Omit the flag or set it to `0` for normal behavior.
+
+The converter logs a warning and continues in two cases.
+
+- A DLL beside the EXE uses a known compressor, has the opposite bitness and is absent from the EXE's direct imports. The game may still need a different version of that DLL.
+- The HLSL compiler or Direct3D 12 shader converter is missing from the kit. A game that needs it may fail to draw.
+
+The sandbox stays on. Malware scanning, ownership, memory and signing checks still apply. The separate `.arch` diagnostic below works independently. If both flags are set, the converter logs the section-name exception and still checks other signatures. Neither flag changes the game's DRM. The packer scan reports every blocker it finds for the EXE and adjacent DLLs. Review `NOTE` and `BLOCKED` lines in `~/Library/Application Support/DAISY/last-run.log` for the app, or in the captured terminal output for a scripted run.
+
 ### Debug a false Denuvo report
 
 Transplant treats a PE section named `.arch` as a sign of Denuvo. If an unprotected build uses that name for ordinary data, compare the two checks below. The debug flag `DAISY_FFLAG_DEBUG_IGNORE_ARCH_NAME` is off by default. Only `1` turns it on, and the inline setting applies to one command.
