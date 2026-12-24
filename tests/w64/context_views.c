@@ -19,7 +19,22 @@ static U worker(void *arg) {
     return 0;
 }
 
+__declspec(dllimport) int ClipCursor(const int *);
+__declspec(dllimport) int GetClipCursor(int *);
+
+static void check_clip(void) {
+    int screen[4], got[4], box[4] = {12, 34, 412, 234};
+    if (!GetClipCursor(screen) || !ClipCursor(box) || !GetClipCursor(got)) ExitProcess(61);
+    for (U i = 0; i < 4; i++) if (got[i] != box[i]) ExitProcess(62);
+    box[2] = 13;
+    box[3] = 35;
+    if (!ClipCursor(box) || !GetClipCursor(got) || got[2] != 13 || got[3] != 35) ExitProcess(63);
+    if (!ClipCursor(0) || !GetClipCursor(got)) ExitProcess(64);
+    for (U i = 0; i < 4; i++) if (got[i] != screen[i]) ExitProcess(65);
+}
+
 void entry(void) {
+    check_clip();
     volatile Token in = 0x123456789abcdef0ULL, out = 0;
     __asm__ volatile("movq %1, %%mm1; movq %%mm1, %0; emms" : "=m"(out) : "m"(in) : "mm1");
     if (out != in) ExitProcess(51);

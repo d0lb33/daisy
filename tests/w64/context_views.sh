@@ -8,9 +8,10 @@ llvm="${LLVM_BIN:-/opt/homebrew/opt/llvm/bin}"
 res=/Applications/DAISY.app/Contents/Resources
 export DAISY_SYS="${DAISY_SYS:-$res/kit/sys}" DAISY_OUT="$temp/run" DAISY_HOST=local
 mkdir "$temp/in"
-for spec in ole32:CoGetContextToken d3d11:D3D11CreateDevice kernel32:ExitProcess; do
+for spec in ole32:CoGetContextToken d3d11:D3D11CreateDevice user32:ClipCursor kernel32:ExitProcess; do
     dll=${spec%:*}
     printf 'LIBRARY %s.dll\nEXPORTS\n%s\n' "$dll" "${spec#*:}" > "$temp/$dll.def"
+    if [[ "$dll" == user32 ]]; then echo GetClipCursor >> "$temp/$dll.def"; fi
     if [[ "$dll" == kernel32 ]]; then
         printf '%s\n' CreateThread SuspendThread ResumeThread GetThreadContext Sleep >> "$temp/$dll.def"
     fi
@@ -21,5 +22,5 @@ lld-link /subsystem:console /nodefaultlib /entry:entry /out:"$temp/in/test.exe" 
 name="ContextViews$$"
 trap 'rm -rf "$temp" "build/app_$name"' EXIT
 "${PYTHON:-$res/py/arm64/bin/python3}" -I -B tools/daisy64.py "$temp/in" test.exe "$name" --arch arm64 --offline --relocate-exe
-"$DAISY_OUT/$name.app/Contents/MacOS/$name"
-echo "PASS: MMX, thread context, COM context and D3D11 typed array views"
+W64_FREE_MOUSE=1 "$DAISY_OUT/$name.app/Contents/MacOS/$name"
+echo "PASS: cursor clip state, MMX, thread context, COM context and D3D11 typed array views"

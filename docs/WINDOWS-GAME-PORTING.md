@@ -165,6 +165,18 @@ For PE32+ review `tools/daisy64.py` and [the Mac 64-bit notes](MAC64.md). Its ar
 
 **Mac checkpoint** — reach a menu, load into an interactive scene, move the character or camera, play a movie, verify sound with your ears, change a preference, and check a save after a cold relaunch. Record each separately. A static scan warning alone does not prove that the game executes an unsupported block.
 
+### Check the Mac pointer
+
+Use a local mouse as well as any remote desktop connection. Click one menu item, move to another, then click outside the window and switch back. A remote session can supply absolute positions even while local movement is disconnected. Press Command to release capture. A fresh click in the game can resume capture.
+
+If the game hides or repeatedly recenters the pointer in menus, quit it and try a fresh launch with the Mac window runtime from this fork.
+
+```bash
+open --env W64_FREE_MOUSE=1 "$app"
+```
+
+This keeps the Mac pointer visible and connected. The game still receives movement and buttons, and can read back its requested clip rectangle. The host ignores cursor warps and confinement. Check camera movement at screen edges before making this the default for a title. For a persistent setting, put the string `W64_FREE_MOUSE=1` (key and value separately) in the app's `LSEnvironment` dictionary before signing. For one diagnostic run, add `--env PE2_INPUTLOG=1` before the app path and check the runtime log for `detached=0` and matching mouse-down and mouse-up positions.
+
 ## 3. Freeze the module list and capture shaders
 
 Start with automatic discovery on a disposable copy. Compare actual loader messages against the static import list. Libraries loaded by name later, including codecs, audio middleware and older DirectX helpers, can be missed. Use same-architecture redistributables from the title or their supported installer. Recursively check their imports. Keep data files and DLLs together. Decide which modules DAISY provides natively.
