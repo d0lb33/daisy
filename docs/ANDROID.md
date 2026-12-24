@@ -1,6 +1,6 @@
 # On Android (experimental)
 
-**Experimental.** This lives on the `experimental/android` branch and is not part of a normal build. A 32-bit Windows game is translated ahead of time to native ARM64 code and packed in an APK. The Simpsons: Hit & Run starts, plays its films and loads its first level this way in Android's emulator. Nothing has been measured on a phone yet, and no other game has been tried.
+**Experimental.** This lives on the `experimental/android` branch and is not part of a normal build. A 32-bit Windows game is translated ahead of time to native ARM64 code and packed in an APK. Two games have run this way in Android's emulator: The Simpsons: Hit & Run plays its films and first level, and L.A. Noire reaches its first case and can be driven around the city. Nothing has been measured on a phone yet.
 
 ## Build and play
 
@@ -36,7 +36,7 @@ The APK is signed with this computer's debug key. It holds the game's translated
 | Processor | The same translated C and the same registers (`runtime/arm64/pinned.h`), compiled by the NDK for ARMv8.2, which phones have had since about 2018. Without the A15's FPCR.AH mode, results that are not a number are put right in code |
 | Memory | A Mac maps the program's image a second time inside the 4 GB guest window. Android cannot, so a small library (`runtime/android/boot.c`) reserves the window and has the system load `libgame.so` inside it, at `PE2_HOSTALIAS` |
 | Threads | `Sleep(0)` hands a released lock to the thread waiting for it, as in the browser build (`runtime/k32_core.c`). Without this Hit & Run's loading thread hardly runs |
-| Direct3D 9 | OpenGL ES 3 (`runtime/portable/d3d9_gl.c`), shared with the browser build. DXT textures are unpacked in memory where the graphics chip cannot read them. Direct3D 8 goes through a d3d8to9 bridge, as on iOS |
+| Direct3D 9 | OpenGL ES 3 (`runtime/portable/d3d9_gl.c`), shared with the browser build. Any thread may draw: the context passes from one to the next, because OpenGL gives it to one thread at a time. DXT textures are unpacked in memory where the graphics chip cannot read them. Direct3D 8 goes through a d3d8to9 bridge, as on iOS |
 | Windows and input | `runtime/portable/user32.c`, shared with the browser build |
 | App, screen, sound, log | `runtime/android/android_host.c` and `runtime/android/java`. Sound goes to AAudio |
 
@@ -52,7 +52,7 @@ When the app is out of sight the game and its sound wait.
 
 - 32-bit programs with Direct3D 8 or 9. No 64-bit programs and no Direct3D 10 to 12: those need a Vulkan renderer.
 - The game's files are always unpacked. Playing from the zip, mods, the layout editor and the performance display are iPhone features for now.
-- No border colours for textures, and occlusion queries always say visible. Only the thread that made the device can draw.
+- No border colours for textures, and occlusion queries always say visible. Shaders are compiled when a scene first needs them, which can hold a frame up.
 - No network check, and no video files played through Windows. Bink films in the game's own DLL work.
 
 ## Finding a problem
@@ -65,4 +65,4 @@ adb shell am start -n app.transplant.game/app.transplant.Game --ez play true --e
 
 `PE2_GL_CHECK=1` names each draw OpenGL refuses. The others are the same as in [the browser build](WEB.md). `OUT/lib/libgame.so` keeps the symbols of the last build: give its addresses to the NDK's `llvm-symbolizer`.
 
-The emulator shows whether a game works, not how fast a phone runs it. `ANDROID_SERIAL=emulator-5554 python3 -B -m unittest discover -s tests/ios -p test_android.py` runs a small Windows program there.
+The emulator shows whether a game works, not how fast a phone runs it: with thousands of draws in a frame most of the time goes to the emulator itself. A large game needs a virtual device with a large disk (`disk.dataPartition.size` in its `config.ini`). `ANDROID_SERIAL=emulator-5554 python3 -B -m unittest discover -s tests/ios -p test_android.py` runs a small Windows program there.

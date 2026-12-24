@@ -66,7 +66,10 @@ static ANativeWindow *g_win; static int g_new, g_front = 1, g_w, g_h, g_drawing;
 static EGLDisplay g_dpy; static EGLConfig g_cfg; static EGLContext g_ctx; static EGLSurface g_off, g_on;
 static int has(const char *all, const char *n) { return all && strstr(all, n) != 0; }
 
+void (*host_gl_mask)(GLuint, GLboolean, GLboolean, GLboolean, GLboolean);
+static _Atomic int g_held; static _Thread_local int t_has;           /* who draws: below */
 int host_gl_open(int w, int h) {
+    t_has = g_held = 1;
     static const EGLint want[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE};
     static const EGLint es3[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE}; EGLint n = 0;
     g_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -75,9 +78,11 @@ int host_gl_open(int w, int h) {
     host_gl_size(w, h);
     if (!eglMakeCurrent(g_dpy, g_off, g_off, g_ctx)) { fprintf(stderr, "d3d: the context cannot be used (EGL error %#x)\n", eglGetError()); return 0; }
     const char *x = (const char *)glGetString(GL_EXTENSIONS);
+    const char *mask = strstr((const char *)glGetString(GL_VERSION), "ES 3.2") ? "glColorMaski" : has(x, "GL_EXT_draw_buffers_indexed") ? "glColorMaskiEXT" : has(x, "GL_OES_draw_buffers_indexed") ? "glColorMaskiOES" : 0;
+    if (mask) *(void **)&host_gl_mask = (void *)eglGetProcAddress(mask);
     if (getenv("PE2_TRACE_D3D")) fprintf(stderr, "d3d: %s: %s\n", (const char *)glGetString(GL_VERSION), x);
     return 1 | (has(x, "GL_EXT_texture_compression_s3tc") || (has(x, "GL_EXT_texture_compression_dxt1") && has(x, "GL_ANGLE_texture_compression_dxt3") && has(x, "GL_ANGLE_texture_compression_dxt5")) ? GL_S3TC : 0)
-             | (has(x, "GL_EXT_texture_filter_anisotropic") ? GL_ANISO : 0) | (has(x, "GL_EXT_color_buffer_float") ? GL_FLOATS : 0) | (has(x, "GL_EXT_depth_clamp") ? GL_CLAMP : 0);
+             | (has(x, "GL_EXT_texture_filter_anisotropic") ? GL_ANISO : 0) | (has(x, "GL_EXT_color_buffer_float") ? GL_FLOATS : 0) | (has(x, "GL_OES_texture_float_linear") ? GL_FLOAT_LINEAR : 0) | (has(x, "GL_EXT_depth_clamp") ? GL_CLAMP : 0);
 }
 void host_gl_size(int w, int h) {                                    /* frames are the program's size; the screen's own scaler enlarges them */
     EGLSurface was = g_off; const EGLint size[] = {EGL_WIDTH, w, EGL_HEIGHT, h, EGL_NONE};
@@ -95,8 +100,30 @@ static void take_window(void) {                                      /* g_m held
     if (!g_on || !eglMakeCurrent(g_dpy, g_on, g_on, g_ctx)) { fprintf(stderr, "d3d: no window surface (EGL error %#x)\n", eglGetError()); eglMakeCurrent(g_dpy, g_off, g_off, g_ctx); g_on = 0; return; }
     eglSwapInterval(g_dpy, 1);
 }
+/* The context serves one thread at a time, and only the thread that has it can let it go. A program may make its device on
+   one and draw on another, so it is given back after each frame. A thread keeps it between its calls only while it draws a
+   lot and alone: one that shows a loading screen may stop in the middle of its picture until the other has drawn. */
+static pthread_mutex_t g_ctxm = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_ctxc = PTHREAD_COND_INITIALIZER; static _Atomic int g_asked; static int g_who; static _Atomic int g_turns = 300; static _Thread_local int t_calls, t_before;   /* in this frame and the last */
+int host_gl_take(void) {
+    if (t_has) return 1;
+    pthread_mutex_lock(&g_ctxm); g_asked++; if (g_held) g_turns = 300;
+    struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += 2; int late = 0;
+    while (g_held && !late) late = pthread_cond_timedwait(&g_ctxc, &g_ctxm, &until);
+    g_asked--; if (!g_held) { t_has = g_held = 1; int me = gettid(); if (g_who && g_who != me) g_turns = 300; g_who = me; }
+    pthread_mutex_unlock(&g_ctxm);
+    if (!t_has) { static int said; if (said++ < 4) fprintf(stderr, "d3d: two threads draw at once; one is left out (%d waits for %d)\n", gettid(), g_who); return 0; }
+    EGLSurface s = g_on ? g_on : g_off; if (!eglMakeCurrent(g_dpy, s, s, g_ctx)) fprintf(stderr, "d3d: this thread cannot draw (EGL error %#x)\n", eglGetError());
+    return 1;
+}
+void host_gl_give(int only_if_asked) {
+    if (!t_has || (only_if_asked && !g_asked && g_turns <= 0 && t_before > 100 && ++t_calls)) return;
+    t_calls++;
+    eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    pthread_mutex_lock(&g_ctxm); t_has = g_held = 0; pthread_cond_signal(&g_ctxc); pthread_mutex_unlock(&g_ctxm);
+}
 /* The frame is in framebuffer 0 of the surface that was current when it was drawn. One that was drawn for a window that is gone is lost. */
 double host_gl_show(void) {
+    if (g_turns > 0) g_turns--; t_before = t_calls; t_calls = 0;
     double t0 = secs(); if (!g_vm) { glFlush(); return 0; }
     pthread_mutex_lock(&g_m);
     if (g_on && !g_new && g_front) {

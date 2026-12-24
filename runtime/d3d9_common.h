@@ -246,8 +246,20 @@ COM(IDirect3DDevice9, SetCurrentTexturePalette, 2) { return D3D_OK; }
 COM(IDirect3DDevice9, GetCurrentTexturePalette, 2) { *(uint32_t *)P(a[1]) = 0; return D3D_OK; }
 COM(IDirect3DDevice9, SetClipStatus, 2) { return D3D_OK; }
 COM(IDirect3DDevice9, GetClipStatus, 2) { memset(P(a[1]), 0, 8); return D3D_OK; }
-COM(IDirect3DDevice9, BeginScene, 1) { DEV; d->in_scene = 1; return D3D_OK; }
-COM(IDirect3DDevice9, EndScene, 1) { DEV; d->in_scene = 0; return D3D_OK; }
+COM(IDirect3DDevice9, BeginScene, 1) {
+    DEV; d->in_scene = 1;
+#ifdef DAISY_NOT_MAC
+    t_scene = 1;
+#endif
+    return D3D_OK;
+}
+COM(IDirect3DDevice9, EndScene, 1) {
+    DEV; d->in_scene = 0;
+#ifdef DAISY_NOT_MAC
+    t_scene = 0; drawn(d);
+#endif
+    return D3D_OK;
+}
 COM(IDirect3DDevice9, CreateAdditionalSwapChain, 3) { return D3DERR_NOTAVAILABLE; }
 COM(IDirect3DDevice9, ProcessVertices, 7) { return D3DERR_INVALIDCALL; }
 COM(IDirect3DDevice9, DrawRectPatch, 4) { return D3DERR_INVALIDCALL; }

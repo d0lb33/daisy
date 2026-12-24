@@ -43,7 +43,9 @@ static double secs(void) { return mach_absolute_time() / 1e9; }
 static _Atomic uint32_t g_sent, g_shown, g_away;   /* frames given to the page and shown by it; it is out of sight */
 FROM_HOST uint32_t *web_frame_words(int i) { return (uint32_t *)(i == 0 ? &g_sent : i == 1 ? &g_shown : &g_away); }
 EM_JS_DEPS(web_host, "$GL,$PThread");
+static pthread_t g_gl_thread;                                          /* a worker cannot give its canvas away */
 int host_gl_open(int w, int h) {
+    g_gl_thread = pthread_self();
     int ok = EM_ASM_INT({
         if (typeof OffscreenCanvas == "undefined") return 0;
         const c = new OffscreenCanvas($0, $1);
@@ -52,11 +54,13 @@ int host_gl_open(int w, int h) {
         GL.makeContextCurrent(id); const gl = GL.currentContext.GLctx;
         const has = n => gl.getExtension(n) ? 1 : 0;
         c.addEventListener("webglcontextlost", () => console.error("d3d: the browser took the graphics context away"));
-        return 1 | has("WEBGL_compressed_texture_s3tc") << 1 | has("EXT_texture_filter_anisotropic") << 2 | has("EXT_color_buffer_float") << 3 | has("EXT_depth_clamp") << 4;
+        return 1 | has("WEBGL_compressed_texture_s3tc") << 1 | has("EXT_texture_filter_anisotropic") << 2 | has("EXT_color_buffer_float") << 3 | has("EXT_depth_clamp") << 4 | has("OES_texture_float_linear") << 5;
     }, w, h);
     if (ok) MAIN_THREAD_EM_ASM({ const w = PThread.pthreads[$0]; if (w) w.addEventListener("message", e => { if (e.data.frame) Module.onFrame(e.data.frame); }); }, pthread_self());
     return ok;
 }
+int host_gl_take(void) { static int said; if (pthread_equal(pthread_self(), g_gl_thread)) return 1; if (!said++) fprintf(stderr, "d3d: another thread draws; left out\n"); return 0; }
+void host_gl_give(int asked) { (void)asked; }
 void host_gl_size(int w, int h) { EM_ASM({ const c = GL.currentContext.GLctx.canvas; c.width = $0; c.height = $1; }, w, h); }
 double host_gl_show(void) {
     uint32_t n = ++g_sent;

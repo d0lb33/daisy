@@ -8,6 +8,9 @@
 #include "../d3d9_drawstate.h"
 #include "page.h"
 #include <GLES3/gl3.h>
+#ifndef __EMSCRIPTEN__
+extern void (*host_gl_mask)(GLuint, GLboolean, GLboolean, GLboolean, GLboolean);     /* glColorMaski, 0 when there is none */
+#endif
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -20,7 +23,7 @@ device *g_dev; uint64_t pe2_frame_no(void);
 static double secs(void) { return mach_absolute_time() / 1e9; }
 
 /* ---------------- formats: WebGL has neither BGRA nor swizzles, so most are rewritten as RGBA8 on upload */
-enum { CV_BGRA = CV_888 + 1, CV_BGRX, CV_A8, CV_L8, CV_A8L8, CV_RGBX };
+enum { CV_BGRA = CV_888 + 1, CV_BGRX, CV_A8, CV_L8, CV_A8L8, CV_RGBX, CV_U16, CV_S16 };
 #define BC1 0x83F1
 #define BC2 0x83F2
 #define BC3 0x83F3
@@ -30,6 +33,8 @@ static const fmtinfo FMTS[] = {
     RGBA8(20, 3, CV_888), RGBA8(21, 4, CV_BGRA), RGBA8(22, 4, CV_BGRX), RGBA8(23, 2, CV_565), RGBA8(24, 2, CV_X1555), RGBA8(25, 2, CV_1555), RGBA8(26, 2, CV_4444),
     RGBA8(28, 1, CV_A8), RGBA8(32, 4, 0), RGBA8(33, 4, CV_RGBX), RGBA8(50, 1, CV_L8), RGBA8(51, 2, CV_A8L8),
     {31, GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, 4, 1, 0, 0, 0},
+    /* 16 bits a channel are half floats here: OpenGL ES has no such format of its own */
+    {34, GL_RG16F, GL_RG, GL_FLOAT, 4, 1, CV_U16, 0, 0}, {36, GL_RGBA16F, GL_RGBA, GL_FLOAT, 8, 1, CV_U16, 0, 0}, {64, GL_RG16F, GL_RG, GL_FLOAT, 4, 1, CV_S16, 0, 0},
     {60, GL_RG8_SNORM, GL_RG, GL_BYTE, 2, 1, 0, 0, 0}, {63, GL_RGBA8_SNORM, GL_RGBA, GL_BYTE, 4, 1, 0, 0, 0},
     {111, GL_R16F, GL_RED, GL_HALF_FLOAT, 2, 1, 0, 0, 0}, {112, GL_RG16F, GL_RG, GL_HALF_FLOAT, 4, 1, 0, 0, 0}, {113, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 8, 1, 0, 0, 0},
     {114, GL_R32F, GL_RED, GL_FLOAT, 4, 1, 0, 0, 0}, {115, GL_RG32F, GL_RG, GL_FLOAT, 8, 1, 0, 0, 0}, {116, GL_RGBA32F, GL_RGBA, GL_FLOAT, 16, 1, 0, 0, 0},
@@ -39,6 +44,10 @@ static const fmtinfo FMTS[] = {
 };
 static const fmtinfo *fmt_of(uint32_t f) { for (size_t i = 0; i < sizeof FMTS / sizeof *FMTS; i++) if (FMTS[i].d3d == f) return &FMTS[i]; return 0; }
 
+/* Outside a scene the context is free after each call, inside one when another thread asks: a thread that keeps it while it
+ * does something else would stop the one that draws. L.A. Noire shows its loading screen from a second thread. */
+static _Thread_local int t_scene;                                    /* this thread began one */
+static void drawn(const device *d) { (void)d; host_gl_give(t_scene); }
 #include "../d3d9_common.h"
 
 /* ---------------- what the context has: a draw changes little of it */
@@ -69,10 +78,11 @@ static void attach(int point, const res *s) {
     if (t->kind == K_VOL) glFramebufferTextureLayer(GL_FRAMEBUFFER, point, t->tex, s->level, 0);
     else glFramebufferTexture2D(GL_FRAMEBUFFER, point, t->kind == K_CUBE ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + s->face : GL_TEXTURE_2D, t->tex, s->level);
 }
-static uint32_t ready(res *t);
+static uint32_t made(res *t);
+static uint32_t ready(res *t) { return host_gl_take() ? made(t) : 0; }
 static uint32_t framebuffer(res *const rt[4], const res *ds) {
     fbent k; memset(&k, 0, sizeof k); const res *a[5] = {rt[0], rt[1], rt[2], rt[3], ds};
-    for (int i = 0; i < 5; i++) if (a[i]) { k.tex[i] = ready(a[i]->parent); k.sub[i] = a[i]->face * 16 + a[i]->level; }
+    for (int i = 0; i < 5; i++) if (a[i]) { k.tex[i] = made(a[i]->parent); k.sub[i] = a[i]->face * 16 + a[i]->level; }
     for (int i = 0; i < g_nfb; i++) if (!memcmp(&g_fb[i], &k, offsetof(fbent, fbo))) return g_fb[i].fbo;
     if (g_nfb == 128) { glDeleteFramebuffers(1, &g_fb[0].fbo); if (on.fbo == g_fb[0].fbo) on.fbo = 0; memmove(g_fb, g_fb + 1, sizeof(fbent) * 127); g_nfb--; }
     glGenFramebuffers(1, &k.fbo); bind_fbo(k.fbo);
@@ -88,7 +98,7 @@ static res *depth_in_use(device *d) { return d->ds && d->rt[0] && d->ds->w >= d-
 static uint32_t one_target(res *s) { res *rt[4] = {0}; if (s->fi->depth) return framebuffer(rt, s); rt[0] = s; return framebuffer(rt, 0); }
 static void whole(void) {                                          /* a clear or a copy reaches everything */
     if (on.scissor != 0) { glDisable(GL_SCISSOR_TEST); on.scissor = 0; }
-    if (on.mask != 15) { glColorMask(1, 1, 1, 1); on.mask = 15; }
+    if (on.mask != 0xffff) { glColorMask(1, 1, 1, 1); on.mask = 0xffff; }
     if (on.zw != 1) { glDepthMask(1); on.zw = 1; }
 }
 
@@ -127,7 +137,7 @@ static void readback(device *d, res *t, uint32_t l, uint32_t face) {
     t->gpu_dirty = 0;
     if (!ready(t) || (t->fi->cv != CV_BGRA && t->fi->cv != CV_BGRX && t->fmt != 32)) return;
     uint32_t w, h, dd; level_dims(t, l, &w, &h, &dd); uint8_t *o = t->shadow[face * t->levels + l];
-    bind_fbo(one_target(surface_for(t, l, face))); glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, o);
+    bind_fbo(one_target(surface_for(t, l, face))); glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, o); drawn(d);
     if (t->fmt != 32) swap_rb(o, o, w * h, 0);
 }
 static uint8_t *lock_sub(device *d, res *t, uint32_t l, uint32_t face, uint32_t *pitch_out, uint32_t *slice_out) {
@@ -164,7 +174,11 @@ static void send_sub(device *d, res *t, uint32_t l, uint32_t face) {
     double t0 = secs(); uint32_t i = face * t->levels + l, pitch, rows, w, h, dd; level_pitch(t, l, &pitch, &rows); level_dims(t, l, &w, &h, &dd);
     if (!t->tex || !t->shadow[i] || t->fi->depth) return;
     const uint8_t *data = t->shadow[i]; uint32_t n = pitch * rows * dd;
-    if (t->fi->cv) {
+    if (t->fi->cv >= CV_U16) {
+        uint32_t c = t->fi->bpp / 2; float *o = (float *)scratch(w * h * dd * c * 4), *q = o;
+        for (uint32_t y = 0; y < h * dd; y++) { const uint16_t *s = (const uint16_t *)(data + y * pitch); for (uint32_t x = 0; x < w * c; x++) { float v = t->fi->cv == CV_U16 ? s[x] / 65535.0f : (int16_t)s[x] / 32767.0f; *q++ = v < -1 ? -1 : v; } }
+        data = (uint8_t *)o; n = w * h * dd * c * 4;
+    } else if (t->fi->cv) {
         uint8_t *o = scratch(w * h * dd * 4);
         for (uint32_t y = 0; y < h * dd; y++) to_rgba(t->fi, data + y * pitch, o + y * w * 4, w);
         data = o; n = w * h * dd * 4;
@@ -178,9 +192,8 @@ static void send_sub(device *d, res *t, uint32_t l, uint32_t face) {
     gl_check("texture upload");
     d->t_upload += secs() - t0; d->n_up++; d->up_bytes += n;
 }
-/* A program may load on any thread, but the context answers only to the one that made it. So making and writing a
- * texture is done in memory, and the drawing thread makes it and sends what was written when it first uses it. */
-static pthread_t g_gl_thread;
+/* A program may load on any thread, but the context answers to one at a time. So making and writing a texture is done in
+ * memory, and the thread that draws makes it and sends what was written when it first uses it. */
 static void upload_sub(device *d, res *t, uint32_t l, uint32_t face) { (void)d; t->stale[face * t->levels + l] = 1; atomic_store(&t->any_stale, 1); }
 static int unpacks(const fmtinfo *fi) { return fi->block == 4 && !(g_has & GL_S3TC); }
 #ifndef __EMSCRIPTEN__
@@ -194,16 +207,19 @@ static void blank(res *t, uint32_t l, uint32_t face) {
     free(z);
 }
 #endif
-static uint32_t ready(res *t) {
+static uint32_t made(res *t) {                     /* for a thread that has the context */
+    if (t->pool == 2 || t->pool == 3) return 0;          /* system memory and scratch are only ever copied from or to */
     if (t->tex && !atomic_load_explicit(&t->any_stale, memory_order_relaxed)) return t->tex;
-    if (t->pool == 2 || t->pool == 3) return 0;    /* system memory and scratch: only ever copied from or to */
-    if (!pthread_equal(pthread_self(), g_gl_thread)) { static int said; if (!said++) fprintf(stderr, "d3d: another thread draws; left out\n"); return 0; }
     device *d = g_dev; const fmtinfo *fi = t->fi;
     if (!t->tex) {
         glGenTextures(1, &t->tex); int k = kind_of(t); bind_tex(20, g_target[k], t->tex);
         GLenum as = unpacks(fi) ? GL_RGBA8 : fi->gl;
         if (k == 4) glTexStorage3D(GL_TEXTURE_3D, t->levels, as, t->w, t->h, t->d); else glTexStorage2D(g_target[k], t->levels, as, t->w, t->h);
         gl_check("texture storage");
+#ifndef __EMSCRIPTEN__
+        /* a channel the format does not have reads as 1 (WebGL has no swizzles: 0 there) */
+        if (fi->layout == GL_RED || fi->layout == GL_RG) { glTexParameteri(g_target[k], GL_TEXTURE_SWIZZLE_B, GL_ONE); if (fi->layout == GL_RED) glTexParameteri(g_target[k], GL_TEXTURE_SWIZZLE_G, GL_ONE); }
+#endif
 #ifndef __EMSCRIPTEN__                             /* (a browser does this by itself) */
         if (!fi->depth) for (uint32_t i = 0; i < t->levels * t->faces; i++) if (!t->stale[i]) blank(t, i % t->levels, i / t->levels);
         gl_check("clearing a texture");
@@ -272,12 +288,12 @@ COM(IDirect3D9, CreateDevice, 7) {
     device *d = calloc(1, sizeof *d);
     if (!g_has && !(g_has = host_gl_open(pp[0] ? pp[0] : 640, pp[1] ? pp[1] : 480))) { host_status("There is no OpenGL ES 3 or WebGL 2 here for the game."); return D3DERR_NOTAVAILABLE; }
     if (!(g_has & GL_S3TC)) fprintf(stderr, "d3d: no DXT textures here: they are unpacked, at four to eight times the memory\n");
-    g_gl_thread = pthread_self(); g_dev = d; glPixelStorei(GL_UNPACK_ALIGNMENT, 1); glPixelStorei(GL_PACK_ALIGNMENT, 1); glDisable(GL_DITHER); on.mask = 15; on.zw = 1;
+    g_dev = d; glPixelStorei(GL_UNPACK_ALIGNMENT, 1); glPixelStorei(GL_PACK_ALIGNMENT, 1); glDisable(GL_DITHER); on.mask = 0xffff; on.zw = 1;
     memcpy(d->pp, pp, 56); d->hwnd = ph ? ph : a[3];
     state_defaults(d); make_backbuffer(d); state_defaults(d); set_default_viewport(d);
     if (!g_dev_vt) g_dev_vt = com_vtable("IDirect3DDevice9", DEV_M, 119);
     d->obj = LO32(com_new(g_dev_vt, 16)); PUTOBJ(a[6], d->obj);
-    fprintf(stderr, "d3d: %s, extensions %#x\n", (const char *)glGetString(GL_RENDERER), g_has); gl_check("CreateDevice");
+    fprintf(stderr, "d3d: %s, extensions %#x\n", (const char *)glGetString(GL_RENDERER), g_has); gl_check("CreateDevice"); host_gl_give(0);
     return D3D_OK;
 }
 static uint64_t g_total_frames;
@@ -303,6 +319,7 @@ static void frame_report(device *d) {
     g_rep.t0 = now; g_rep.n = g_rep.late = 0; g_rep.worst = 0; d->draws = 0; d->n_up = d->n_tex = d->n_prog = 0; d->up_bytes = 0; d->t_draw = d->t_upload = d->t_wait = d->t_shader = 0;
 }
 static uint32_t present(device *d) {
+    if (!host_gl_take()) return D3D_OK;
     g_total_frames++; dump_frame(d);
     uint32_t w = d->bb->w, h = d->bb->h, f = one_target(d->bb);
     whole(); glBindFramebuffer(GL_READ_FRAMEBUFFER, f); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0); on.fbo = ~0u;
@@ -310,7 +327,7 @@ static uint32_t present(device *d) {
     gl_check("present");
     double waited = host_gl_show();
     d->t_wait += waited; if (waited > 1) g_rep.last = 0;                /* the time away is no frame */
-    res_sweep(d); frame_report(d);
+    res_sweep(d); frame_report(d); host_gl_give(0);                     /* the next frame may be another thread's */
     extern void pe2_pump_events(void), pe2_autoclick_frame(uint64_t); pe2_autoclick_frame(g_total_frames); pe2_pump_events();
     return D3D_OK;
 }
@@ -319,8 +336,9 @@ COM(D3DSwap, Present, 6) { return present(g_dev); }
 COM(IDirect3DDevice9, GetBackBuffer, 5) { DEV; d->bb->ref++; PUTOBJ(a[4], d->bb->obj); return D3D_OK; }
 COM(IDirect3DDevice9, Reset, 2) {
     DEV; uint32_t ppv[14]; pp_in(ppv, P(a[1])); fprintf(stderr, "d3d: Reset %ux%u fmt %u windowed %u\n", ppv[0], ppv[1], ppv[2], ppv[8]);
+    if (!host_gl_take()) return D3DERR_INVALIDCALL;
     memcpy(d->pp, ppv, 56); for (int i = 1; i < 4; i++) d->rt[i] = 0;
-    make_backbuffer(d); state_defaults(d); set_default_viewport(d); return D3D_OK;
+    make_backbuffer(d); state_defaults(d); set_default_viewport(d); host_gl_give(0); return D3D_OK;
 }
 
 /* ---------------- making and locking */
@@ -340,7 +358,7 @@ COM(IDirect3DDevice9, CreateIndexBuffer, 7) { return out_obj(a[5], buf_create(K_
     COM(I, SetLOD, 2) { return 0; } COM(I, GetLOD, 1) { return 0; } \
     COM(I, GetLevelCount, 1) { return R(a[0])->levels; } \
     COM(I, SetAutoGenFilterType, 2) { return D3D_OK; } COM(I, GetAutoGenFilterType, 1) { return 2; } \
-    COM(I, GenerateMipSubLevels, 1) { res *t = R(a[0]); if (t->levels > 1 && ready(t)) { int k = kind_of(t); bind_tex(20, g_target[k], t->tex); glGenerateMipmap(g_target[k]); } return 0; }
+    COM(I, GenerateMipSubLevels, 1) { res *t = R(a[0]); if (t->levels > 1 && ready(t)) { int k = kind_of(t); bind_tex(20, g_target[k], t->tex); glGenerateMipmap(g_target[k]); drawn(g_dev); } return 0; }
 BASETEX(D3DTexture) BASETEX(D3DCube) BASETEX(D3DVolTex)
 static uint32_t lock_rect(res *t, uint32_t l, uint32_t face, gp lr, gp rect) {
     uint32_t pitch; uint8_t *p = lock_sub(g_dev, t, l, face, &pitch, 0); if (!p) return D3DERR_INVALIDCALL;
@@ -387,7 +405,7 @@ static void blit_copy(res *src, const int32_t *sr, res *dst, const int32_t *dr, 
     glBlitFramebuffer(s[0], s[1], s[2], s[3], t[0], t[1], t[2], t[3], src->fi->depth ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT, linear && !src->fi->depth ? GL_LINEAR : GL_NEAREST);
     dst->parent->gpu_dirty = 1; gl_check("StretchRect");
 }
-COM(IDirect3DDevice9, StretchRect, 6) { blit_copy(R(a[1]), a[2] ? P(a[2]) : 0, R(a[3]), a[4] ? P(a[4]) : 0, a[5] == 2); return 0; }
+COM(IDirect3DDevice9, StretchRect, 6) { blit_copy(R(a[1]), a[2] ? P(a[2]) : 0, R(a[3]), a[4] ? P(a[4]) : 0, a[5] == 2); drawn(g_dev); return 0; }
 COM(IDirect3DDevice9, UpdateSurface, 5) {
     DEV; res *s = R(a[1]), *t = R(a[3]); uint32_t sp, dp; uint8_t *sm = lock_sub(d, s->parent, s->level, s->face, &sp, 0), *dm = lock_sub(d, t->parent, t->level, t->face, &dp, 0);
     int32_t r[4] = {0, 0, s->w, s->h}, at[2] = {0, 0}; if (a[2]) memcpy(r, P(a[2]), 16); if (a[4]) memcpy(at, P(a[4]), 8);
@@ -415,7 +433,7 @@ static void clear_in(const int32_t *r) { if (on.scissor != 1) { glEnable(GL_SCIS
 COM(IDirect3DDevice9, ColorFill, 4) {
     res *s = R(a[1]); if (!ready(s->parent)) return 0; bind_fbo(one_target(s)); whole();
     if (a[2]) { int32_t *r = P(a[2]), b[4] = {r[0], r[1], r[2] - r[0], r[3] - r[1]}; clear_in(b); }
-    clear_color(0, a[3], s); s->parent->gpu_dirty = 1; return 0;
+    clear_color(0, a[3], s); s->parent->gpu_dirty = 1; drawn(g_dev); return 0;
 }
 COM(IDirect3DDevice9, SetRenderTarget, 3) {
     DEV; if (a[1] > 3) return D3DERR_INVALIDCALL; res *s = R(a[2]); if (!s && a[1] == 0) return D3DERR_INVALIDCALL;
@@ -426,6 +444,7 @@ COM(IDirect3DDevice9, SetDepthStencilSurface, 2) { DEV; d->ds = R(a[1]); return 
 COM(IDirect3DDevice9, GetDepthStencilSurface, 2) { DEV; if (!d->ds) { *(uint32_t *)P(a[1]) = 0; return 0x8876086Cu; } d->ds->ref++; PUTOBJ(a[1], d->ds->obj); return 0; }
 COM(IDirect3DDevice9, Clear, 7) {
     DEV; uint32_t flags = a[3]; res *ds = depth_in_use(d); if (!ds) flags &= 1; else if (!ds->fi->stencil) flags &= 3;
+    if (!host_gl_take()) return D3D_OK;
     bind_fbo(framebuffer(d->rt, ds)); whole();
     /* only the viewport is cleared, and with rectangles only the parts of it they cover */
     int32_t w = d->rt[0]->w, h = d->rt[0]->h, v[4] = {d->s.vp[0], d->s.vp[1], d->s.vp[0] + d->s.vp[2], d->s.vp[1] + d->s.vp[3]};
@@ -442,7 +461,7 @@ COM(IDirect3DDevice9, Clear, 7) {
         if ((flags & 6) == 6) glClearBufferfi(GL_DEPTH_STENCIL, 0, z, s); else if (flags & 2) glClearBufferfv(GL_DEPTH, 0, &z); else if (flags & 4) glClearBufferiv(GL_STENCIL, 0, &s);
     }
     for (int k = 0; k < 4; k++) if (d->rt[k]) d->rt[k]->parent->gpu_dirty = 1;
-    gl_check("Clear"); return D3D_OK;
+    gl_check("Clear"); drawn(d); return D3D_OK;
 }
 
 /* ---------------- programs: a vertex and a pixel shader linked, and the constants they already have */
@@ -524,14 +543,14 @@ static void send_ints(int32_t li, int32_t lb, int32_t (*hi)[4], const int32_t (*
 
 /* ---------------- samplers */
 static uint32_t wrap(uint32_t a) { return a == 2 ? GL_MIRRORED_REPEAT : a == 3 || a == 4 ? GL_CLAMP_TO_EDGE : a == 5 ? GL_MIRRORED_REPEAT : GL_REPEAT; }   /* no border colours in WebGL */
-static uint32_t sampler(const uint32_t *ss, int levels, int compare) {
+static uint32_t sampler(const uint32_t *ss, int levels, int compare, int points) {      /* points: the format cannot be filtered */
     static struct { uint32_t k, id; } all[256]; static int n;
     uint32_t maxmip = ss[9] < (uint32_t)levels ? ss[9] : 0, aniso = (ss[6] == 3 || ss[5] == 3) && ss[10] > 1 && (g_has & GL_ANISO) ? ss[10] > 16 ? 16 : ss[10] : 1, mip = levels > 1 ? ss[7] & 3 : 0;
-    uint32_t k = (ss[1] & 7) | (ss[2] & 7) << 3 | (ss[3] & 7) << 6 | (ss[5] & 3) << 9 | (ss[6] & 3) << 11 | mip << 13 | aniso << 15 | (maxmip & 15) << 20 | (uint32_t)compare << 24;
+    uint32_t k = (ss[1] & 7) | (ss[2] & 7) << 3 | (ss[3] & 7) << 6 | (ss[5] & 3) << 9 | (ss[6] & 3) << 11 | mip << 13 | aniso << 15 | (maxmip & 15) << 20 | (uint32_t)compare << 24 | (uint32_t)points << 25;
     for (int i = 0; i < n; i++) if (all[i].k == k) return all[i].id;
-    uint32_t s; glGenSamplers(1, &s); int linear = ss[6] >= 2 || compare;
+    uint32_t s; glGenSamplers(1, &s); int linear = !points && (ss[6] >= 2 || compare); if (points && mip == 2) mip = 1;
     glSamplerParameteri(s, GL_TEXTURE_WRAP_S, wrap(ss[1])); glSamplerParameteri(s, GL_TEXTURE_WRAP_T, wrap(ss[2])); glSamplerParameteri(s, GL_TEXTURE_WRAP_R, wrap(ss[3]));
-    glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, ss[5] >= 2 || compare ? GL_LINEAR : GL_NEAREST);
+    glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, !points && (ss[5] >= 2 || compare) ? GL_LINEAR : GL_NEAREST);
     glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, mip == 0 ? linear ? GL_LINEAR : GL_NEAREST : mip == 1 ? linear ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST : linear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR);
     glSamplerParameterf(s, GL_TEXTURE_MIN_LOD, maxmip); if (aniso > 1) glSamplerParameterf(s, 0x84FE, aniso);
     if (compare) { glSamplerParameteri(s, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE); glSamplerParameteri(s, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL); }
@@ -546,9 +565,9 @@ static uint32_t dummy(int kind, int white) {                         /* unbound 
     return *p;
 }
 static void bind_sampled(int i, res *t, int kind, int depth, const uint32_t *ss, int white) {
-    int fits = t && kind_of(t) == kind && !!t->fi->depth == depth && ready(t);
+    int fits = t && kind_of(t) == kind && !!t->fi->depth == depth && made(t);
     bind_tex(i, g_target[kind], fits ? t->tex : dummy(depth ? 1 : kind, white && !t && kind == 2));
-    uint32_t s = sampler(ss, fits ? t->levels : 1, depth); if (on.u[i].sampler != s) { glBindSampler(i, s); on.u[i].sampler = s; }
+    uint32_t s = sampler(ss, fits ? t->levels : 1, depth, fits && t->fi->type == GL_FLOAT && !t->fi->cv && !(g_has & GL_FLOAT_LINEAR)); if (on.u[i].sampler != s) { glBindSampler(i, s); on.u[i].sampler = s; }
 }
 
 /* ---------------- draws */
@@ -571,8 +590,14 @@ static void output_state(device *d, res *ds, uint32_t vx, uint32_t vy, uint32_t 
         if (first || memcmp(on.bo, o, 8)) { memcpy(on.bo, o, 8); glBlendEquationSeparate(o[0], o[1]); }
         float bc[4]; argb(rs[193], bc); if (first || memcmp(on.bc, bc, 16)) { memcpy(on.bc, bc, 16); glBlendColor(bc[0], bc[1], bc[2], bc[3]); }
     }
-    uint32_t m = rs[168] & 15; if (d->rt[0]->fmt == 22 || d->rt[0]->fmt == 33) m &= 7;      /* a format with no alpha reads as 1 */
-    SET(mask, m, glColorMask(m & 1, m >> 1 & 1, m >> 2 & 1, m >> 3 & 1));
+    static const uint8_t MASKS[4] = {168, 190, 191, 192}; uint32_t m = 0;                    /* each target has its own */
+    for (int i = 0; i < 4; i++) { uint32_t q = rs[d->rt[i] ? MASKS[i] : 168] & 15; const res *t = d->rt[i] ? d->rt[i] : d->rt[0]; if (t->fmt == 22 || t->fmt == 33) q &= 7; m |= q << 4 * i; }   /* a format with no alpha reads as 1 */
+    if (first || on.mask != m) {
+        on.mask = m; glColorMask(m & 1, m >> 1 & 1, m >> 2 & 1, m >> 3 & 1);
+#ifndef __EMSCRIPTEN__
+        if (m != (m & 15) * 0x1111 && host_gl_mask) for (int i = 1; i < 4; i++) { uint32_t q = m >> 4 * i; host_gl_mask(i, q & 1, q >> 1 & 1, q >> 2 & 1, q >> 3 & 1); }
+#endif
+    }
     uint32_t zen = ds && rs[7]; SET(zen, zen, toggle(GL_DEPTH_TEST, zen));
     if (zen) SET(zf, cmp_of(rs[23]), glDepthFunc(on.zf));
     SET(zw, zen && rs[14], glDepthMask(on.zw));
@@ -696,11 +721,12 @@ static uint32_t draw_one(device *d, uint32_t prim, uint32_t count, int indexed, 
 }
 uint32_t draw_common(device *d, uint32_t prim, uint32_t count, int indexed, uint32_t base, uint32_t min_index, uint32_t num_verts,
                      uint32_t start, const void *up_vb, uint32_t up_stride, const void *up_ib, uint32_t up_ifmt) {
+    if (!host_gl_take()) return D3D_OK;
     double t0 = secs(), other = d->t_shader + d->t_upload; uint32_t r = draw_one(d, prim, count, indexed, base, min_index, num_verts, start, up_vb, up_stride, up_ib, up_ifmt);
     d->t_draw += secs() - t0 - (d->t_shader + d->t_upload - other);
     static int each = -1; if (each < 0) each = getenv("PE2_GL_CHECK") != 0;      /* PE2_GL_CHECK=1: names the draw that is wrong, slowly */
     if (each && glGetError()) { res *t = R(d->s.tex[0]); fprintf(stderr, "d3d: OpenGL error at draw %llu of frame %llu: prim %u n %u indexed %d up %d, program %u, target %ux%u/%#x, texture %#x %ux%u levels %u stale %u\n", d->draws, pe2_frame_no(), prim, count, indexed, up_vb != 0, on.prog, d->rt[0] ? d->rt[0]->w : 0, d->rt[0] ? d->rt[0]->h : 0, d->rt[0] ? d->rt[0]->fmt : 0, t ? t->fmt : 0, t ? t->w : 0, t ? t->h : 0, t ? t->levels : 0, t ? t->any_stale : 0); }
-    if (!(d->draws & 255)) gl_check("draws"); return r;
+    if (!(d->draws & 255)) gl_check("draws"); drawn(d); return r;
 }
 COM(IDirect3DDevice9, DrawPrimitive, 4) { return draw_common(g_dev, a[1], a[3], 0, a[2], 0, 0, 0, 0, 0, 0, 0); }
 COM(IDirect3DDevice9, DrawIndexedPrimitive, 7) { return draw_common(g_dev, a[1], a[6], 1, a[2], a[3], a[4], a[5], 0, 0, 0, 0); }
