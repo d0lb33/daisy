@@ -30,6 +30,7 @@ A successful port should be reproducible from a clean checkout, a private game d
 | Unity and D3D11 shaders for iOS | `tools/unity_shaders.py`, `tools/build_dx11lib.py`, `tools/convert_learned_stages.py`, `pe2mac/dxbc.py` |
 | Addresses a 64-bit game reserves | `w64/k32.c` (`VirtualAlloc`), `w64/vm_free.h`, `tools/unity_regions.py` |
 | D3D9, Metal and audio | `runtime/d3d9_device.m`, `runtime/d3d9_draw.m`, `runtime/d3d9_shader.c`, `runtime/d3d9_ff.c`, `runtime/dsound.c` |
+| Leaving the app, coming back, and interrupted sound | `ios/Background.m`, `runtime/Background.h`, `tests/ios/test_background.py` |
 | Performance HUD, frame logs and their report | `ios/PerfMonitor.m`, `tools/perf_report.py` |
 | Virtual pad, physical controllers and pointer input | `ios/TouchController.m`, `ios/TouchState.h`, `ios/user32_uikit.m`, `w64/xpad_state.h` |
 

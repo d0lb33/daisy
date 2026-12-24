@@ -34,7 +34,7 @@ It is a fork of [NullMoth's DAISY](https://github.com/nullmoth/daisy), focused o
   <tr>
     <td align="center"><b>Plays on iPhone</b><br>28 to 30 fps in busy streets<br>(the game stops at 30)</td>
     <td align="center"><b>Plays on iPhone</b><br>53 to 60 fps at 720p<br>30 fps at 1080p</td>
-    <td align="center"><b>Plays on iPhone</b><br>60 fps at 800×600<br>with brief dips to 51</td>
+    <td align="center"><b>Plays on iPhone</b><br>59 fps on average at 800×600<br>(limit 60, lowest 54)</td>
   </tr>
 </table>
 

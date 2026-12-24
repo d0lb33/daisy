@@ -8,6 +8,7 @@
 #include "d3d9_priv.h"
 #ifdef DAISY_TOUCH_CONTROLLER
 #import "PerfMonitor.h"      /* what the HUD and the log are made from */
+#include "Background.h"
 #endif
 #ifdef DAISY_IOS_D3D9
 #include "bc_upload.h"
@@ -641,27 +642,14 @@ static void frame_report(double now) {
     memory_report();
     g_worst = 0; g_late = 0; g_pipes = g_skips = 0; memset(&g_sum, 0, sizeof g_sum);
 }
-#if TARGET_OS_IPHONE
-/* iOS refuses GPU work from an app in the background: the program waits at its next frame until it is back. */
-static dispatch_semaphore_t g_front; static _Atomic int g_away;
-static void watch_background(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        g_front = dispatch_semaphore_create(0); NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
-        [nc addObserverForName:@"UIApplicationDidEnterBackgroundNotification" object:nil queue:nil usingBlock:^(NSNotification *n) { g_away = 1; }];
-        [nc addObserverForName:@"UIApplicationWillEnterForegroundNotification" object:nil queue:nil usingBlock:^(NSNotification *n) { if (atomic_exchange(&g_away, 0)) dispatch_semaphore_signal(g_front); }];
-    });
-}
+#ifdef DAISY_TOUCH_CONTROLLER
 static void wait_front(void) {
-    watch_background();
-    if (!g_away) return;
-    while (g_away) dispatch_semaphore_wait(g_front, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
-    g_last = 0; g_t0 = 0; g_frames = 0; g_dev->draws = 0;            /* the time away is no frame */
+    if (daisy_wait_front()) { g_last = 0; g_t0 = 0; g_frames = 0; g_dev->draws = 0; }            /* the time away is no frame */
 }
 #endif
 static uint32_t present(device *d) {
     @autoreleasepool {
-#if TARGET_OS_IPHONE
+#ifdef DAISY_TOUCH_CONTROLLER
         wait_front();
 #endif
         enc_end(d); cmd_begin(d);

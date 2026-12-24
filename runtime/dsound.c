@@ -6,6 +6,7 @@
  */
 #include "pe2.h"
 #include <AudioToolbox/AudioToolbox.h>
+#include "Background.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>

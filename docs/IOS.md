@@ -345,9 +345,13 @@ the last input may need a first D-pad or stick movement.
 - Tap the gear for the settings sheet. **Show** has four choices. *Always* keeps the
   controls up. *Auto*, the default, fades them ten seconds after the last release, or
   when a controller connects. A floating stick still answers while they are faded; the
-  buttons need a first touch, which goes to the game. *Pressed* draws only what is being
-  pressed, and every control still works. *Off* gives the entire canvas to pointer input.
+  buttons need a first touch, which goes to the game. *Minimal* keeps
+  the D-pad and A, B, X and Y, and draws the rest while it is pressed; every control
+  works. *Off* gives the entire canvas to pointer input.
   The gear always remains accessible.
+- **Opacity** goes down to 5%. The gear and keyboard buttons follow it down to 20%.
+  A pressed button stays at least half visible. A stick that
+  floats onto the D-pad or A, B, X and Y is drawn under them, and they still take taps.
 - **Edit Layout** covers the game and lets each control be dragged, resized or hidden.
   A, B, X and Y move together. A control snaps back near its own place, and Reset
   restores them all. Wide and narrow screens have separate layouts, kept as parts of the
@@ -356,6 +360,9 @@ the last input may need a first D-pad or stick movement.
   see it, then clicks. A drag holds the left button. A two-finger tap is a right
   click and a two-finger drag scrolls. A short, still tap where a stick is or floats
   goes to the game too, because menu items are often there. Buttons and the D-pad keep theirs.
+  Two fingers that land together are the game's too, on either stick's side or one on
+  each: a tap is a right click, and in 64-bit games a drag on one side scrolls. A mouse
+  or trackpad always goes to the game there.
 - While a game holds the pointer (hidden, and clipped to a point or put back to one
   place every frame), a drag turns the view and a tap clicks without moving the
   pointer. `w64/pointer_state.h` decides this for both runtimes. In 64-bit games an
@@ -383,6 +390,18 @@ With an arm64 simulator booted, run `tests/ios/touch_ui.sh <UDID>`
 to exercise UIKit hit testing, control tracking and simultaneous inputs. The
 standalone probe dispatches the registered actions itself because it runs
 without UIApplication. Also test a real game to verify system event delivery.
+
+### Leaving the app and coming back
+
+`ios/Background.m` handles this for every program. When the app leaves the
+screen, the program waits at its next frame and all its sound is paused, so iOS
+can suspend it and other apps can play. Both go on when it is back. Sound that a
+call or another app interrupted starts again when the interruption ends, or when
+the app is next in front. The log has a `sound:` line for each of these.
+
+A new sound output has to include `runtime/Background.h`, which stands in for the
+Audio Queue calls. A new renderer has to call `daisy_wait_front` before it
+presents. `tests/ios/test_background.py` checks both kinds of return.
 
 ### Collecting iOS diagnostics
 

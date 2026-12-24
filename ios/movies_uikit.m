@@ -127,6 +127,13 @@ static uint32_t mciOpen(NSString *command) {
     g_failed_observer = [nc addObserverForName:AVPlayerItemFailedToPlayToEndTimeNotification
                                         object:item queue:NSOperationQueue.mainQueue
                                     usingBlock:^(NSNotification *note) { movieEnded(8); }];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{          // iOS pauses a film when the app leaves the screen and does not start it again
+        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil
+                    usingBlock:^(NSNotification *note) { [g_player pause]; }];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
+                    usingBlock:^(NSNotification *note) { if (g_playing) [g_player play]; }];
+    });
     return 0;
 }
 

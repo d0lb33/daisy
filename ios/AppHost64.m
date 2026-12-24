@@ -16,7 +16,7 @@
 #ifdef DAISY_TOUCH_CONTROLLER
 #import "TouchController.h"
 #endif
-#import <AVFoundation/AVFoundation.h>
+#include "../runtime/Background.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -248,8 +248,7 @@ static void *guest64ThreadMain(void *arg) {
 @implementation Daisy64AppDelegate
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     (void)application; (void)launchOptions;
-    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:nil];
-    [[AVAudioSession sharedInstance] setActive:YES error:nil];
+    daisy_background_start();
     return YES;
 }
 

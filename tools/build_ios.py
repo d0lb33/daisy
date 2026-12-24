@@ -411,7 +411,7 @@ def write_info_plist(outdir, app_name, bundle_id, steam_appid, display_name=None
 
 HOST_DEFINES = ["DAISY_TOUCH_CONTROLLER=1", "DAISY_MODS=1", "DAISY_ZIP=1", "DAISY_IOS_DIAGNOSTICS=1"]
 # ios/ files of a 64-bit app and their flags. tools/rebuild_ios.py brings an older project up to this list.
-HOST64 = [("AppHost64.m", ""), ("TouchController.m", ""), ("Diagnostics.m", ""), ("PerfMonitor.m", "-O2"),
+HOST64 = [("AppHost64.m", ""), ("TouchController.m", ""), ("Diagnostics.m", ""), ("Background.m", ""), ("PerfMonitor.m", "-O2"),
           ("seed_data.m", ""), ("game_import.m", "-O2"), ("Mods.m", "-O2"), ("ModPackage.m", "-O2"),
           ("ModsUI.m", "-O2"), ("zip_stream.m", "-O2"), ("zip_blocks.c", "-O2"),
           ("GameSource.m", ""), ("Launcher.m", "")]
