@@ -279,6 +279,37 @@ static int free_mouse(void) {
     dispatch_once(&once, ^{ const char *v = getenv("W64_FREE_MOUSE"); enabled = v && atoi(v) != 0; });
     return enabled;
 }
+#include "mouse_bounds.h"
+static int confine_mouse(void) {
+    static int enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ const char *v = getenv("W64_CONFINE_MOUSE"); enabled = v && atoi(v) != 0; });
+    return enabled;
+}
+/* AppKit can stop delivering mouseMoved as soon as the pointer leaves the
+   view. Check the edge while captured, only in the regular event loop. A
+   title-bar drag or native menu must not pull the cursor back to the game. */
+static int g_clicked;
+static NSTimer *g_edge_timer;
+static void mouse_edge(void) {
+    NSWindow *key = NSApp.keyWindow;
+    if (!g_owned || g_letgo || !NSApp.isActive || !key || !of(key) || !key.isVisible ||
+        key.isMiniaturized || key.inLiveResize || (NSEvent.modifierFlags & NSEventModifierFlagCommand)) return;
+    NSView *v = key.contentView;
+    NSRect bounds = [key convertRectToScreen:[v convertRect:v.bounds toView:nil]];
+    NSPoint p = NSEvent.mouseLocation;
+    if (w64_mouse_bound(bounds, &p))
+        CGWarpMouseCursorPosition(CGPointMake(p.x, CGDisplayBounds(CGMainDisplayID()).size.height - p.y));
+}
+static void mouse_edges(int active) {
+    if (active && !g_edge_timer) {
+        g_edge_timer = [NSTimer scheduledTimerWithTimeInterval:1.0/120 repeats:YES
+            block:^(NSTimer *timer) { (void)timer; mouse_edge(); }];
+    } else if (!active && g_edge_timer) {
+        [g_edge_timer invalidate];
+        g_edge_timer = nil;
+    }
+}
 static void mouse_apply(void) {   /* main thread */
     NSWindow *key = NSApp.keyWindow;
     int own = NSApp.isActive && !g_letgo && !free_mouse() && key && of(key);
@@ -288,11 +319,14 @@ static void mouse_apply(void) {   /* main thread */
     pthread_mutex_lock(&g_clip_lock);
     int clip = g_clip, point = g_point_clip;
     pthread_mutex_unlock(&g_clip_lock);
-    int detach = own && point && g_hide;
+    int bounded = confine_mouse();
+    int edges = bounded && own && g_clicked && clip;
+    mouse_edges(edges);
+    int detach = !bounded && own && point && g_hide;
     if (detach != g_detached && CGAssociateMouseAndMouseCursorPosition(!detach) == kCGErrorSuccess)
         g_detached = detach;
-    if (getenv("PE2_INPUTLOG")) fprintf(stderr, "mouse: free=%d active=%d owned=%d clip=%d point=%d detached=%d hideRequest=%d\n", free_mouse(), NSApp.isActive, own, clip, point, g_detached, g_hide);
-    int hide = own && g_hide; if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
+    if (getenv("PE2_INPUTLOG")) fprintf(stderr, "mouse: free=%d active=%d owned=%d clip=%d point=%d detached=%d hideRequest=%d edges=%d\n", free_mouse(), NSApp.isActive, own, clip, point, g_detached, g_hide, edges);
+    int hide = own && g_hide && (!bounded || edges); if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
 }
 static void mouse_watch(void) {   /* main thread, once */
     static int once; if (once) return; once = 1; NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -321,7 +355,13 @@ static void events_until(double secs) {   /* Cocoa's events until one comes or s
             case NSEventTypeFlagsChanged: if ((e.modifierFlags & NSEventModifierFlagCommand) && !g_letgo) { g_letgo = 1; mouse_apply(); }   /* Command gives the pointer back */
                 { uint32_t vk = km[e.keyCode & 127][0]; if ((vk == 0x5b || vk == 0x5c) && (w->kid || w->menu || w->owner)) { int dn = (e.modifierFlags & NSEventModifierFlagCommand) != 0; g_key[0x11] = g_key[0xa2] = dn ? 0x80 : 0; post(w, dn ? 0x100 : 0x101, 0x11, 1 | 0x1dll << 16 | (dn ? 0 : 3ll << 30)); } else if (vk) keyev(w, e.keyCode, !g_key[vk], 0); break; }
             case NSEventTypeMouseMoved: case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged: case NSEventTypeOtherMouseDragged: g_mx = p.x; g_my = H - p.y; { static double fx, fy; fx += e.deltaX; fy += e.deltaY; int ix = (int)fx, iy = (int)fy; fx -= ix; fy -= iy; if (ix || iy) { rawpush(0, ix, iy, 0, 0, 0, 0, 0); if (w64_input_tap) w64_input_tap(2, ix, iy); } } mouse(w, 0x200, 0, 0, 0, 0); break;
-            case NSEventTypeLeftMouseDown: if (g_letgo && !(e.modifierFlags & NSEventModifierFlagCommand) && NSPointInRect(local, w->win.contentView.bounds)) { g_letgo = 0; mouse_apply(); }   /* a click in the game takes it again */
+            case NSEventTypeLeftMouseDown:
+                if (!NSPointInRect(local, w->win.contentView.bounds)) {
+                    if (confine_mouse()) { g_letgo = 1; mouse_apply(); break; }
+                } else if (!(e.modifierFlags & NSEventModifierFlagCommand) &&
+                           (g_letgo || (confine_mouse() && !g_clicked))) {
+                    g_clicked = 1; g_letgo = 0; mouse_apply();
+                }
                 if (getenv("PE2_INPUTLOG")) fprintf(stderr, "w64: left down in window %p (ours %d) at %.0f,%.0f\n", (void *)e.window, of(e.window) != 0, p.x, H - p.y);
                 g_mx = p.x; g_my = H - p.y; mouse(w, e.clickCount == 2 ? 0x203 : 0x201, 1, 1, 1, 0); break; case NSEventTypeLeftMouseUp: if (getenv("PE2_INPUTLOG")) fprintf(stderr,"w64: left up at %.0f,%.0f\n", p.x,H-p.y); g_mx = p.x; g_my = H - p.y; mouse(w, 0x202, 1, 0, 2, 0); break;
             case NSEventTypeRightMouseDown: g_mx = p.x; g_my = H - p.y; mouse(w, 0x204, 2, 1, 4, 0); break; case NSEventTypeRightMouseUp: mouse(w, 0x205, 2, 0, 8, 0); break; case NSEventTypeOtherMouseDown: mouse(w, 0x207, 4, 1, 0x10, 0); break; case NSEventTypeOtherMouseUp: mouse(w, 0x208, 4, 0, 0x20, 0); break;
@@ -404,7 +444,7 @@ U(GetCursorPos, int, int32_t *p) { if (g_tcur_on) { p[0] = g_tcur[0]; p[1] = g_t
 U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } g_mx = x; g_my = y; return 1; }
 #else
 U(GetCursorPos, int, int32_t *p) { if (g_tcur_on) { p[0] = g_tcur[0]; p[1] = g_tcur[1]; return 1; } NSPoint m = w64_guest_point([NSEvent mouseLocation]); p[0] = m.x; p[1] = w64_screen().height - m.y; return 1; }
-U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if ((getenv("W64_TRACE") || getenv("PE2_INPUTLOG")) && n++ < 8) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (free_mouse() || !g_owned) return 1; CGWarpMouseCursorPosition(w64_host_point(x, y)); return 1; }
+U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if ((getenv("W64_TRACE") || getenv("PE2_INPUTLOG")) && n++ < 8) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (free_mouse() || confine_mouse() || !g_owned) return 1; CGWarpMouseCursorPosition(w64_host_point(x, y)); return 1; }
 #endif
 U(ShowCursor, int, int s) { static int c; c += s ? 1 : -1; int h = c < 0; if (h != g_hide) { g_hide = h; on_main(^{ mouse_apply(); }); } return c; }
 U(ClipCursor, int, const int32_t *r) {

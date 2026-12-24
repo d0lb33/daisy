@@ -185,6 +185,10 @@ open --env W64_FREE_MOUSE=1 "$app"
 
 This keeps the Mac pointer visible and connected. The game still receives movement and buttons, and can read back its requested clip rectangle. The host ignores cursor warps and confinement. Check camera movement at screen edges before making this the default for a title. For a persistent setting, put the string `W64_FREE_MOUSE=1` (key and value separately) in the app's `LSEnvironment` dictionary before signing. For one diagnostic run, add `--env PE2_INPUTLOG=1` before the app path and check the runtime log for `detached=0` and matching mouse-down and mouse-up positions.
 
+For a game that should keep the mouse inside its window, use `W64_CONFINE_MOUSE=1` with `W64_FREE_MOUSE=0`. After a click inside the game and a Windows `ClipCursor` request, the runtime checks the content edges at 120 Hz and returns the pointer only when it crosses a boundary. It keeps the mouse connected, ignores guest recentering, and honors cursor hiding during capture. The boundary is the whole client area even if the game asks for a smaller rectangle. This is soft confinement, so a fast movement may briefly cross an edge.
+
+Press Command or switch apps to release. Click in the game to resume. With `PE2_INPUTLOG=1` check that `edges=1` becomes `edges=0` on release and `detached=0` throughout. Free mouse mode takes precedence when both options are set.
+
 ### Diagnose intermittent WASAPI sound
 
 For a Mac game using the w64 WASAPI output layer, quit the app and launch with `open --env W64_AUDIO_STATS=1 "$app"`. Compare startup against a steady scene. The log records buffer capacity and period in frames, then reports every 500 output callbacks as the game submits audio. An underrun counts a callback where DAISY had to insert silence. The longest callback gap can include a deliberate pause. Zero underruns cannot rule out silence supplied by the game or a downstream device glitch. This option records counts and timing only and leaves playback settings unchanged.

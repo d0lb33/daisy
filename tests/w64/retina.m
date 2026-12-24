@@ -1,6 +1,7 @@
 /* Mac window coordinates must agree with the backing pixels sent to DXGI. */
 #import <Cocoa/Cocoa.h>
 #include "w64.h"
+#include "mouse_bounds.h"
 #include <assert.h>
 #include <stdio.h>
 
@@ -30,6 +31,16 @@ int main(void) {
             CGRect backing = [win.contentView convertRectToBacking:win.contentView.bounds];
             assert(backing.size.width == 2560 && backing.size.height == 1440);
         }
+        CGPoint cursor = CGPointMake(CGRectGetMidX(moved), CGRectGetMidY(moved));
+        assert(!w64_mouse_bound(moved, &cursor));
+        cursor = CGPointMake(CGRectGetMinX(moved) - 20, CGRectGetMaxY(moved) + 10);
+        assert(w64_mouse_bound(moved, &cursor));
+        assert(cursor.x == CGRectGetMinX(moved) + 1 && cursor.y == CGRectGetMaxY(moved) - 1);
+        assert(!w64_mouse_bound(moved, &cursor));
+        cursor = CGPointMake(CGRectGetMaxX(moved), CGRectGetMinY(moved));
+        assert(w64_mouse_bound(moved, &cursor));
+        assert(cursor.x == CGRectGetMaxX(moved) - 1 && cursor.y == CGRectGetMinY(moved) + 1);
+        assert(!w64_mouse_bound(CGRectZero, &cursor));
         CGPoint p = w64_host_point(2559, 1439);
         assert(CGPointEqualToPoint(w64_guest_point(p), CGPointMake(2559, 1439)));
         assert(CGPointEqualToPoint(w64_guest_point(CGPointMake(640, 360)), CGPointMake(640 * scale, 360 * scale)));
