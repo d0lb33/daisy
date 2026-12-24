@@ -64,6 +64,24 @@ If you want to test the AOT memory layout, PE loader, and GUI/touch/storage pipe
 - **64-bit VA & signal probe (`DaisyProbe64`):** [Build and run `DaisyProbe64`](../tests/ipados64/README.md#build--run) in Xcode on **iPad Simulator** (no signing required) or a physical **iPad** (for real iPadOS virtual-address measurements). It surveys fixed 64-bit VA bases (`5 GiB`–`1024 GiB`), runs a lifted 2 KB `PE32+` fixture with `a64thunks` and `a64_cb()`, and tests `SIGSEGV`/`SIGBUS` PC redirection on demand.
 - **64-bit GUI tap-counter demo (`Counter64`):** Convert the bundled 6 KB self-authored 64-bit Windows GUI program ([`tests/ipados64/demo/`](../tests/ipados64/demo/README.md)) directly through Quick Start (`python3 tools/build_ios.py tests/ipados64/demo/data build/Counter64 counter64.exe --auto --name Counter64 --sdk both`) to test window creation, GDI/CoreText rendering, touch tap counting, and persistent `counter.txt` save/restore across relaunches on iPad Simulator or a physical iPad.
 
+## On a Mac
+
+`--sdk maccatalyst --build` makes the iPhone and iPad app into a Mac app, with Mac Catalyst. It is new and takes PE32 only. The game code, the settings, the mods, the logs and the first-launch import are the ones of the iOS app, and everything is native ARM64: no Rosetta. The Mac app from `tools/build.py` stays the compatibility check, because it can run the game's x86 code as it is.
+
+```bash
+python3 tools/build_ios.py /path/to/Game work/mac @games/simpsons-hit-and-run.args \
+  --sdk maccatalyst --bundle-id local.daisy.MyGameMac --shader-recipes work/recipes --build
+open work/mac/Derived/Build/Products/Release-maccatalyst/SimpsonsHitAndRun.app
+```
+
+- Give it a bundle ID of its own, so its files and saves are apart from other builds. They are in `~/Library/Containers/<bundle ID>/Data`: the game under `Library/Application Support`, the logs in `Documents/DAISY Logs`.
+- The app runs in the Mac's sandbox and is signed for the Mac that built it. Another Mac needs a build signed with a Developer ID.
+- Shader libraries are per platform. `--shader-recipes` compiles them for Catalyst, and an iOS `shaders.metallib` does not load.
+- The on-screen controls start hidden. The gear shows them.
+- UIKit on a Mac cancels a key press that no view takes. `pe2_ios_handle_presses` therefore keeps the presses the game uses to itself.
+
+The Simpsons: Hit & Run has run this way in a scripted test on a Mac with its screen locked: key events took it through the menus, on foot into level 1, to a saved game and back to it after a relaunch, at 60 fps. The pictures checked were the frames the game drew. Not done yet: watching it on a lit screen, holding the mouse pointer for a game that turns its camera with it, a check with a controller, full screen, and 64-bit programs, which need their Direct3D 11 shaders built for Catalyst.
+
 ## 64-bit Windows (`PE32+` / `w64`) on iPadOS & iPad Simulator
 
 All 28 `w64/` runtime modules now compile and link natively against both `iphoneos` and `iphonesimulator` SDKs alongside `ios/AppHost64.m`:

@@ -47,6 +47,11 @@ int main(void) {
         for (NSString *key in NSUserDefaults.standardUserDefaults.dictionaryRepresentation)      // what an earlier run left
             if ([key hasPrefix:@"DaisyPad"] || [key hasPrefix:@"DaisyRest"] || [key hasPrefix:@"DaisyPerf"] || [key hasPrefix:@"DaisyMetal"] || [key hasPrefix:@"DaisyFrame"])
                 [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
+#if TARGET_OS_MACCATALYST
+        DaisyTouchPad *first = [[DaisyTouchPad alloc] initWithFrame:CGRectMake(0,0,951,669)];
+        assert(![[first valueForKey:@"_show"] isOn]);                // hidden on a Mac until the player wants them
+        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"DaisyPadShow"];
+#endif
         DaisyTouchPad *hud = [[DaisyTouchPad alloc] initWithFrame:CGRectMake(0,0,951,669)];
         [hud appear];                        // a game that reads no controller: the settings button alone
         [hud layoutIfNeeded];

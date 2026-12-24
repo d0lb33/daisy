@@ -18,9 +18,10 @@ import package_ios
 
 class PortTest(unittest.TestCase):
     def test_sdk(self):
-        for sdk, suffix in [("iphoneos", ""), ("iphonesimulator", "-simulator")]:
+        for sdk, xcrun, suffix in [("iphoneos", "iphoneos", ""), ("iphonesimulator", "iphonesimulator", "-simulator"),
+                                   ("maccatalyst", "macosx", "-macabi")]:
             cmd = build_ios._ios_cc((sdk, "/SDK Root"), "18.0")
-            self.assertEqual(cmd[cmd.index("--sdk") + 1], sdk)
+            self.assertEqual(cmd[cmd.index("--sdk") + 1], xcrun)
             self.assertEqual(cmd[cmd.index("-target") + 1], "arm64-apple-ios18.0" + suffix)
             self.assertEqual(cmd[cmd.index("-isysroot") + 1], "/SDK Root")
 
@@ -29,7 +30,7 @@ class PortTest(unittest.TestCase):
             game = Path(tmp) / "Game"
             out = Path(tmp) / "Out"
             game.mkdir()
-            for args in [["--ipa", "test.ipa", "--sdk", "iphonesimulator"],
+            for args in [["--ipa", "test.ipa", "--sdk", "iphonesimulator"], ["--ipa", "test.ipa", "--sdk", "maccatalyst"],
                          ["--build-number", "0"], ["--app-version", "beta"], ["--sdk", "both", "--shader-library", "shaders.metallib"],
                          ["--ipa", str(game / "game.ipa")], ["--shader-library", "a", "--shader-recipes", "b"]]:
                 argv = ["build_ios.py", str(game), str(out), "test.exe", *args]
@@ -37,6 +38,23 @@ class PortTest(unittest.TestCase):
                     build_ios.main()
                 self.assertEqual(exc.exception.code, 2)
                 self.assertFalse(out.exists())
+
+    def test_catalyst_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for target, catalyst in (("iphoneos", False), ("maccatalyst", True)):
+                out = Path(tmp) / target
+                out.mkdir()
+                build_ios.write_info_plist(out, "Test", "local.daisy.Test", 0, catalyst=catalyst)
+                build_ios.write_xcodeproj(str(out), "Test", "local.daisy.Test", "18.0", "universal", "", [], [], None,
+                                          str(ROOT / "runtime"), str(ROOT / "ios"), supported_platforms=target, sdkroot=target)
+                project = (out / "Test.xcodeproj" / "project.pbxproj").read_text()
+                self.assertEqual("SUPPORTS_MACCATALYST = YES" in project, catalyst)
+                self.assertIn("SDKROOT = iphoneos", project)
+                self.assertNotIn("SDKROOT = maccatalyst", project)
+                self.assertEqual("LSRequiresIPhoneOS" in plistlib.loads((out / "Info.plist").read_bytes()), not catalyst)
+                self.assertEqual((out / "Mac.entitlements").exists(), catalyst)
+            rights = plistlib.loads((out / "Mac.entitlements").read_bytes())
+            self.assertTrue(rights["com.apple.security.app-sandbox"])
 
     def test_diagnostics_identity(self):
         with tempfile.TemporaryDirectory() as tmp:

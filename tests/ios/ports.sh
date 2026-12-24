@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build both bundled PE probes for both SDKs and validate unsigned export.
+# Build both bundled PE probes for both SDKs and validate unsigned export. Build the PE32 one for Mac Catalyst too.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 tmp="$(mktemp -d)"
@@ -34,4 +34,11 @@ for bits in 32 64; do
         exit 1
     fi
     test ! -e "$tmp/invalid.ipa"
+    if [[ "$bits" = 32 ]]; then      # the same app for a Mac: signed for this Mac, in the sandbox
+        "$py" -I -B tools/build_ios.py "$game" "$tmp/Mac" "@$tmp/port.args" --sdk maccatalyst --build
+        app="$tmp/Mac/Derived/Build/Products/Release-maccatalyst/$name.app"
+        xcrun vtool -show-build "$app/Contents/MacOS/$name" | grep -E 'platform +MACCATALYST'
+        codesign --verify --strict "$app"
+        codesign -d --entitlements - --xml "$app" 2>/dev/null | plutil -extract 'com\.apple\.security\.app-sandbox' raw - | grep -x true
+    fi
 done

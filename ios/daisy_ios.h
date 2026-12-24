@@ -16,7 +16,9 @@ void        pe2_ios_attach_windows(UIView *root);
 void        pe2_ios_remove_windows(void);
 UIView     *pe2_ios_window_container(void);
 CGImageRef  pe2_ios_copy_gdi_frame(uint32_t handle);
-void        pe2_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down);
+/* Gives the game its keys and returns the presses it has no use for. Only those go on to UIKit: on a Mac, a press
+   that nothing there wants is cancelled at once, which let go of every key as it went down. */
+NSSet<UIPress *> *pe2_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down);
 NSString   *pe2_ios_steam_problem(void);   /* why Steam is unavailable this run, or nil */
 #endif
 

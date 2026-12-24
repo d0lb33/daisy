@@ -1,4 +1,4 @@
-"""Compile a DAISY D3D9 recipe directory into a device or simulator Metal library."""
+"""Compile a DAISY D3D9 recipe directory into a device, simulator or Mac Catalyst Metal library."""
 import argparse
 import concurrent.futures
 import os
@@ -8,7 +8,8 @@ import tempfile
 
 
 def build(recipes, out, target, workers, sdk="iphoneos"):
-    triple = "air64-apple-ios" + target + ("-simulator" if sdk == "iphonesimulator" else "")
+    triple = "air64-apple-ios" + target + {"iphonesimulator": "-simulator", "maccatalyst": "-macabi"}.get(sdk, "")
+    xcrun = "macosx" if sdk == "maccatalyst" else sdk
     root = Path(__file__).resolve().parents[1]
     files = sorted(recipes.glob("*.recipe"))
     if not files:
@@ -25,7 +26,7 @@ def build(recipes, out, target, workers, sdk="iphoneos"):
             name = recipe.stem
             src, air = tmp / (name + ".metal"), tmp / (name + ".air")
             for cmd in ([tool, recipe, src, name],
-                        ["xcrun", "-sdk", sdk, "metal", "-target", triple,
+                        ["xcrun", "-sdk", xcrun, "metal", "-target", triple,
                          "-fno-fast-math", "-w", "-c", src, "-o", air]):
                 result = subprocess.run(cmd, capture_output=True, text=True)
                 if result.returncode:
@@ -45,7 +46,7 @@ def build(recipes, out, target, workers, sdk="iphoneos"):
             raise SystemExit(f"{len(files) - len(airs)} shaders failed")
         # Relative paths keep long input lists under the system argument limit.
         result = tmp / "shaders.metallib"
-        subprocess.run(["xcrun", "-sdk", sdk, "metallib", "-o", result.resolve(),
+        subprocess.run(["xcrun", "-sdk", xcrun, "metallib", "-o", result.resolve(),
                         *(f.name for f in airs)], cwd=tmp, check=True)
         os.replace(result, out)
         print(f"Built {out} with {len(airs)} shaders")
@@ -56,7 +57,7 @@ if __name__ == "__main__":
     p.add_argument("recipes", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--min-ios", default="18.0")
-    p.add_argument("--sdk", choices=["iphoneos", "iphonesimulator"], default="iphoneos")
+    p.add_argument("--sdk", choices=["iphoneos", "iphonesimulator", "maccatalyst"], default="iphoneos")
     p.add_argument("--jobs", default=6, type=int)
     args = p.parse_args()
     build(args.recipes, args.out, args.min_ios, args.jobs, args.sdk)

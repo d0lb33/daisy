@@ -745,7 +745,8 @@ static CGFloat daisy_slide(CGFloat y, CGFloat edge, CGFloat height) {
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [NSUserDefaults.standardUserDefaults registerDefaults:@{showKey:@YES,autoKey:@YES,opacityKey:@.84,hapticKey:@YES,restKey:@YES,spinKey:@YES}];
+    // A Mac has no touch screen, so the controls start hidden there.
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{showKey:@(!TARGET_OS_MACCATALYST),autoKey:@YES,opacityKey:@.84,hapticKey:@YES,restKey:@YES,spinKey:@YES}];
     _touchKeys = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"DaisyTouchInput"] isEqual:@"keyboard"];
     _menuEscape = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"DaisyMenuEscape"] boolValue];
     _pad = _touchKeys;

@@ -130,16 +130,16 @@ static NSURL *prepareWritableGameRoot(NSError **error) {
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
 
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
-    pe2_ios_handle_presses(presses, YES);
-    [super pressesBegan:presses withEvent:event];
+    presses = pe2_ios_handle_presses(presses, YES);
+    if (presses.count) [super pressesBegan:presses withEvent:event];
 }
 - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
-    pe2_ios_handle_presses(presses, NO);
-    [super pressesEnded:presses withEvent:event];
+    presses = pe2_ios_handle_presses(presses, NO);
+    if (presses.count) [super pressesEnded:presses withEvent:event];
 }
 - (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
-    pe2_ios_handle_presses(presses, NO);
-    [super pressesCancelled:presses withEvent:event];
+    presses = pe2_ios_handle_presses(presses, NO);
+    if (presses.count) [super pressesCancelled:presses withEvent:event];
 }
 @end
 

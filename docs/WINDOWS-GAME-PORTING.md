@@ -294,6 +294,7 @@ ipa="$work/$name-$number.ipa"
 | Fast simulator iteration | `--sdk iphonesimulator --build` | Simulator Release app only |
 | Unsigned device export | `--sdk iphoneos --ipa /new/path/Game.ipa` | Device Release app, verified archive, checksum and symbols |
 | Small IPA for repeated device installs | `--external-data --game-zip /new/path/Files.zip --ipa /new/path/Game.ipa` | IPA without game files, plus the zip it [imports once](IOS.md#keeping-game-files-out-of-the-app). Later builds omit `--game-zip` |
+| The same app on a Mac (PE32, new) | `--sdk maccatalyst --build --bundle-id <its own ID>` | [Mac Catalyst app](IOS.md#on-a-mac) in the sandbox, signed for this Mac only |
 | Both targets in one run | `--sdk both --build --ipa /new/path/Game.ipa` | Two Release apps and the device archive |
 
 For a **single SDK** the project lives directly in `$out`. For **both SDKs**, PE32 has independent projects at `$out/iphoneos` and `$out/iphonesimulator`. PE32+ has one project at `$out` with SDK-specific guest archives. Each product is at `<project directory>/Derived/Build/Products/Release-<sdk>/<name>.app`. The device and simulator use different Mach-O platforms even on the same ARM64 CPU. Build against the correct SDK. Relabeling device objects can conceal an ABI mismatch.

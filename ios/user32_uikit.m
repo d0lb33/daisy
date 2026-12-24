@@ -367,6 +367,17 @@ static bool hidToWin(UIKeyboardHIDUsage code, uint8_t *vk, uint8_t *scan) {
         case UIKeyboardHIDUsageKeyboardRightArrow: *vk = 0x27; *scan = 0xCD; return true;
         case UIKeyboardHIDUsageKeyboardDownArrow: *vk = 0x28; *scan = 0xD0; return true;
         case UIKeyboardHIDUsageKeyboardUpArrow: *vk = 0x26; *scan = 0xC8; return true;
+        case UIKeyboardHIDUsageKeyboardHyphen: *vk = 0xBD; *scan = 12; return true;
+        case UIKeyboardHIDUsageKeyboardEqualSign: *vk = 0xBB; *scan = 13; return true;
+        case UIKeyboardHIDUsageKeyboardOpenBracket: *vk = 0xDB; *scan = 26; return true;
+        case UIKeyboardHIDUsageKeyboardCloseBracket: *vk = 0xDD; *scan = 27; return true;
+        case UIKeyboardHIDUsageKeyboardSemicolon: *vk = 0xBA; *scan = 39; return true;
+        case UIKeyboardHIDUsageKeyboardQuote: *vk = 0xDE; *scan = 40; return true;
+        case UIKeyboardHIDUsageKeyboardGraveAccentAndTilde: *vk = 0xC0; *scan = 41; return true;
+        case UIKeyboardHIDUsageKeyboardBackslash: *vk = 0xDC; *scan = 43; return true;
+        case UIKeyboardHIDUsageKeyboardComma: *vk = 0xBC; *scan = 51; return true;
+        case UIKeyboardHIDUsageKeyboardPeriod: *vk = 0xBE; *scan = 52; return true;
+        case UIKeyboardHIDUsageKeyboardSlash: *vk = 0xBF; *scan = 53; return true;
         case UIKeyboardHIDUsageKeyboardLeftShift: case UIKeyboardHIDUsageKeyboardRightShift: *vk = 0x10; *scan = 42; return true;
         case UIKeyboardHIDUsageKeyboardLeftControl: case UIKeyboardHIDUsageKeyboardRightControl: *vk = 0x11; *scan = 29; return true;
         case UIKeyboardHIDUsageKeyboardLeftAlt: case UIKeyboardHIDUsageKeyboardRightAlt: *vk = 0x12; *scan = 56; return true;
@@ -405,11 +416,8 @@ void daisy_key(int vk, int down, int ch) {
     }
     uint32_t lp = 1;
     for (int code = UIKeyboardHIDUsageKeyboardA; vk && code <= UIKeyboardHIDUsageKeyboardRightAlt; code++) {
-        static const struct { uint8_t vk, scan; } marks[] = {{0xbd,12},{0xbb,13},{0xdb,26},{0xdd,27},{0xba,39},{0xde,40},{0xc0,41},{0xdc,43},{0xbc,51},{0xbe,52},{0xbf,53}};
         uint8_t key = 0, scan = 0;
-        if (code == UIKeyboardHIDUsageKeyboardA)
-            for (size_t i = 0; i < sizeof marks / sizeof *marks; i++) if (marks[i].vk == vk) { key = marks[i].vk; scan = marks[i].scan; }
-        if (!key && (!hidToWin(code, &key, &scan) || key != vk)) continue;
+        if (!hidToWin(code, &key, &scan) || key != vk) continue;
         lp = sendKey(key, scan, down);
         break;
     }
@@ -423,13 +431,16 @@ int daisy_tap(UIWindow *from, CGPoint point) {
     return [v isKindOfClass:DaisyGuestCanvas.class] ? [(DaisyGuestCanvas *)v tapAt:[v convertPoint:point fromView:from]] : 0;
 }
 
-void pe2_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down) {
+NSSet<UIPress *> *pe2_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down) {
     uint32_t target = g_active_hwnd;
+    NSMutableSet<UIPress *> *others = [presses mutableCopy];
     for (UIPress *p in presses) {
         UIKey *k = p.key;
         if (!k) continue;
         uint8_t vk = 0, scan = 0;
         if (!hidToWin(k.keyCode, &vk, &scan)) continue;
+        if (down && (k.modifierFlags & UIKeyModifierCommand)) continue;     // a shortcut of the system
+        [others removeObject:p];
         uint32_t lp = sendKey(vk, scan, down);
         if (target) {
             if (down && k.characters.length == 1) {
@@ -440,6 +451,7 @@ void pe2_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down) {
             }
         }
     }
+    return others;
 }
 
 /* ---- Message queue ---- */
