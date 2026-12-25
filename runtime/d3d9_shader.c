@@ -66,7 +66,7 @@ typedef struct {
     uint32_t defb[16]; uint8_t defb_set[16];
     int labels[2048];                  /* label number -> instruction index */
     uint32_t temps_used, outs_written, colors_written, texout_written, tex_used_ps1;
-    int writes_fog, writes_pts, writes_depth, uses_vpos, uses_vface, uses_rel_c, uses_a0, uses_aL, uses_p0;
+    int writes_fog, writes_pts, writes_depth, uses_vpos, uses_vface, uses_rel_c, uses_rel_v, uses_rel_o, uses_a0, uses_aL, uses_p0;
     int max_const;
     char err[256];
 } prog;
@@ -164,6 +164,7 @@ static void scan(prog *p) {
             if (dt == R_COLOROUT) p->colors_written |= 1u << dn;
             if (dt == R_DEPTHOUT) p->writes_depth = 1;
             if (dt == R_ADDR && !p->ps) p->uses_a0 = 1;
+            if (dt == R_OUTPUT && !p->ps && p->major >= 3 && in->dst.has_rel) p->uses_rel_o = 1;
             if (dt == R_PRED) p->uses_p0 = 1;
             if (dt == R_ADDR && p->ps && p->major < 2) p->tex_used_ps1 |= 1u << dn;
         }
@@ -171,6 +172,7 @@ static void scan(prog *p) {
             int st = regtype(in->src[s].tok), sn = in->src[s].tok & 0x7ff;
             if (st == R_CONST && sn > p->max_const) p->max_const = sn;
             if (st == R_CONST && in->src[s].has_rel) p->uses_rel_c = 1;
+            if (st == R_INPUT && in->src[s].has_rel && (p->major >= 3 || !p->ps)) p->uses_rel_v = 1;
             if (st == R_TEMP) p->temps_used |= 1u << (sn & 31);
             if (st == R_LOOP) p->uses_aL = 1;
             if (st == R_ADDR && !p->ps) p->uses_a0 = 1;
@@ -197,25 +199,23 @@ static void swz(char *o, uint32_t tok) {
     o[0] = '.'; for (int i = 0; i < 4; i++) o[1 + i] = SW[(s >> (2 * i)) & 3]; o[5] = 0;
 }
 
+/* the register a relative operand counts from: aL or a component of a0 */
+static const char *rel_index(const prog *p, const param *pr) {
+    static const char *const a0[4] = {"a0.x", "a0.y", "a0.z", "a0.w"};
+    return p->major < 2 ? a0[0] : regtype(pr->rel) == R_LOOP ? "aL" : a0[(pr->rel >> 16) & 3];
+}
 static void reg_name(gen *g, char *o, size_t cap, uint32_t tok, int is_dst, const param *pr) {
     prog *p = g->p; int t = regtype(tok), n = tok & 0x7ff;
     switch (t) {
     case R_TEMP: case R_TEMPF16: snprintf(o, cap, "r%d", n); break;
     case R_INPUT:
-        if (p->ps) {
-            if (p->major >= 3 && pr && pr->has_rel) { snprintf(o, cap, "vin_rel_unsupported"); break; }
-            snprintf(o, cap, "v%d", n);
-        } else snprintf(o, cap, "v%d", n);
+        if (p->uses_rel_v && pr && pr->has_rel) snprintf(o, cap, "va[clamp(%s + %d, 0, 15)]", rel_index(p, pr), n);
+        else snprintf(o, cap, "v%d", n);
         break;
     case R_CONST: case R_CONST2: case R_CONST3: case R_CONST4: {
         int base = n + (t == R_CONST2 ? 2048 : t == R_CONST3 ? 4096 : t == R_CONST4 ? 6144 : 0);
         if (pr && pr->has_rel) {
-            const char *idx = "a0.x";
-            if (p->major >= 2) {
-                int rt = regtype(pr->rel), comp = (pr->rel >> 16) & 3;
-                idx = rt == R_LOOP ? "aL" : comp == 0 ? "a0.x" : comp == 1 ? "a0.y" : comp == 2 ? "a0.z" : "a0.w";
-            }
-            snprintf(o, cap, "C[clamp(%s + %d, 0, 255)]", idx, base);
+            snprintf(o, cap, "C[clamp(%s + %d, 0, 255)]", rel_index(p, pr), base);
         } else if (base < 256 && p->defc_set[base]) snprintf(o, cap, "D%d", base);
         else snprintf(o, cap, "C[%d]", base);
         break;
@@ -223,7 +223,13 @@ static void reg_name(gen *g, char *o, size_t cap, uint32_t tok, int is_dst, cons
     case R_ADDR: snprintf(o, cap, p->ps ? "t%d" : "a0f", n); if (p->ps) {} break;
     case R_RASTOUT: snprintf(o, cap, n == 0 ? "oPos" : n == 1 ? "oFog" : "oPts"); break;
     case R_ATTROUT: snprintf(o, cap, "oD%d", n); break;
-    case R_OUTPUT: snprintf(o, cap, p->major >= 3 ? "o%d" : "oT%d", n); break;
+    case R_OUTPUT:
+        if (p->uses_rel_o) {
+            if (pr && pr->has_rel) snprintf(o, cap, "oa[clamp(%s + %d, 0, 15)]", rel_index(p, pr), n);
+            else snprintf(o, cap, "oa[%d]", n);
+            break;
+        }
+        snprintf(o, cap, p->major >= 3 ? "o%d" : "oT%d", n); break;
     case R_CONSTINT: if (p->defi_set[n]) snprintf(o, cap, "float4(DI%d)", n); else snprintf(o, cap, "float4(I[%d])", n); break;
     case R_COLOROUT: snprintf(o, cap, "oC%d", n); break;
     case R_DEPTHOUT: snprintf(o, cap, "oDepth"); break;
@@ -571,6 +577,15 @@ static int vs3_pos_reg(prog *p) {
     return -1;
 }
 
+/* v[aL + n]: a loop over the inputs. They are only read, so a copy will do. */
+static void input_array(sb *b, const prog *p, int ps) {
+    sbf(b, "    float4 va[16] = {");
+    for (int i = 0; i < 16; i++) {
+        if (ps ? p->pin[i].used : p->vin[i].used) sbf(b, "%sv%d", i ? ", " : "", i);
+        else sbf(b, "%sfloat4(0.0)", i ? ", " : "");
+    }
+    sbf(b, "};\n");
+}
 static void declare_temps(gen *g) {
     prog *p = g->p;
     sbf(g->b, "    float4 r0 = 0.0, r1 = 0.0, r2 = 0.0, r3 = 0.0, r4 = 0.0, r5 = 0.0, r6 = 0.0, r7 = 0.0;\n");
@@ -644,12 +659,15 @@ static char *gen_vs(prog *p, const shader_key *key, const vlink *pslink) {
         if (attr_slot_for(p->vin[i].usage, p->vin[i].index) >= 0) sbf(&b, "    float4 v%d = in.v%d;\n", i, i);
         else sbf(&b, "    float4 v%d = float4(0.0, 0.0, 0.0, 1.0);\n", i);
     }
+    if (p->uses_rel_v) input_array(&b, p, 0);
+    if (p->uses_rel_o) sbf(&b, "    float4 oa[16] = {};\n");
     if (p->major >= 3) { for (int i = 0; i < 16; i++) if (p->vout[i].used) sbf(&b, "    float4 o%d = 0.0;\n", i); }
     else {
         sbf(&b, "    float4 oPos = float4(0.0, 0.0, 0.0, 1.0); float oFog = 1.0; float oPts = 1.0; float4 oD0 = 0.0, oD1 = 0.0; (void)oPts;\n");
         for (int i = 0; i < 8; i++) sbf(&b, "    float4 oT%d = 0.0;\n", i);
     }
     emit_body(&g, 0, p->nins, 0);
+    if (p->uses_rel_o) for (int i = 0; i < 16; i++) if (p->vout[i].used) sbf(&b, "    o%d = oa[%d];\n", i, i);
     if (p->major >= 3) {
         int pr = vs3_pos_reg(p); sbf(&b, "    float4 oPos = %s%d;\n", pr >= 0 ? "o" : "float4(0.0,0.0,0.0,1.0) + 0.0*", pr >= 0 ? pr : 0);
         int fogr = -1; for (int i = 0; i < 16; i++) if (p->vout[i].used && p->vout[i].usage == 11) fogr = i;
@@ -702,7 +720,7 @@ static char *gen_ps(prog *p, const shader_key *key) {
     declare_temps(&g);
     sbf(&b, "    float4 vPos = float4(in.pos.xy, 0.0, 0.0); float4 vFace = float4(vFaceB ? 1.0 : -1.0); (void)vPos; (void)vFace;\n");
     sbf(&b, "    float tm[3] = {0.0, 0.0, 0.0}; (void)tm;\n");
-    if (p->major >= 3) { for (int i = 0; i < 16; i++) if (p->pin[i].used) sbf(&b, "    float4 v%d = in.v%d;\n", i, i); }
+    if (p->major >= 3) { for (int i = 0; i < 16; i++) if (p->pin[i].used) sbf(&b, "    float4 v%d = in.v%d;\n", i, i); if (p->uses_rel_v) input_array(&b, p, 1); }
     else {
         for (int i = 0; i < 2; i++) sbf(&b, "    float4 v%d = %s;\n", i, p->pin[i].used ? (i ? "saturate(in.v1)" : "saturate(in.v0)") : "float4(0.0)");
         for (int i = 0; i < 8; i++) {
