@@ -133,6 +133,8 @@ extern BOOL pe2_ios_wants_mouse_lock(void);
 /* A thumb on a stick near an edge plays the game: iOS takes a second swipe there for its own gestures. */
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
 
+/* Key presses go to the first responder. The launcher is it until the game starts (daisy_launch). */
+- (BOOL)canBecomeFirstResponder { return YES; }
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     presses = pe2_ios_handle_presses(presses, YES);
     if (presses.count) [super pressesBegan:presses withEvent:event];

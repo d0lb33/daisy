@@ -34,5 +34,11 @@ int main(void){
     assert(GetRawInputData(q)==40 && word(60)==4);
     reg[1]=1;reg[2]=0;memcpy(P(8),reg,12);assert(RegisterRawInputDevices(a)==1);
     mousePacket(99,1,2,0,0);assert(last.lparam==q[0]);
+    assert(!cursorHidden(0) && cursorHidden(-1));                    /* an arrow until the game says otherwise */
+    cursorShape=0; assert(!raw_enabled && cursorHidden(0)); cursorShape=0x30000+32512; assert(!cursorHidden(0));
+    cursorShape=0; raw_enabled=true;                                 /* hidden, with raw input */
+    assert(cursorStays(false,0) && !cursorStays(false,4));           /* put back every frame: the game reads the cursor */
+    assert(cursorStays(true,4));                                     /* clipped to one point */
+    raw_enabled=false; assert(!cursorStays(false,0)); cursorShape=0x30000+32512;
     puts("PASS: PE32 raw mouse target, signed deltas, button, size, header, insufficient buffer, stale handle and unregister.");
 }

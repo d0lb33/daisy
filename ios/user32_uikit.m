@@ -102,8 +102,8 @@ uint32_t pe2_wait_handles(uint32_t n, const uint32_t *handles, int all, uint32_t
 #include "CatalystMouse.inc"
 static bool pointerLocked(void) {
     pthread_mutex_lock(&g_qlock);
-    g_seen.hidden = g_cursor_show_count < 0;
-    bool locked = (raw_enabled && !cursorShape && g_seen.count>=4) || pointer_mode(&g_seen) == PointerLocked;
+    g_seen.hidden = cursorHidden(g_cursor_show_count);
+    bool locked = pointer_mode(&g_seen) == PointerLocked;
     pthread_mutex_unlock(&g_qlock);
     return locked;
 }
@@ -140,7 +140,7 @@ static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on
     return mouseLock && self.guestHandle==pointerWindow ? UIPointerStyle.hiddenPointerStyle : nil;
 }
 - (void)physicalMove:(CGPoint)p {
-    if (mouseIsLocked()) { _havePoint=NO; return; }
+    if (mouseIsLocked() || mouseHeld) { _havePoint=NO; return; }
     CGPoint last=_lastPoint;
     BOOL have=_havePoint;
     _lastPoint=p; _havePoint=YES;
@@ -589,7 +589,7 @@ static void turnPointer(uint32_t handle, double dx, double dy) {      // movemen
     fx -= x; fy -= y;
     mousePacket(handle,x,y,0,0);
     pthread_mutex_lock(&g_qlock);
-    int held = pointer_point(&g_seen) || (raw_enabled && !cursorShape);
+    bool held = cursorStays(pointer_point(&g_seen), g_seen.count);
     bool wasRecentering=g_seen.count>=4;
     pointer_moved(&g_seen, CACurrentMediaTime());
     if (wasRecentering && g_seen.count<4) requestMouseMode();

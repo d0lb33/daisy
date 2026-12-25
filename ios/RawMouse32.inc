@@ -6,6 +6,11 @@ static uint32_t raw_seq, raw_target, raw_flags;
 static bool raw_enabled;
 static uint32_t cursorShape=0x30000+32512;
 static uint32_t pointerWindow;
+/* ShowCursor(FALSE) and SetCursor(NULL) both take the pointer off the screen, with or without raw input. */
+static bool cursorHidden(int32_t shown) { return shown < 0 || !cursorShape; }
+/* Whether movement leaves the game's cursor where it is. A program can register raw input and still turn its view by how far
+   the cursor got from where it last put it (Source with m_rawinput 0), so one that keeps putting it back sees it move. */
+static bool cursorStays(bool point, int putBack) { return point || (raw_enabled && !cursorShape && putBack < 4); }
 static void requestMouseMode(void);
 static void mousePacket(uint32_t window,int dx,int dy,uint16_t buttons,int16_t wheel) {
     if (!dx && !dy && !buttons) return;

@@ -498,7 +498,13 @@ static const int modifierKeys[] = {0x11, 0x10, 0x12};
 }
 - (BOOL)resignFirstResponder {
     BOOL closed = [super resignFirstResponder];
-    if (closed) { [self letGo]; if (_changed) _changed(); }
+    if (closed) {
+        [self letGo]; if (_changed) _changed();
+        UIViewController *game = self.window.rootViewController;     // a keyboard with keys plays the game again
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self.isFirstResponder && !game.presentedViewController) [game becomeFirstResponder];
+        });
+    }
     return closed;
 }
 

@@ -697,6 +697,7 @@ void daisy_launch(UIViewController *host, NSURL *root, dispatch_block_t start) {
     __block UIWindow *window = nil;
     c.play = ^{
         [game makeKeyWindow];
+        [host becomeFirstResponder];                         // a keyboard now plays the game
         [UIView animateWithDuration:.25 animations:^{ window.alpha = 0; } completion:^(BOOL done) { (void)done; window.hidden = YES; window = nil; }];
         start();
     };
