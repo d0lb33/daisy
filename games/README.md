@@ -10,6 +10,14 @@ Build presets and test results for [Transplant](../README.md). Each entry identi
 | Portal 2 (32-bit, Source, Direct3D 9) | [portal-2.args](portal-2.args) | Plays on iPhone (A20 Pro) at 54 to 60 fps at 1024x768, in one session of under three minutes, with a modified copy. See [Portal 2](#portal-2) | A clean Steam copy is expected to stop at Single Player |
 | Left 4 Dead (32-bit, Source, Direct3D 9) | [left-4-dead.args](left-4-dead.args) | Plays on iPhone (A20 Pro) at 38 to 54 fps at 1024x768 after loading, in one session of two minutes, with a modified copy. The controller works. See [Left 4 Dead](#left-4-dead) | An unmodified Steam copy is untested and expected to stop before the menu. Pauses while shaders were made, up to 1.8 seconds, in the build that was measured |
 
+### On a Mac so far
+
+These have not run on an iPhone or iPad yet.
+
+| Game | Settings | On a Mac | Known limits |
+|---|---|---|---|
+| Dead Island (32-bit, Chrome Engine 5, Direct3D 9) | [dead-island.args](dead-island.args) | Plays in the Mac Catalyst build (M5 Max) at 1920x1080, mostly at its limit of 60 fps, in three sessions of 11 to 17 minutes, with a modified copy. See [Dead Island](#dead-island) | Drops to 35 to 43 fps for stretches. An unmodified Steam copy is untested |
+
 ## Build one
 
 Run these from the root of the repository. `work` is any new folder outside the game's.
@@ -20,7 +28,7 @@ py=/Applications/DAISY.app/Contents/Resources/py/arm64/bin/python3
   --sdk iphoneos --game-zip work/Game.zip --ipa work/Game.ipa
 ```
 
-The settings of L.A. Noire and Left 4 Dead check the Steam copy during the build, so have Steam open and signed in on the Mac.
+The settings of L.A. Noire, Left 4 Dead and Dead Island check the Steam copy during the build, so have Steam open and signed in on the Mac.
 
 Sign and install the IPA, then choose the zip when the app first opens. Later builds leave out `--game-zip`, and the app keeps the files it has.
 
@@ -69,6 +77,14 @@ On an iPhone Duo (A20 Pro) the game reaches its menu, loads a level and plays at
 **Controller:** `+exec 360controller.cfg` loads the game's own gamepad settings: the right stick looks, the triggers shoot and shove, and the buttons and D-pad work. `+joystick 1` alone gave only the left stick. The file clears the keyboard and mouse controls, so take the option out to play with those. It can be changed on the phone, under [launch options](../docs/IOS.md#launch-options). The other options are those of Portal 2.
 
 That build used a modified copy with its own Steam files and a launcher, which are not part of these settings. **[These settings](left-4-dead.args), for an unmodified Steam copy, are untested.** Without those files the game crashed before its menu, because Transplant's Steam support does not handle an older call that this game makes.
+
+### Dead Island
+
+On an M5 Max Mac, the Mac Catalyst build plays its videos, reaches the menu, loads a level and plays with keyboard and mouse. The last session averaged 58 fps over 11 minutes, with one stretch of about 25 seconds at 35 to 43. The graphics chip ran at a low speed during that stretch, for a reason not known yet. The game used up to 1.6 GB of memory. An iPhone or iPad, a controller, later chapters, saves and co-op are untested.
+
+**Before you build:** the game's videos are Windows Media files, so install ffmpeg on the Mac to have them ([why](../docs/IOS.md#windows-media-videos)). The game also needs Microsoft's Visual C++ files, which the [Transplant app](../docs/WINDOWS-GAME-PORTING.md#use-the-transplant-app-instead) finds and adds. Its first build takes 4,257 shaders out of the game's files, which adds about a minute that once. The first time a level loads, the game can stop for about four seconds. An object can also appear a moment late.
+
+That build used a modified copy with its own Steam library, which is not part of these settings. **[These settings](dead-island.args), for an unmodified Steam copy, are untested.** The rest of the DLL list is the one that ran.
 
 ## Add or update a game
 
