@@ -74,6 +74,8 @@ static const fmtinfo FMTS[] = {
 };
 static const fmtinfo *fmt_of(uint32_t f) { for (size_t i = 0; i < sizeof FMTS / sizeof *FMTS; i++) if (FMTS[i].d3d == f) return &FMTS[i]; return 0; }
 
+#include "d3d9_rect_clear.inc"
+
 /* ---------------- objects ---------------- */
 static const char *RES_M[] = {"QueryInterface", "AddRef", "Release", "GetDevice", "SetPrivateData", "GetPrivateData",
                               "FreePrivateData", "SetPriority", "GetPriority", "PreLoad", "GetType"};
@@ -447,7 +449,7 @@ static void set_default_viewport(device *d) {
 static void make_backbuffer(device *d) {
     uint32_t w = d->pp[0], h = d->pp[1];
     if (!w || !h) { int cw, ch; pe2_window_size(d->hwnd, &cw, &ch); w = cw; h = ch; d->pp[0] = w; d->pp[1] = h; }
-    uint32_t f = d->pp[2] == 22 || d->pp[2] == 0 ? 21 : d->pp[2];
+    uint32_t f = d->pp[2] ? d->pp[2] : 22;
     res *bb = d->bb, *ds = d->ds_auto;
     d->bb = surf_create(d, w, h, f, 1);
     d->ds_auto = d->pp[9] ? surf_create(d, w, h, d->pp[10], 2) : 0;
@@ -665,13 +667,15 @@ static uint32_t present(device *d) {
 #endif
         d->t_wait += CACurrentMediaTime() - w0;
         if (dr) {
-            id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder];
             res *bt = d->bb->parent;
             uint32_t w = bt->w < dr.texture.width ? bt->w : (uint32_t)dr.texture.width, h = bt->h < dr.texture.height ? bt->h : (uint32_t)dr.texture.height;
             { static int said; if (!said++) fprintf(stderr, "d3d: present %ux%u format %lu -> drawable %lux%lu format %lu\n", bt->w, bt->h, (unsigned long)bt->tex.pixelFormat, (unsigned long)dr.texture.width, (unsigned long)dr.texture.height, (unsigned long)dr.texture.pixelFormat); }
-            [be copyFromTexture:bt->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
-                      toTexture:dr.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-            [be endEncoding];
+            if (!d9_show(d->cmd, bt->tex, dr.texture, w, h)) {
+                id<MTLBlitCommandEncoder> be = [d->cmd blitCommandEncoder];
+                [be copyFromTexture:bt->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                          toTexture:dr.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [be endEncoding];
+            }
 #if !TARGET_OS_SIMULATOR
             if (g_total_frames % 600 == 3 && getenv("PE2_LAYER_TRACE")) [dr addPresentedHandler:^(id<MTLDrawable> x) { fprintf(stderr, "d3d: drawable presented at %.3f (0 = never shown)\n", x.presentedTime); }];
 #endif
@@ -917,10 +921,10 @@ COM(IDirect3DDevice9, GetRenderTargetData, 3) {
     return 0; }
 }
 COM(IDirect3DDevice9, GetFrontBufferData, 3) { return D3D_OK; }
-#include "d3d9_rect_clear.inc"
 COM(IDirect3DDevice9, ColorFill, 4) {
     @autoreleasepool { DEV; res *s = R(a[1]); uint32_t c = a[3];
     if (!s || !s->parent) return D3DERR_INVALIDCALL;
+    if (no_alpha(s->fi)) c |= 0xff000000u;
     if (a[2]) {
         d9_box box; memcpy(&box,P(a[2]),sizeof box);
         box=d9_intersect(box,d9_clip_clear(s->w,s->h,NULL,NULL));
@@ -979,7 +983,7 @@ void begin_pass(device *d) {
         res *s = d->rt[i]; if (!s) continue;
         rp.colorAttachments[i].texture = s->parent->tex; rp.colorAttachments[i].level = s->level; rp.colorAttachments[i].slice = s->face;
         rp.colorAttachments[i].storeAction = MTLStoreActionStore;
-        if (d->clear_flags & 1) { rp.colorAttachments[i].loadAction = MTLLoadActionClear; rp.colorAttachments[i].clearColor = MTLClearColorMake(d->clear_color[0], d->clear_color[1], d->clear_color[2], d->clear_color[3]); }
+        if (d->clear_flags & 1) { rp.colorAttachments[i].loadAction = MTLLoadActionClear; rp.colorAttachments[i].clearColor = MTLClearColorMake(d->clear_color[0], d->clear_color[1], d->clear_color[2], no_alpha(s->fi) ? 1 : d->clear_color[3]); }
         else rp.colorAttachments[i].loadAction = MTLLoadActionLoad;
         s->parent->gpu_dirty = 1;
     }
@@ -1031,7 +1035,7 @@ COM(IDirect3DDevice9, Clear, 7) {
                 for (int i=0;i<4;++i) if (d->rt[i]) {
                     res *t=d->rt[i];
                     d9_box region=d9_intersect(box,d9_clip_clear(t->w,t->h,NULL,NULL));
-                    if (!d9_fill_box(d->cmd,t->parent->tex,t->face,t->level,&d->clearTile,region,c)) return D3DERR_INVALIDCALL;
+                    if (!d9_fill_box(d->cmd,t->parent->tex,t->face,t->level,&d->clearTile,region,no_alpha(t->fi)?c|0xff000000u:c)) return D3DERR_INVALIDCALL;
                     t->parent->gpu_dirty=1;
                 }
                 static int logged;
@@ -1040,6 +1044,27 @@ COM(IDirect3DDevice9, Clear, 7) {
             flags &= ~1u;
             if (!flags) return D3D_OK;
         }
+    }
+    /* Depth and stencil too are only cleared inside the viewport: several shadow maps may share one texture. */
+    res *ds=d->ds;
+    if ((flags&6) && rt) {
+        uint32_t n=a[1]?a[1]:1;
+        d9_box clip=d9_clip_clear(rt->w,rt->h,d->s.vp,d->s.rs[174]?d->s.scissor:NULL);
+        clip=d9_intersect(clip,d9_clip_clear(ds->w,ds->h,NULL,NULL));
+        int whole=0;
+        for (uint32_t j=0;j<n && !whole;++j) {
+            d9_box box=clip;
+            if (a[1]) {
+                d9_box rect; memcpy(&rect,(const uint8_t*)P(a[2])+sizeof rect*j,sizeof rect);
+                box=d9_intersect(clip,rect);
+            }
+            if (d9_empty(box)) continue;
+            if (!box.l && !box.t && box.r==ds->w && box.b==ds->h) { whole=1; break; }
+            enc_end(d); cmd_begin(d);
+            whole=!d9_fill_depth(d->cmd,ds->parent->tex,ds->face,ds->level,box,flags&2,f_of(a[5]),flags&4,a[6]);
+            ds->parent->gpu_dirty=1;
+        }
+        if (!whole) { flags&=~6u; if (!flags) return D3D_OK; }
     }
     enc_end(d);
     d->clear_flags |= flags & 7;

@@ -79,6 +79,9 @@ class DrawTest(unittest.TestCase):
     def test_volume_locks_and_pixel_counts(self):
         self.run_fixture("volume_query", ["d3d9_shader.c", "d3d9_ff.c", "com.c", "lowheap.c"])
 
+    def test_clears_and_alpha_stay_with_their_target(self):
+        self.run_fixture("targets", ["d3d9_draw.m", "d3d9_shader.c", "d3d9_ff.c", "com.c", "lowheap.c"])
+
     def test_released_resources_are_freed(self):
         self.run_fixture("release", ["d3d9_shader.c", "d3d9_ff.c", "com.c", "lowheap.c"])
 

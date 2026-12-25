@@ -16,6 +16,9 @@
 enum { CV_NONE, CV_565, CV_1555, CV_X1555, CV_4444, CV_888 };
 typedef struct { uint32_t d3d; MTLPixelFormat mtl; uint8_t bpp, block, cv, depth, stencil; MTLTextureSwizzleChannels sw; uint8_t has_sw; } fmtinfo;
 
+/* formats that have no alpha: Direct3D drops what is written there and reads 1. Their Metal textures do have it. */
+static inline int no_alpha(const fmtinfo *f) { return f && (f->d3d == 20 || f->d3d == 22 || f->d3d == 23 || f->d3d == 24); }
+
 enum { K_SURF = 1, K_TEX, K_CUBE, K_VOL, K_VB, K_IB, K_DECL, K_VS, K_PS, K_QUERY, K_SB, K_SWAP, K_VOLUME };
 typedef struct backing { uint8_t *mem; id<MTLBuffer> buf; uint32_t size; uint64_t last_use, retired; struct backing *next; } backing;
 typedef struct res res;

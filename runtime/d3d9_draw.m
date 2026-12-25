@@ -744,6 +744,7 @@ static uint32_t draw_one(device *d, uint32_t prim, uint32_t count, int indexed, 
     k.blend[0] = rs[27]; k.blend[1] = rs[19]; k.blend[2] = rs[20]; k.blend[3] = rs[171]; k.blend[4] = rs[206];
     k.blend[5] = rs[207]; k.blend[6] = rs[208]; k.blend[7] = rs[209];
     k.blend[8] = (rs[168] & 0xf) | (rs[190] & 0xf) << 4 | (rs[191] & 0xf) << 8 | (rs[192] & 0xf) << 12;
+    for (int i = 0; i < 4; i++) if (d->rt[i] && no_alpha(d->rt[i]->parent->fi)) k.blend[8] &= ~(8u << 4 * i);
     k.blend[9] = points;
     @autoreleasepool {
         begin_pass(d);
