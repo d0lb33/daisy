@@ -1,6 +1,7 @@
 """Compile a DAISY D3D9 recipe directory into a device, simulator or Mac Catalyst Metal library."""
 import argparse
 import concurrent.futures
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -8,6 +9,7 @@ import tempfile
 
 
 def build(recipes, out, target, workers, sdk="iphoneos"):
+    """The compiled shaders stay beside the library, in <name>-air, so the next build compiles only new ones."""
     triple = "air64-apple-ios" + target + {"iphonesimulator": "-simulator", "maccatalyst": "-macabi"}.get(sdk, "")
     xcrun = "macosx" if sdk == "maccatalyst" else sdk
     root = Path(__file__).resolve().parents[1]
@@ -15,6 +17,11 @@ def build(recipes, out, target, workers, sdk="iphoneos"):
     if not files:
         raise SystemExit("No D3D9 recipes found")
     out.parent.mkdir(parents=True, exist_ok=True)
+    sources = [Path(__file__)] + [root / f for f in ("tools/shtool.c", "runtime/d3d9_shader.c", "runtime/d3d9_shader.h", "runtime/d3d9_ff.c")]
+    metal = subprocess.run(["xcrun", "-sdk", xcrun, "metal", "--version"], capture_output=True, text=True).stdout
+    made_by = hashlib.sha256(b"".join(f.read_bytes() for f in sources) + (triple + metal).encode()).digest()
+    kept = out.parent / (out.stem + "-air")
+    kept.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         tmp = Path(tmp)
         tool = tmp / "shtool"
@@ -24,14 +31,18 @@ def build(recipes, out, target, workers, sdk="iphoneos"):
 
         def compile_one(recipe):
             name = recipe.stem
-            src, air = tmp / (name + ".metal"), tmp / (name + ".air")
+            air = kept / f"{name}-{hashlib.sha256(made_by + recipe.read_bytes()).hexdigest()[:20]}.air"
+            if air.exists():
+                return air
+            src, part = tmp / (name + ".metal"), tmp / (name + ".air")
             for cmd in ([tool, recipe, src, name],
                         ["xcrun", "-sdk", xcrun, "metal", "-target", triple,
-                         "-fno-fast-math", "-w", "-c", src, "-o", air]):
+                         "-fno-fast-math", "-w", "-c", src, "-o", part]):
                 result = subprocess.run(cmd, capture_output=True, text=True)
                 if result.returncode:
                     print(name, result.stderr[:500], flush=True)
                     return None
+            os.replace(part, air)
             return air
 
         print(f"Compiling {len(files)} D3D9 shaders for {sdk} {target}", flush=True)
@@ -49,7 +60,9 @@ def build(recipes, out, target, workers, sdk="iphoneos"):
         # Relative paths keep long input lists under the system argument limit.
         result = tmp / "shaders.metallib"
         subprocess.run(["xcrun", "-sdk", xcrun, "metallib", "-o", result.resolve(),
-                        *(f.name for f in airs)], cwd=tmp, check=True)
+                        *(f.name for f in airs)], cwd=kept, check=True)
+        for old in set(kept.glob("*.air")) - set(airs):
+            old.unlink()
         os.replace(result, out)
         print(f"Built {out} with {len(airs)} shaders")
 
@@ -60,6 +73,6 @@ if __name__ == "__main__":
     p.add_argument("out", type=Path)
     p.add_argument("--min-ios", default="18.0")
     p.add_argument("--sdk", choices=["iphoneos", "iphonesimulator", "maccatalyst"], default="iphoneos")
-    p.add_argument("--jobs", default=6, type=int)
+    p.add_argument("--jobs", default=max(2, min(12, (os.cpu_count() or 4) - 2)), type=int)
     args = p.parse_args()
     build(args.recipes, args.out, args.min_ios, args.jobs, args.sdk)

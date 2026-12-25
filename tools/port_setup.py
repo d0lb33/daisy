@@ -622,6 +622,8 @@ class Progress:
         elif text.startswith("Archived guest code"):
             self.stop.set()
             say("app", 0.82, {"blocks": "Compressing the game files", "plain": "Writing the game zip"}.get(self.zipping, "Building the app"))
+        elif m := re.match(r"(\d+)/(\d+) processed", text):
+            say("app", 0.82 + 0.06 * int(m[1]) / int(m[2]), f"Prepared {m[1]} of {m[2]} shaders")
         elif text.startswith("Generated Xcode project"):
             self.stop.set()
             say("app", 0.88, "Building the app")
@@ -668,6 +670,30 @@ def build(dest, target):
         raise
     finally:
         Status.now = None
+
+
+def game_shaders(dest, port, started=lambda p: None):
+    """The Direct3D 9 shaders in the game's own files go in the build, so nobody has to play first. Searched once, and
+    again when the game folder or the search changes. started: is given the search, so it can be stopped."""
+    if port["bits"] != 32:
+        return
+    tool, note = HERE / "tools" / "find_d3d9_shaders.py", dest / "shaders.json"
+    mark = [fingerprint(port["folder"]), hashlib.sha256(tool.read_bytes()).hexdigest()]
+    try:
+        if json.loads(note.read_text()) == mark:
+            return
+    except (OSError, ValueError):
+        pass
+    say("start", 0.01, "Looking for shaders in the game's files")
+    try:
+        search = subprocess.Popen([sys.executable, "-I", "-B", str(tool), port["folder"], str(dest / "shaders")], start_new_session=True)
+        started(search)
+        if search.wait():
+            print("The game's files could not be searched for shaders. The game makes what is missing as it runs", flush=True)
+        else:
+            note.write_text(json.dumps(mark))
+    finally:
+        started(None)
 
 
 def kept_shaders(dest, port):
@@ -739,10 +765,15 @@ def build_port(dest, target):
     command += [x for a in runtime for x in ("--runtime-dll", a)]
     command += [x for v in videos for x in ("--video", v)]
     name = app_name(port["title"])
+
+    def started(search):
+        nonlocal child
+        child = search
+    game_shaders(dest, port, started)
     shaders = kept_shaders(dest, port)
     if shaders:
         command += ["--shader-recipes", str(dest / "shaders")]
-        print(f"Shaders met on the Mac so far, ready in this app: {shaders}", flush=True)
+        print(f"Shaders from the game and from playing it on this Mac, ready in this app: {shaders}", flush=True)
     ipa = zipped = None
     make = False
     kind = port["game_files"]

@@ -29,6 +29,7 @@ A successful port should be reproducible from a clean checkout, a private game d
 | Launch, writable data and crash evidence | `ios/AppHost.m`, `ios/AppHost64.m`, `ios/seed_data.m`, `ios/Diagnostics.m` |
 | Asset overrides, profiles and adapters | `docs/IOS-MODS.md`, `runtime/ModFS.h`, `ios/Mods.m`, `ios/ModPackage.m`, `ios/ModsUI.m`, `tests/ios/test_mods.py` |
 | Launcher, slim apps, game zip, and playing from it | `tools/game_data.py`, `ios/Launcher.m`, `ios/game_import.m`, `ios/GameSource.m`, `ios/zip_stream.m`, `ios/zip_blocks.c`, `tools/pack_blocks.c`, `runtime/ZipFS.h` |
+| D3D9 shaders in a build | `tools/find_d3d9_shaders.py`, `tools/d3d9_recipes.c`, `tools/ios_shaderlib.py`, `tests/ios/test_d3d9_shaders.py` |
 | Unity and D3D11 shaders for iOS | `tools/unity_shaders.py`, `tools/build_dx11lib.py`, `tools/convert_learned_stages.py`, `pe2mac/dxbc.py` |
 | A launcher that starts the game | `runtime/process.inc`, `runtime/guest_launch.h`, `ios/GuestHost.h`, `ios/GuestLauncher.m`, `tests/ios/launcher.sh` |
 | Addresses a 64-bit game reserves | `w64/k32.c` (`VirtualAlloc`), `w64/vm_free.h`, `tools/unity_regions.py` |

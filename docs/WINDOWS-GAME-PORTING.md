@@ -346,7 +346,7 @@ Store data, profiles, generated files and DerivedData separately for each title.
 - **Export** saves one zip with the settings now and those the last build used, the build logs, the Mac app's own logs and crash reports, the hashes of the translated files and a summary. It has no game files, saves or Steam sign-in. It takes out your name, home folder, email and Steam IDs where it recognizes them, so read it before you share it. `tools/port_setup.py export <port folder> <new.zip>` does the same.
 - Removing a game takes it off the list. Its settings and builds stay, or go to the Trash if you choose that. The game folder, zips and IPAs are never touched.
 - The number of compile jobs depends on the memory that is free. `DAISY_JOBS` sets it by hand.
-- A 32-bit Direct3D 9 game records its shaders while you play it on the Mac. The next build, for the Mac or the iPhone, has them ready, so the phone does not stop to make them. They are kept in `shaders` in the port folder. Play the scenes you care about on the Mac, then build for the iPhone.
+- For a 32-bit Direct3D 9 game, the first build takes the shaders out of the game's files and puts them in the app ready to use. A game with thousands of them takes about a minute longer that once. The Mac app also records what a game loads while you play, for shaders the files do not show, and the next build has those too. They are kept in `shaders` in the port folder. [What it finds](IOS.md#bundling-direct3d-9-shaders-for-pe32-on-device-and-simulator).
 - 64-bit games build for iPhone and iPad only. The d3d8to9 bridge and Unity shaders still need the commands in this guide.
 
 **Steam** has three choices, for 32-bit games. They are `--steam none`, `account` and `game` of `tools/build_ios.py`.

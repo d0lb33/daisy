@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 import zipfile
@@ -421,6 +422,20 @@ class BuildTest(Case):
             self.assertEqual(sorted(f.name for f in (self.tmp / "shaders").iterdir()), ["ps_2.recipe", "vs_1.recipe"])
             self.assertEqual(port_setup.kept_shaders(self.tmp, {**port, "bits": 64}), 0)
 
+    def test_the_game_is_searched_for_shaders_once(self):
+        port = {"title": "My Game", "bits": 32, "folder": str(self.game)}
+        with mock.patch.object(port_setup.subprocess, "Popen") as run, mock.patch.object(port_setup, "say"):
+            run.return_value.wait.return_value = 1
+            port_setup.game_shaders(self.tmp, port)             # a failure does not end the build, and is tried again
+            run.return_value.wait.return_value = 0
+            for _ in range(2):
+                port_setup.game_shaders(self.tmp, port)
+            self.assertEqual(run.call_count, 2)
+            (self.game / "b.pak").write_bytes(b"2")
+            port_setup.game_shaders(self.tmp, port)
+            port_setup.game_shaders(self.tmp, {**port, "bits": 64})
+            self.assertEqual(run.call_count, 3)
+
     def test_ipa_numbers_go_up(self):
         dest = self.tmp / "title" / "work" / "app"
         (self.tmp / "title" / "ipas").mkdir(parents=True)
@@ -439,6 +454,9 @@ for line in ("loader-test.exe: 32-bit", "Compiling 1 lifted C files", "Archived 
 if os.environ.get("FAKE_FAILS"): sys.exit("error: The disk is full")
 open(sys.argv[sys.argv.index("--ipa") + 1], "w").close(); print("Built it")
 """
+FINDER = """import os, sys, time
+if os.environ.get("FAKE_SEARCH"): open(os.path.join(sys.argv[2] + ".pid"), "w").write(str(os.getpid())); time.sleep(60)
+"""
 BUILD = "import sys, pathlib; sys.path[:0] = [sys.argv[1]]; import port_setup; port_setup.HERE = pathlib.Path(sys.argv[2]); port_setup.build(sys.argv[3], 'iphone')"
 
 
@@ -451,6 +469,7 @@ class ProgressTest(Case):
         if not fake.exists():
             fake.mkdir(parents=True)
             (fake / "build_ios.py").write_text(BUILDER)
+            (fake / "find_d3d9_shaders.py").write_text(FINDER)
             (fake / "intake.py").write_text(f"import runpy, sys\nsys.path.insert(0, {str(ROOT / 'tools')!r})\n"
                                             f"runpy.run_path({str(ROOT / 'tools' / 'intake.py')!r}, run_name='__main__')\n")
             port_setup.save(self.tmp / "title" / "work" / "app", settings(self.game, files=[], game_files="none"))
@@ -493,6 +512,24 @@ class ProgressTest(Case):
         p.terminate()
         self.assertEqual(p.wait(timeout=20), 130)
         self.assertTrue(self.read()["stopped"])
+
+
+    def test_stop_ends_the_search_for_shaders(self):
+        p = self.start(FAKE_SEARCH="1")
+        note = self.dest / "shaders.pid"
+        for _ in range(300):
+            if note.exists() and note.read_text():
+                break
+            time.sleep(0.1)
+        p.terminate()
+        self.assertEqual(p.wait(timeout=20), 130)
+        for _ in range(50):
+            try:
+                os.kill(int(note.read_text()), 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        self.fail("the search is still running")
 
 
 @unittest.skipUnless(capstone, "needs capstone")

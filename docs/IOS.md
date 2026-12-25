@@ -299,7 +299,15 @@ PE32 uses bundled functions first, then attempts to compile missing programmable
 
 Making a pipeline takes tens of milliseconds, even when both functions are bundled, and a shader the library lacks takes as long again. PE32 makes both in the background and leaves out the draws that need it until it is ready, so an object can appear a moment late but the game does not stop. This applies only to depth-tested draws into targets drawn every frame; others wait. PE32 also appends each pipeline it makes to `pipelines.cache` in the app's data folder, and keeps recipes for shaders the library lacked in `learn/d3d9` there. The next launch prepares them on background threads (`d3d: N of M pipelines ready`). A full-screen effect met for the first time ever can still hitch once. Both survive app updates and can be deleted safely.
 
-The Mac app also keeps a recipe for every programmable shader the game loads, drawn or not. A build made by the Transplant app, or by `tools/port_setup.py`, puts them all in its library, so play on the Mac before you build for a phone. A phone keeps only those it had to compile. The tool names a recipe that does not compile and leaves it out.
+Most games ship their shaders as compiled Direct3D 9 bytecode, so they can be read without playing:
+
+```sh
+python3 tools/find_d3d9_shaders.py /path/to/game work/shaders
+```
+
+The tool only reads the game. It finds bytecode by its shape in any file: stored as it is, in a ZIP, or in a zlib stream inside an archive of the game's own. It writes the same recipes a Mac app records, for `--shader-recipes`. In one 11 GB game it found 4,257 shaders in 24 seconds, among them 468 of the 469 programmable ones that a Mac session had recorded. It does not find bytecode packed another way (LZMA or LZX, for example), shaders the game makes as it runs, fixed-function shaders, or variants that depend on what is drawn (`_v` in the name).
+
+The Mac app covers those. It keeps a recipe for every programmable shader the game loads, drawn or not. A build made by the Transplant app, or by `tools/port_setup.py`, puts both kinds in its library. A phone keeps only those it had to compile. `tools/ios_shaderlib.py` names a recipe that does not compile and leaves it out. It keeps what it compiled beside the library, in `<name>-air`, so the next build compiles only new ones.
 
 Every five seconds the log gives the frame rate, the number of frames over 50 ms, and what the worst frame spent its time on: shaders, pipelines, texture and buffer uploads, waits for the GPU and screen, encoding draws, or other (game code). It also gives the part of other spent in file reads and idle (waits, sleeps and locks) and in loops that wait on the clock, and how long the thread was running on a CPU. A frame that ran much less than it lasted, without idling, was kept off the CPU by other threads or was waiting for memory. While the app is in the background the program waits at its next frame, because iOS refuses GPU work there.
 
