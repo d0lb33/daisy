@@ -93,7 +93,16 @@ RUNTIME_SKIP = {
     "gui32.m", "gui32_font.m", "gui32_more.m", "gui32_wapi.m", "w32glue.m",
 }
 IOS32_SKIP = {"AppHost64.m"}
-W64_SKIP = {"seh.s", "steam64.m"}
+W64_SKIP = {"seh.s", "steam64.m", "a64glue.c"}
+JIT = os.environ.get("DAISY_JIT") == "1"        # experimental: run code the program makes while it runs (docs/JIT.md)
+
+
+def w64_files(jit):
+    """The w64/ files that get arm64 entry points."""
+    return [f for f in sorted(os.listdir(os.path.join(HERE, "w64")))
+            if f.endswith((".c", ".m")) and f not in W64_SKIP and (jit or not f.startswith("jit"))]
+
+
 # DLLs of a game folder that are not translated: the runtime has its own. Steam has no client on iOS, and
 # w64/steam_none.c answers for it.
 NATIVE64 = ("api-ms-", "ext-ms-", "ucrtbase", "msvcrt.", "dbghelp", "d3dcompiler", "xinput", "steamclient64.dll")
@@ -394,6 +403,8 @@ def write_info_plist(outdir, app_name, bundle_id, steam_appid, display_name=None
         "UTTypeConformsTo": ["public.zip-archive"],
         "UTTypeTagSpecification": {"public.filename-extension": ["daisymod"]},
     }]
+    if JIT:
+        plist["LSApplicationQueriesSchemes"] = ["stikdebug"]      # the launcher offers to turn JIT on if StikDebug is there
     if catalyst:
         del plist["LSRequiresIPhoneOS"]
     if menu_escape:
@@ -989,9 +1000,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
     _, ios_sdk_path = xcode_env("iphoneos")
     w64_dir = os.path.join(HERE, "w64")
     thk_jobs = []
-    for f in sorted(os.listdir(w64_dir)):
-        if not f.endswith((".c", ".m")) or f in W64_SKIP or f == "a64glue.c":
-            continue
+    for f in w64_files(JIT):
         stem, ext = os.path.splitext(f)
         thk_jobs.append((os.path.join(w64_dir, f), os.path.join(thk_dir, f"{stem}.a64{ext}"), ios_sdk_path, args.min_ios, dev_dir))
 
@@ -1076,7 +1085,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         outdir, app_name, bundle_id, args.min_ios, args.device_family, args.team_id,
         sources, resources, single_lib, rt_dir, ios_dir,
         extra_header_paths=[HERE, w64_dir],
-        preproc_defs=["DAISY_EXTERNAL_W64_IMAGES=1"],
+        preproc_defs=["DAISY_EXTERNAL_W64_IMAGES=1"] + ["DAISY_JIT=1"] * JIT,
         other_ldflags=([] if len(sdk_guest_libs) > 1 else [f"-Wl,-force_load,$(SRCROOT)/{os.path.relpath(single_lib, outdir)}"]),
         supported_platforms=supported,
         sdk_guest_libs=(sdk_guest_libs if len(sdk_guest_libs) > 1 else None),

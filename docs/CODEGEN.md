@@ -13,6 +13,9 @@ run-time side is `w64/codegen.c` (Windows programs) and `linux/lx_sys.c` (Linux 
 - A program is never refused for being hard to convert. What stays a named stop is what has no Mac counterpart
   (kernel anti-cheat drivers) or must not be bypassed (DRM and copy protection).
 
+On the `experimental/jit` branch a build made with `DAISY_JIT=1` runs such code instead: [docs/JIT.md](JIT.md). The rules here
+hold for every other build.
+
 ## Generators
 
 | generator | what the program gets |

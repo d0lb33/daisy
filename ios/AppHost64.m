@@ -166,6 +166,10 @@ static void *guest64ThreadMain(void *arg) {
             return NULL;
         }
 
+#ifdef DAISY_JIT
+        extern int w64_jit_prepare(void);
+        fprintf(stderr, "w64: jit: %s\n", w64_jit_prepare() ? "ready to compile code the program makes" : "off: code the program makes will be interpreted");
+#endif
         char mapErr[2048] = {0};
         if (w64_map_images(mapErr, sizeof mapErr) != 0) {
             const w64_mod *mainMod = app_mods[last];

@@ -78,6 +78,9 @@ static void alert(const char *what) {
    generator with an interpreter to fall back to). Stops the program otherwise. */
 int w64_codegen(uint64_t addr, uint64_t n, uint32_t prot, const char *call, uint64_t ret) {
     if (!(prot & 0xf0)) return 0;                                      /* PAGE_EXECUTE* only */
+#ifdef DAISY_JIT
+    return 0;                                                          /* w64/jit.c runs it */
+#endif
     if (addr && w64_mod_at(addr) && w64_mod_at(addr + (n ? n - 1 : 0)) == w64_mod_at(addr)) return 0;
     const w64_mod *m = w64_mod_at(ret);
     /* Modules are static for the life of the process. A probe loop can

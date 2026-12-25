@@ -18,6 +18,21 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <stdatomic.h>
 
+#ifdef DAISY_JIT
+extern int w64_jit_prepare(void), w64_jit_monitored(void);      // w64/jit_a64.c, w64/jit_mem.c
+/* StikDebug attaches to this process and lets it have executable memory. Its script is for the devices where the debugger must
+ * prepare that memory itself (docs/JIT.md). */
+static NSURL *jitURL(void) {
+    NSURLComponents *u = [NSURLComponents new];
+    u.scheme = @"stikdebug";
+    u.host = @"enable-jit";
+    u.queryItems = @[[NSURLQueryItem queryItemWithName:@"bundle-id" value:NSBundle.mainBundle.bundleIdentifier],
+                     [NSURLQueryItem queryItemWithName:@"pid" value:@(getpid()).stringValue]];
+    if (w64_jit_monitored()) u.queryItems = [u.queryItems arrayByAddingObject:[NSURLQueryItem queryItemWithName:@"script-name" value:@"universal.js"]];
+    return u.URL;
+}
+#endif
+
 static NSString *const streamKey = @"DaisyPlayFromZip";
 
 static NSURL *manifestURL(void) { return [NSBundle.mainBundle URLForResource:@"GameFiles" withExtension:@"plist"]; }
@@ -119,7 +134,7 @@ typedef NS_ENUM(NSInteger, State) { Checking, Working, Empty, Ready, Away };
     UIStackView *_column, *_buttons, *_zipRow;
     UILabel *_title, *_say, *_zipNote;
     UIProgressView *_bar;
-    UIButton *_main, *_second, *_mods, *_change;
+    UIButton *_main, *_second, *_mods, *_jit, *_change;
     UISwitch *_stream;
     UIColor *_field, *_ink;
     NSArray<NSLayoutConstraint *> *_wide, *_tall;
@@ -224,7 +239,8 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
     _main = [self button:@"Play" icon:@"play.fill" solid:YES action:@selector(mainPressed)];
     _second = [self button:@"Cancel" icon:nil solid:NO action:@selector(secondPressed)];
     _mods = [self button:@"Mods" icon:@"shippingbox" solid:NO action:@selector(manageMods)];
-    _buttons = [[UIStackView alloc] initWithArrangedSubviews:@[_main, _second, _mods, [UIView new]]];
+    _jit = [self button:@"Turn on JIT" icon:@"bolt" solid:NO action:@selector(turnOnJIT)];
+    _buttons = [[UIStackView alloc] initWithArrangedSubviews:@[_main, _second, _mods, _jit, [UIView new]]];
     _buttons.spacing = 10;
 
     UILabel *zipTitle = [self label:[UIFont preferredFontForTextStyle:UIFontTextStyleHeadline] alpha:1];
@@ -343,7 +359,7 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
     _main.hidden = busy;
     _main.enabled = state != Away;
     _second.hidden = state == Checking || state == Ready;
-    _mods.hidden = YES;
+    _mods.hidden = _jit.hidden = YES;
     _zipRow.hidden = !slim || busy;
     _change.hidden = !streamed;
     _stream.on = [NSUserDefaults.standardUserDefaults boolForKey:streamKey];
@@ -356,6 +372,9 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
         _say.text = !slim ? @"Ready to play." : streamed ? [NSString stringWithFormat:@"Ready to play from %@.", _source.place ?: @"the zip"] : @"Ready to play.";
         _zipNote.text = streamed ? [NSString stringWithFormat:@"%@ on %@. %@ stays inside it, so keep it there.", zip, place, sizeText(_files.streamedBytes)]
                                  : [NSString stringWithFormat:@"Off. The game is installed on %@ and uses %@.", thisDevice(), sizeText(_files.totalBytes)];
+#ifdef DAISY_JIT
+        _jit.hidden = w64_jit_prepare() || ![UIApplication.sharedApplication canOpenURL:jitURL()];
+#endif
 #ifdef DAISY_MODS
         NSError *e = nil;
         DaisyMods *mods = [[DaisyMods alloc] initWithRoot:_root];
@@ -404,6 +423,16 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
         [u getResourceValue:&when forKey:NSURLContentModificationDateKey error:nil];
         if (!newest || [when compare:newest] == NSOrderedDescending) { newest = when ?: NSDate.distantPast; _found = u; }
     }
+}
+/* The debugger may attach only after this app is in front again, so it looks until then. */
+- (void)turnOnJIT {
+#ifdef DAISY_JIT
+    [UIApplication.sharedApplication openURL:jitURL() options:@{} completionHandler:nil];
+    [_poll invalidate];
+    _poll = [NSTimer scheduledTimerWithTimeInterval:.5 repeats:YES block:^(NSTimer *t) {
+        if (!self.view.window) [t invalidate]; else if (w64_jit_prepare()) [self show:self->_state];
+    }];
+#endif
 }
 - (void)cameBack { if (_state == Empty && !self.presentedViewController) [self show:Empty]; else if (_state == Away) [self lookForDrive]; }
 

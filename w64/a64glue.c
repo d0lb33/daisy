@@ -53,6 +53,9 @@ static void a64_alert(const char *what) {
 const w64_mod *w64_mod_at(uint64_t a), *w64_mod_at_safe(uint64_t a);   /* w64/loader.c; the safe one checks every pointer first */
 
 typedef struct { const w64_mod *m; const a64_mod64 *code; const uint8_t *img; } a64_reg;
+#ifdef DAISY_JIT
+void w64_jit_module(const w64_mod *m);           /* w64/jit.c: a module is in memory */
+#endif
 extern const a64_reg app_a64[] __attribute__((weak));   /* tools/daisy64.py writes it into mods.c */
 __thread char *a64_va;
 
@@ -125,6 +128,9 @@ int w64_map_images(char *err, size_t errcap) {
             return -1;
         }
     }
+#endif
+#ifdef DAISY_JIT
+    for (const a64_reg *r = app_a64; r->m; r++) w64_jit_module(r->m);
 #endif
     return 0;
 }
@@ -272,6 +278,20 @@ static void quick(uint64_t a, const char *name) {
 /* whether a function of ours may do maths of its own; these only pass numbers on, and are called the most */
 static int maths(const char *name) { return strncmp(name, "w_KERNEL32_", 11) && strncmp(name, "w_ID3D11DeviceContext_", 22); }
 static inline int ended(uint64_t a) { return a == (uintptr_t)a64_end || a == (uintptr_t)w64_tramp_ret; }
+#ifdef DAISY_JIT
+/* w64/jit.c: code the program made or changed while it runs */
+int w64_jit_run(cpu_t *c), w64_changed(uint64_t a);
+int w64_jit_fault(cpu_t *c, uint64_t pc, const uint64_t *x);   /* a fault at pc: 1 if it is in code made there. The program's registers are in cpu_t then, and c->eip at its instruction */
+extern uint8_t w64_rewritten;
+int a64_has_block(uint64_t a) { return block_at(a) && !(w64_rewritten && w64_changed(a)); }
+uint64_t a64_block_end(uint64_t a) {             /* where the next block starts, or some way on */
+    const a64_reg *r = reg_at(a); if (!r) return a + 1;
+    uint64_t end = a + 512; uint32_t k = first_at(r, a + 1); return k < r->code->count && r->code->map[k].orig < end ? r->code->map[k].orig : end;
+}
+#define JIT_CHANGED(a) (w64_rewritten && w64_changed(a))
+#else
+#define JIT_CHANGED(a) 0
+#endif
 /* the block c->eip leads to, with the registers in cpu_t. 0: a function of ours, which has run; c->eip is its return address (or
    the end of a call from here, c->eip as it was) */
 static a64_blk a64_next(cpu_t *c) {
@@ -281,11 +301,14 @@ static a64_blk a64_next(cpu_t *c) {
         static __thread struct { uint64_t a; const a64_thunk *t; int maths; } seen[1024]; typeof(&seen[0]) e = &seen[((a >> 2) ^ (a >> 12)) & 1023];
         const a64_thunk *t = e->a == a ? e->t : 0;
         if (!t) {                                   /* (the quick TlsGetValue comes here for the real one) */
-            a64_blk f = a == g_tlsget ? 0 : a64_known(a); if (f) return a64_fpmode(a64_fpcr() | A64_AH), f;
-            f = block_at(a);
+            a64_blk f = a == g_tlsget || JIT_CHANGED(a) ? 0 : a64_known(a); if (f) return a64_fpmode(a64_fpcr() | A64_AH), f;
+            f = JIT_CHANGED(a) ? 0 : block_at(a);
             if (f && a - (uint64_t)(uintptr_t)a64_cbslots >= 8 * A64_CBN) a64_way_write(a64_way_of(a), a, f);
             if (f) return a64_fpmode(a64_fpcr() | A64_AH), f;
             if (ended(a)) return 0;
+#ifdef DAISY_JIT
+            if (w64_jit_run(c)) return 0;
+#endif
             if ((t = thunk_at(a))) { const char *nm = t->name ? t->name : ""; e->a = a; e->t = t; e->maths = maths(nm); quick(a, nm); }
         }
         if (t) {
@@ -515,10 +538,15 @@ static void on_stop(int s, siginfo_t *si, void *uc) {
 static void on_fault(int s, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_; uint64_t pc = uc->uc_mcontext->__ss.__pc;
     if (a64_entry_fault(si, uc)) return;   /* a jump to the program's code from ours (w64/a64entry.h) */
-    if (t_cpu && t_lv && in_lifted(pc)) {
+#ifdef DAISY_JIT
+    int made = t_cpu && t_lv && w64_jit_fault(t_cpu, pc, uc->uc_mcontext->__ss.__x);
+#else
+    enum { made = 0 };
+#endif
+    if (made || (t_cpu && t_lv && in_lifted(pc))) {
         /* ESR's WnR bit (ISS bit 6) says a write; Windows' first parameter is 0 for a read, 1 for a write */
         t_av[0] = (uc->uc_mcontext->__es.__esr >> 6) & 1; t_av[1] = (uint64_t)(uintptr_t)si->si_addr;
-        fault_state(t_cpu, uc);
+        if (!made) fault_state(t_cpu, uc);
         uc->uc_mcontext->__ss.__x[0] = (uint64_t)(uintptr_t)t_cpu; uc->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)a64_fault_av;
         return;
     }

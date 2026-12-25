@@ -212,6 +212,7 @@ class Lifter:
         # behind the integer store that publishes it, and the stack outside loops that wait for a thread; nostack leaves accesses addressed only by the stack pointer plain (and
         # push/pop/call/ret); none is the weak arm64 order of before (single-threaded programs, measuring the cost)
         self.order = os.environ.get('DAISY_A64_ORDER') or ORDER_DEFAULT
+        self.jit = bits == 64 and os.environ.get('DAISY_JIT') == '1'      # blocks notice that the program changed its code (docs/JIT.md)
         if self.order not in ORDER_POLICIES:
             raise SystemExit(f'DAISY_A64_ORDER={self.order}: one of {", ".join(ORDER_POLICIES)}')
         self.unaligned = os.environ.get('DAISY_A64_UNALIGNED', '1') != '0'
@@ -1999,7 +2000,8 @@ class Lifter:
         # each file declares only the blocks it names: one header declaring every block was re-read by every file
         # (ScummVM: 3.7 million blocks, a 256 MB header, 3 GB and most of the time per file, about 4 hours in all)
         with open(os.path.join(outdir, f'{prefix}.h'), 'w') as f:
-            f.write(gen + '#pragma once\n' + g64 + '#include "x86cpu.h"\n' + (KEEP_HELPERS if self.precise else ''))
+            f.write(gen + '#pragma once\n' + g64 + '#include "x86cpu.h"\n' + (KEEP_HELPERS if self.precise else '')
+                    + ('extern unsigned char w64_rewritten; int w64_changed(uint64_t);\n' if self.jit else ''))
         def decls(names): return ''.join(f'__attribute__((visibility("hidden"))) {self.PROTO.format(n)};\n' for n in sorted(names))
         named = re.compile(r'\b' + re.escape(prefix) + r'_B[0-9a-f]+\b')
         files = [os.path.join(outdir, f'{prefix}_{k:03d}.c') for k in range((len(order) + shard_blocks - 1) // shard_blocks)]
@@ -2255,6 +2257,7 @@ class Lifter:
             return load
         xload = '' if self.apart else held(parts)
         out = [self.HEAD.format(self.B(start)) + ' {', '    ' + self.LOAD + (' ' + xload if xload else '')]
+        if self.jit: out.append(f'    if (__builtin_expect(w64_rewritten, 0) && w64_changed({self.gaddr(start)})) {{ c->eip = {self.gaddr(start)}; MUSTTAIL return a64_leave(A64_ARGS); }}')
         if len(parts) > 1:
             late = self.unsynced(parts)
             self.inside = set(parts)

@@ -89,7 +89,12 @@ static int step(uint32_t want, ctx_t *c, disp_t *d, uint64_t *handler) {
     *handler = 0;
     while (RIP(c) == (uint64_t)w64_tramp_ret) { ctx_t t = **(ctx_t **)(RSP(c) + 0x28); *c = t; }
     d->pc = RIP(c); d->fe = lookup(d->pc, &d->base);
+#ifdef DAISY_JIT
+    int w64_jit_code(uint64_t a);                /* code the program made and gave no table for: its return address is on top */
+    if (!d->base && !w64_jit_code(d->pc)) return 0;
+#else
     if (!d->base) return 0;
+#endif
     if (!d->fe) { d->frame = RSP(c); RIP(c) = *(uint64_t *)RSP(c); RSP(c) += 8; return 1; }
     *handler = d->handler = vunwind(want, d->base, d->pc, d->fe, c, &d->data, &d->frame);
     return 1;

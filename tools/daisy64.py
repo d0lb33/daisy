@@ -16,6 +16,7 @@ if ARCH not in ('x86_64', 'arm64', 'universal'): raise SystemExit(f'daisy64: --a
 # managed code takes the ahead-of-time route (docs/MANAGED.md) instead.
 if '--jit' in sys.argv: raise SystemExit('daisy64: refused: this program needs a run-time code generator (its engine writes machine code while it runs), which DAISY does not ship')
 cache = os.environ.get('DAISY_MAC64_CACHE')
+JIT = os.environ.get('DAISY_JIT') == '1' and ARCH == 'arm64'   # experimental: run code the program makes while it runs (docs/JIT.md)
 if cache:
     if ARCH != 'arm64' or '--plugin' in sys.argv or opt('--post') or '--unity-aot' in sys.argv:
         sys.exit('DAISY_MAC64_CACHE supports plain native ARM64 Mac apps only')
@@ -257,6 +258,9 @@ if ARCH == 'arm64':
     for _x in ('seh.s',): os.remove(B + '/src/w64/' + _x)   # x86-64 assembly; w64/a64glue.c does its work
 else:
     os.remove(B + '/src/w64/a64glue.c')
+if not JIT:
+    for _x in os.listdir(B + '/src/w64'):
+        if _x.startswith('jit'): os.remove(B + '/src/w64/' + _x)
 skip |= {'steamclient64.dll', 'steamclient.dll'}   # Steam's client is the bridge (w64/steam64.m), never the game's copy
 _steam = 'steam_api64.dll' in {f.lower() for f in os.listdir(folder)}
 if _steam:   # the bridge's tables are made on this Mac from Valve's own download (tools/steam_sdk.py), never shipped
@@ -309,7 +313,7 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
     os.chdir(L); shutil.rmtree('obj', ignore_errors=True); os.makedirs('obj')
     srcs = sorted([f'src/{f}' for f in os.listdir('src') if f.endswith(('.c', '.m')) or (f.startswith('m') and f.endswith('.s'))] + [f'src/w64/{f}' for f in os.listdir('src/w64') if f.endswith(('.c', '.s', '.m'))])
     # an undeclared function stays an error (-Wno-everything let err(122) link to the C library's err(3), which exits)
-    cc = ['clang', '-arch', ARCH, '-O1', '-g', f'-fdebug-prefix-map={L}=.', f'-ffile-prefix-map={L}=.', '-Wno-everything', '-Werror=implicit-function-declaration', '-I', 'src', '-Wa,-Isrc', '-c']
+    cc = ['clang', '-arch', ARCH, '-O1', '-g', f'-fdebug-prefix-map={L}=.', f'-ffile-prefix-map={L}=.', '-Wno-everything', '-Werror=implicit-function-declaration', '-I', 'src', '-Wa,-Isrc'] + (['-DDAISY_JIT'] if JIT else []) + ['-c']
     if ARCH == 'arm64':
         # each runtime source becomes its arm64 entry points plus itself (tools/a64thunks.py); lifted code is compiled too
         def thunks(f):

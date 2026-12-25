@@ -34,12 +34,17 @@ W64(KERNEL32, Sleep, void, uint32_t ms) { w64_sleep_ms(ms); }
 int w64_codegen(uint64_t addr, uint64_t n, uint32_t prot, const char *call, uint64_t ret); uint64_t w64_guest_ret(uint64_t host_ret);   /* w64/codegen.c */
 /* making memory outside every library executable is run-time code: w64/codegen.c answers it (refused for a generator
    with an interpreter to fall back to, a stop by name for any other) */
+#ifdef DAISY_JIT
+void w64_jit_memory(uint64_t a, uint64_t n, uint32_t protection);   /* w64/jit.c */
+#else
+#define w64_jit_memory(a, n, x) ((void)0)
+#endif
 W64(KERNEL32, VirtualProtect, int, void *p, uint64_t n, uint32_t prot, uint32_t *old) { if (w64_codegen((uint64_t)p, n, prot, "VirtualProtect", w64_guest_ret((uint64_t)__builtin_return_address(0)))) return 0; uint64_t ps = (uint64_t)getpagesize(), a = (uint64_t)p & ~(ps - 1), e = ((uint64_t)p + n + ps - 1) & ~(ps - 1); int pr = prot == 1 ? 0 : prot == 2 ? PROT_READ : prot == 4 || prot == 8 ? PROT_READ | PROT_WRITE : prot == 0x40 || prot == 0x80 ? PROT_READ | PROT_WRITE | PROT_EXEC : PROT_READ | PROT_EXEC;
 #if defined(__aarch64__)
     pr &= ~PROT_EXEC; if (pr == 0 && prot != 1) pr = PROT_READ;
 #endif
     if (((uint64_t)p & ~4095ull) != a || (((uint64_t)p + n + 4095) & ~4095ull) != e) pr |= PROT_READ | PROT_WRITE;   /* widened past the Windows pages */
-    if (old) { const w64_mod *w64_mod_at(uint64_t); *old = w64_mod_at(a) && prot == 0x40 ? 0x20 : 4; } return !mprotect((void *)a, e - a, pr); }
+    if (old) { const w64_mod *w64_mod_at(uint64_t); *old = w64_mod_at(a) && prot == 0x40 ? 0x20 : 4; } if (mprotect((void *)a, e - a, pr)) return 0; w64_jit_memory((uint64_t)p & ~4095ull, ((uint64_t)p + n + 4095 & ~4095ull) - ((uint64_t)p & ~4095ull), prot); return 1; }
 static pthread_mutex_t g_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 W64(msvcrt, _lock, void, int n) { pthread_mutex_lock(&g_lock); }
 W64(msvcrt, _unlock, void, int n) { pthread_mutex_unlock(&g_lock); }

@@ -244,13 +244,29 @@ static int g_vacap, g_vatop /* one past the last in use: every search ends there
 #else
 #define PX PROT_EXEC
 #endif
-static int prot(uint32_t p) { switch (p & 0xff) { case 1: return PROT_NONE; case 2: return PROT_READ; case 4: case 8: return PROT_READ | PROT_WRITE; case 0x10: case 0x20: return PROT_READ | PX; case 0x40: case 0x80: return -1; default: return -1; } }   /* writable code (0x40/0x80) is refused: see VirtualAlloc */
+#ifdef DAISY_JIT
+#define PWX (PROT_READ | PROT_WRITE)   /* writable code: data to the Mac, run by w64/jit.c */
+#else
+#define PWX -1
+#endif
+static int prot(uint32_t p) { switch (p & 0xff) { case 1: return PROT_NONE; case 2: return PROT_READ; case 4: case 8: return PROT_READ | PROT_WRITE; case 0x10: case 0x20: return PROT_READ | PX; case 0x40: case 0x80: return PWX; default: return -1; } }   /* writable code (0x40/0x80) is refused: see VirtualAlloc */
 /* Windows pages are 4 KB; Apple silicon pages are 16 KB. hp_lo/hp_hi widen a range to whole host pages (equal on Intel). */
 static uint64_t hp_lo(uint64_t a) { uint64_t ps = (uint64_t)getpagesize(); return a & ~(ps - 1); }
 static uint64_t hp_hi(uint64_t a) { uint64_t ps = (uint64_t)getpagesize(); return (a + ps - 1) & ~(ps - 1); }
 int w64_has_luajit(void);
+#ifdef DAISY_JIT
+void w64_jit_memory(uint64_t a, uint64_t n, uint32_t protection);   /* w64/jit.c */
+#else
+#define w64_jit_memory(a, n, x) ((void)0)
+#endif
 int w64_codegen(uint64_t addr, uint64_t n, uint32_t prot, const char *call, uint64_t ret); uint64_t w64_guest_ret(uint64_t host_ret);   /* w64/codegen.c */
+static void *va_alloc(uint64_t a, uint64_t n, uint32_t t, uint32_t p, uint64_t ret);
 K(VirtualAlloc, void *, uint64_t a, uint64_t n, uint32_t t, uint32_t p) {
+    void *r = va_alloc(a, n, t, p, p & 0xf0 ? w64_guest_ret((uint64_t)__builtin_return_address(0)) : 0);
+    if (r && t & 0x1000) w64_jit_memory((uint64_t)r & ~4095ull, (((uint64_t)r & 4095) + n + 4095) & ~4095ull, p);
+    return r;
+}
+static void *va_alloc(uint64_t a, uint64_t n, uint32_t t, uint32_t p, uint64_t ret) {
     /* MEM_RESET (0x80000): the pages' contents are no longer needed, the range stays committed; MEM_RESET_UNDO
        (0x1000000): wanted again. Both answer the address, as on Windows (a NULL here read as out of memory). */
     if (t & 0x1080000) { if (!a || !n) { err(87); return 0; } uint64_t lo = hp_hi(a), hi = hp_lo(a + n); if ((t & 0x80000) && hi > lo) madvise((void *)lo, hi - lo, MADV_FREE); return (void *)a; }
@@ -260,7 +276,7 @@ K(VirtualAlloc, void *, uint64_t a, uint64_t n, uint32_t t, uint32_t p) {
     }
     /* writable code (a run-time code generator): w64/codegen.c names the library and its generator, and either refuses
        it (one with an interpreter to fall back to) or stops the program by name */
-    if ((p & 0xff) == 0x40 || (p & 0xff) == 0x80) { if (w64_codegen(a, n, p, "VirtualAlloc", w64_guest_ret((uint64_t)__builtin_return_address(0)))) { err(8); return 0; } }
+    if ((p & 0xff) == 0x40 || (p & 0xff) == 0x80) { if (w64_codegen(a, n, p, "VirtualAlloc", ret)) { err(8); return 0; } }
     int pr = prot(p); if (pr < 0) { static int once; if (!once++) fprintf(stderr, "w64: refused: this program asked for memory to write machine code into while it runs (a run-time code generator), which DAISY does not ship; it must use its built-in path\n"); err(5); return 0; }
     if (!n || n > 1ull << 46 || a > 1ull << 47) { err(87); return 0; }
     if (a && (t & 0x2000)) { n += a & 0xffff; a &= ~0xffffull; }   /* a reservation starts on the 64 KB allocation granularity, as on Windows */
@@ -293,7 +309,7 @@ int w64_va_at(uint64_t a, uint64_t *base, uint64_t *end) {
     for (int i = 0; i < g_vatop && !ok; i++) if (g_va[i].n && a >= g_va[i].a && a - g_va[i].a < g_va[i].n) { *base = g_va[i].a; *end = g_va[i].a + g_va[i].n; ok = 1; }
     pthread_mutex_unlock(&g_vam); return ok;
 }
-K(VirtualFree, int, uint64_t a, uint64_t n, uint32_t t) { if (getenv("W64_VA")) fprintf(stderr, "VF %llx+%llx t%x\n", a, n, t); int ok = 0; pthread_mutex_lock(&g_vam); for (int i = 0; i < g_vatop; i++) if (g_va[i].n && a >= g_va[i].a && a < g_va[i].a + g_va[i].n) { if (t & 0x8000) { munmap((void *)g_va[i].a, g_va[i].n); g_va[i].n = 0; } else if (!va_trim(&g_va[i], a, n)) { uint64_t end = g_va[i].a + g_va[i].n, s = a & ~4095ull, e; if (!n) { s = g_va[i].a; e = end; } else { if (n > end - a) break; e = (a + n + 4095) & ~4095ull; } s = hp_hi(s); e = hp_lo(e);   /* only whole host pages are dropped: a shared one still holds committed Windows pages */
+K(VirtualFree, int, uint64_t a, uint64_t n, uint32_t t) { if (getenv("W64_VA")) fprintf(stderr, "VF %llx+%llx t%x\n", a, n, t); int ok = 0; pthread_mutex_lock(&g_vam); for (int i = 0; i < g_vatop; i++) if (g_va[i].n && a >= g_va[i].a && a < g_va[i].a + g_va[i].n) { if (t & 0x8000) { w64_jit_memory(g_va[i].a, g_va[i].n, 0); munmap((void *)g_va[i].a, g_va[i].n); g_va[i].n = 0; } else if (!va_trim(&g_va[i], a, n)) { uint64_t end = g_va[i].a + g_va[i].n, s = a & ~4095ull, e; if (!n) { s = g_va[i].a; e = end; } else { if (n > end - a) break; e = (a + n + 4095) & ~4095ull; } s = hp_hi(s); e = hp_lo(e);   /* only whole host pages are dropped: a shared one still holds committed Windows pages */
             if (e > s && mmap((void *)s, e - s, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) break; } ok = 1; break; } while (g_vatop && !g_va[g_vatop - 1].n) g_vatop--; pthread_mutex_unlock(&g_vam); return ok; }
 K(DisableThreadLibraryCalls, int, void *h) { return 1; }
 const char *w64_pgetenv(const char *); char **w64_penv(void); void w64_penv_changed(void);

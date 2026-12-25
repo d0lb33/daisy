@@ -117,7 +117,7 @@ def thunks(out, state):
     thk, new = out / "w64_thk", out / "w64_thk.new"
     shutil.rmtree(new, ignore_errors=True)
     new.mkdir()
-    names = [f for f in sorted(os.listdir(HERE / "w64")) if f.endswith((".c", ".m")) and f not in build_ios.W64_SKIP and f != "a64glue.c"]
+    names = build_ios.w64_files(jit=(thk / "jit.a64.c").exists())
     jobs = [(str(HERE / "w64" / f), str(new / f"{Path(f).stem}.a64{Path(f).suffix}"), sdk, state["min_ios"], env.get("DEVELOPER_DIR")) for f in names]
     with ProcessPoolExecutor(max_workers=min(len(jobs), 8)) as ex:
         for src, _, rc, so, se in ex.map(build_ios._gen_thunk64, jobs):
