@@ -271,6 +271,10 @@ A 64-bit launcher, a 64-bit game with a launcher, and a .NET launcher are not su
 
 iOS does not let an app start a second process, and the runtime cannot be emptied for a second program. So the launcher has a copy of the runtime to itself, in `Frameworks/GuestLauncher.dylib`, and the game finds one that nothing has used. The two can have the same address. `ios/GuestHost.h` is where they meet, `runtime/process.inc` has the Windows side, and `tests/ios/launcher.sh catalyst` or a booted simulator's UDID plays it through with two small programs. On a Mac such an app has the entitlement `com.apple.security.cs.disable-library-validation`, because macOS otherwise refuses a library that is signed for that Mac only.
 
+### Libraries that a 32-bit game lacks
+
+A Windows installer often adds Microsoft's C++ libraries, which a copied game folder does not have. Pass each with `--runtime-dll /path/to/msvcp90.dll`. It is translated with the game and goes in the `Runtime` folder of the app, so the game folder and the zip stay as they are. The game's own copy wins when it has one. For `msvcr*.dll` the runtime has its own functions, and takes casts and C++ exceptions from `vcruntime140.dll`: add that one for a game that imports any `msvcr*.dll` it does not ship. `--auto` does so by itself when it finds DAISY's copy. `tools/ms_runtime.py` works out what a game lacks and opens Microsoft's installers. The Transplant app uses it.
+
 ### Bundling Direct3D 9 shaders for PE32 on device and simulator
 
 The iOS host can load a precompiled Metal library. If a Mac conversion has already recorded Direct3D 9 recipes, compile those recipes for the iOS SDK and include the resulting library in the Xcode project. The Metal toolchain must be installed in Xcode. Use the same minimum OS version for both steps.

@@ -10,7 +10,7 @@ CC = ['clang', '-target', 'x86_64-apple-macos13']
 CC_A64 = ['clang', '-target', 'arm64-apple-macos13']
 sys.path.insert(0, os.path.join(HERE, 'tools'))
 
-import functools, sign_masks
+import functools, sign_masks, struct
 
 
 @functools.lru_cache(maxsize=8)
@@ -95,11 +95,42 @@ def one(job):
     open(out + '.base', 'w').write(hex(base) + os.environ.get('DAISY_ORIGINAL_CODE_PTRS', ''))
     return r.stdout.strip()
 
+@functools.lru_cache(maxsize=None)
+def libraries_of(path, _changed):
+    found = []
+    try:
+        with open(path, "rb") as f:
+            b = f.read()
+        pe = struct.unpack_from("<I", b, 0x3C)[0]
+        count, optional = struct.unpack_from("<H", b, pe + 6)[0], struct.unpack_from("<H", b, pe + 20)[0]
+        if b[:2] != b"MZ" or struct.unpack_from("<H", b, pe + 4)[0] != 0x14C:
+            return ()
+        sections = [struct.unpack_from("<4I", b, pe + 24 + optional + 40 * i + 8) for i in range(count)]
+
+        def off(rva):
+            return next(rva - va + raw for size, va, held, raw in sections if va <= rva < va + max(size, held))
+        row = struct.unpack_from("<I", b, pe + 24 + 104)[0]
+        while row:
+            name = struct.unpack_from("<I", b, off(row) + 12)[0]
+            if not name:
+                break
+            at, row = off(name), row + 20
+            found.append(b[at:b.index(b"\0", at)].decode("latin1").lower())
+    except (OSError, ValueError, struct.error, StopIteration):
+        pass
+    return tuple(found)
+
+
+def imported_libraries(path):
+    """The libraries that a 32-bit module asks for when it starts. Reads only the import table: a whole PE with its relocations
+    takes seconds for a large module, and auto_modules asks again and again."""
+    return list(libraries_of(str(path), os.stat(path).st_mtime_ns))
+
+
 def auto_modules(gamedir, exe, near=None, beside=True):
     """The program's own libraries: those its modules import, and those named in a module's bytes (loaded by name while
     running). Returns (needed, optional): a library that is only named may fail to rewrite without stopping the build.
     beside: also those that only lie beside one of them, or fit a plug-in. A launcher next to a game would get all of it."""
-    sys.path.insert(0, HERE); from pe2mac.rewrite import PE
     import struct
     # .mfx = a Clickteam Fusion extension, a DLL by another name (tools/clickteam.py takes them out of the program)
     idx = lib_index(gamedir, near)
@@ -109,13 +140,7 @@ def auto_modules(gamedir, exe, near=None, beside=True):
         b = open(p, 'rb').read(4096)
         try: return b[:2] == b'MZ' and struct.unpack_from('<H', b, struct.unpack_from('<I', b, 0x3c)[0] + 4)[0] == 0x14c
         except struct.error: return False
-    def imports(p):
-        pe = PE(p); out = []; rva = pe.dirs[1][0]
-        while rva:
-            _, _, _, nm, _ = struct.unpack_from('<IIIII', pe.b, pe.off(rva)); rva += 20
-            if not nm: break
-            out.append(pe.b[pe.off(nm):].split(b'\0')[0].decode('latin1').lower())
-        return out
+    imports = imported_libraries
     need, opt, q = [], [], [exe.lower()]; seen = set(q) | {'steamclient.dll', 'steamclient64.dll'}   # Steam's client is the bridge (steam32.c), never the game's copy
     while q:
         k = q.pop(0); raw = open(idx[k], 'rb').read().lower()

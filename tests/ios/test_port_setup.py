@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import build as daisy_build  # noqa: E402
 import build_ios  # noqa: E402
 import game_data  # noqa: E402
+import ms_runtime  # noqa: E402
 import port_setup  # noqa: E402
 
 try:
@@ -155,6 +157,142 @@ class ScanTest(Case):
                 got = port_setup.preset_values(lines)
                 self.assertTrue(got.display_name)
                 self.assertEqual("--auto" in lines, got.auto)
+
+
+def cabinet(name, data):
+    """A cabinet with one file, not compressed."""
+    entry = struct.pack("<IIHHHH", len(data), 0, 0, 0, 0, 0x20) + name.encode() + b"\0"
+    blocks = [data[i:i + 32768] for i in range(0, len(data), 32768)]
+    files, first = 36 + 8, 36 + 8 + len(entry)
+    body = b"".join(struct.pack("<IHH", 0, len(b), len(b)) + b for b in blocks)
+    return (b"MSCF" + struct.pack("<IIIIIBBHHHHH", 0, first + len(body), 0, files, 0, 3, 1, 1, 1, 0, 1, 0)
+            + struct.pack("<IHH", first, len(blocks), 0) + entry + body)
+
+
+@unittest.skipUnless(capstone, "needs capstone")
+class RuntimeTest(Case):
+    """Microsoft's libraries that a game expects its installer to have put in Windows."""
+
+    def setUp(self):
+        super().setUp()
+        kit = self.tmp / "kit"
+        kit.mkdir()
+        tiny(kit / "vcruntime140.dll")
+        old = os.environ.get("DAISY_SYS32")
+        os.environ["DAISY_SYS32"] = str(kit)
+        self.addCleanup(lambda: os.environ.pop("DAISY_SYS32") if old is None else os.environ.update(DAISY_SYS32=old))
+        self.lib = self.tmp / "lib"
+        self.lib.mkdir()
+        tiny(self.lib / "msvcp90.dll", "msvcr90.dll")
+        tiny(self.lib / "msvcp100.dll")
+        self.port = settings(self.game, files=["a.dll"])
+        self.dest = self.tmp / "port"
+
+    def installer(self, name="Redist/vcredist_x86.exe", library="msvcp90.dll"):
+        """As from 2012 on: the cabinet stands behind a program, and its file has a longer name."""
+        path = self.game / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(LOADER32.read_bytes() + b"padding" + cabinet(f"nosxs_{library}", (self.lib / library).read_bytes()))
+        return path
+
+    def needs(self, found):
+        return {n["name"]: n["source"] for n in found["runtime"]["needs"]}
+
+    def test_c_runtime_comes_with_daisy(self):
+        tiny(self.game / "a.dll", "msvcr90.dll")
+        self.assertEqual(self.needs(port_setup.scan(self.game)), {"vcruntime140.dll": "DAISY"})
+
+    def test_a_game_with_its_own_needs_nothing(self):
+        tiny(self.game / "a.dll", "msvcr90.dll")
+        tiny(self.game / "msvcr90.dll")
+        self.assertEqual(self.needs(port_setup.scan(self.game)), {})
+        tiny(self.game / "a.dll", "kernel32.dll")
+        self.assertEqual(self.needs(port_setup.scan(self.game)), {})
+
+    def test_missing_and_absent(self):
+        for name, need in (("a.dll", "msvcp100.dll"), ("b.dll", "other.dll"), ("c.dll", "wldap32.dll")):
+            tiny(self.game / name, need)
+        found = port_setup.scan(self.game)["runtime"]
+        self.assertEqual([(n["name"], n["source"], n["asked_by"]) for n in found["needs"]], [("msvcp100.dll", "", ["a.dll"])])
+        self.assertIn("2010", found["needs"][0]["product"])
+        self.assertEqual([n["name"] for n in found["missing"]], ["other.dll"])
+        self.assertEqual(found["absent"], ["wldap32.dll"])
+
+    @unittest.skipUnless(ms_runtime.unpacker(), "needs 7zz")
+    def test_taken_out_of_the_games_own_installer(self):
+        tiny(self.game / "a.dll", "msvcp90.dll")
+        self.installer()
+        self.installer("Redist/vcredist_x64.exe", "msvcp100.dll")
+        before = self.snapshot()
+        found = self.needs(port_setup.scan(self.game))      # and what msvcp90.dll asks for in turn
+        self.assertEqual(found, {"msvcp90.dll": "Redist/vcredist_x86.exe", "vcruntime140.dll": "DAISY"})
+        dest = port_setup.save(self.dest, self.port)
+        paths, without = port_setup.runtime_files(dest, self.port)
+        self.assertEqual(([Path(p).name for p in paths], without), (["msvcp90.dll", "vcruntime140.dll"], []))
+        self.assertEqual(Path(paths[0]).read_bytes(), (self.lib / "msvcp90.dll").read_bytes())
+        self.assertEqual(self.snapshot(), before)
+
+    @unittest.skipUnless(ms_runtime.unpacker(), "needs 7zz")
+    def test_a_file_from_the_person(self):
+        tiny(self.game / "a.dll", "msvcp100.dll")
+        dest = port_setup.save(self.dest, self.port)
+        self.assertEqual(port_setup.runtime_files(dest, self.port), ([], ["msvcp100.dll"]))
+        wrong = self.installer("wrong.exe").rename(self.tmp / "wrong.exe")
+        with self.assertRaisesRegex(port_setup.Problem, "Visual C.. 2010"):
+            port_setup.provide(dest, wrong)
+        fake = self.tmp / "msvcp100.dll"        # the name alone does not make it one
+        shutil.copy(self.lib / "msvcp90.dll", fake)
+        with self.assertRaises(port_setup.Problem):
+            port_setup.provide(dest, fake)
+        self.assertEqual(port_setup.provide(dest, self.lib / "msvcp100.dll"), ["msvcp100.dll"])
+        self.assertEqual(self.needs(port_setup.scan(self.game, dest=dest)), {"msvcp100.dll": "msvcp100.dll"})
+        self.assertEqual(port_setup.runtime_files(dest, self.port)[1], [])
+        with self.assertRaisesRegex(port_setup.Problem, "Nothing is missing"):
+            port_setup.provide(dest, self.lib / "msvcp100.dll")
+
+    def test_added_modules_are_not_the_games(self):
+        tiny(self.game / "a.dll")
+        jobs, regs = build_ios.guest_modules(str(self.game), "/out", str(self.game / "loader-test.exe"), ["a.dll"], ("maccatalyst", ""), "18.0", "",
+                                             added=[str(self.lib / "msvcp90.dll"), str(self.game / "a.dll")])
+        self.assertEqual([r[3] for r in regs], ["loader-test.exe", "a.dll", "/msvcp90.dll"])
+        self.assertEqual(jobs[2][0], str(self.lib / "msvcp90.dll"))
+        out = self.tmp / "out"
+        out.mkdir()
+        self.assertEqual(build_ios.runtime_folder(str(out), [str(self.lib / "msvcp90.dll")], regs), [(str(out / "Runtime"), True)])
+        self.assertTrue((out / "Runtime" / "msvcp90.dll").is_file())
+        self.assertEqual(build_ios.runtime_folder(str(out), [], regs), [])
+        self.assertFalse((out / "Runtime").exists())
+
+
+class EndingTest(unittest.TestCase):
+    def ending(self, *lines, files=(), build=None, words=""):
+        return port_setup.reason(list(lines), settings("/x", files=list(files)), build or {}, words)
+
+    def test_reasons(self):
+        cast = "pe2: MSVCR90.dll!__RTDynamicCast is not implemented yet (returned 0, the program goes on)"
+        failed, fine = "x [DAISY iOS] Game exited (code 4294967295 at 0x2f21784).", "x [DAISY iOS] Game exited (code 0 at 0x1)."
+        got = self.ending(cast, failed, words="can't cast")
+        self.assertIn("C++ files", got["title"])
+        self.assertIn("Build it again", got["advice"])
+        self.assertEqual(got["said"], "can't cast")
+        self.assertNotIn("Build it again", self.ending(cast, failed, build={"added": ["vcruntime140.dll"]})["advice"])
+        self.assertIn("Foo from USER32.dll", self.ending("pe2: game called unimplemented USER32.dll!Foo")["detail"])
+        self.assertEqual(self.ending(cast, fine)["title"], "The game closed normally")
+        self.assertIn("crashed", self.ending("pe2: signal 11 pc=0x1 addr=0x0")["title"])
+        self.assertIn("missing", self.ending("pe2: cannot read /a/b/bink.dll")["title"])
+        self.assertIn("bink.dll", self.ending("pe2: cannot read /a/b/bink.dll")["detail"])
+        self.assertIn("does not say", self.ending("DAISY +10.0s running")["title"])
+
+    def test_code_that_was_not_translated(self):
+        for line in ("pe2: callback to 0x407a30 has no rewritten code",
+                     "pe2: indirect branch to 0x407a30, which has no lifted code (stack 1 2 3 4, eax 0 ecx 0)"):
+            self.assertIn("0x407a30", self.ending(line)["detail"])
+            self.assertNotIn("browser", self.ending(line)["advice"])
+            self.assertIn("web browser", self.ending(line, files=["libcef.dll"])["advice"])
+
+    def test_the_last_message_box(self):
+        got = self.ending("pe2: the game says: Engine | first", "pe2: the game says: Engine Error | No disc | drive", "x [DAISY iOS] G exited (code 1 at 0x1).")
+        self.assertEqual(got["said"], "No disc | drive")
 
 
 class SaveTest(Case):

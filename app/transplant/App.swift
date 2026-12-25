@@ -161,6 +161,7 @@ struct PortView: View {
                     }
                 }
             }
+            if let runtime = port.scan.runtime, !port.missing.isEmpty || !port.unsure.isEmpty || !port.added.isEmpty || !runtime.absent.isEmpty { LackingSection(port: port, absent: runtime.absent) }
             SteamSection(port: port)
             Section("Options") {
                 TextField(text: $port.settings.launch, prompt: Text("None")) {
@@ -188,6 +189,7 @@ struct PortView: View {
         .disabled(port.building || port.looking)
         .safeAreaInset(edge: .bottom, spacing: 0) { BuildBar(port: port) }
         .navigationTitle(port.settings.title)
+        .task { if port.scan.bits == 32, port.scan.runtime == nil, !port.building { await port.look() } }   // added before this was looked for
     }
 
     var kind: String {
@@ -239,6 +241,43 @@ struct FileRow: View {
         if on { return "" }
         let askers = launcher ? port.launcherAskers(file) : port.askers(file)
         return askers.isEmpty ? "" : "\(askers.prefix(3).formatted()) asks for this when it starts"
+    }
+}
+
+/// What the game counts on Windows to have.
+struct LackingSection: View {
+    var port: Port, absent: [String]
+    var body: some View {
+        Section {
+            ForEach(port.missing) { f in
+                HStack(alignment: .firstTextBaseline) {
+                    Label {
+                        Text("\(f.name) is missing")
+                        Text("\(f.askedBy.prefix(3).formatted()) needs it to start. "
+                             + (f.product.isEmpty ? "It is not in this folder, so the game may not be complete." : "It is part of \(f.product), a free download from Microsoft."))
+                            .font(.callout).foregroundStyle(.secondary)
+                    } icon: { Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange) }
+                    Spacer()
+                    if !f.product.isEmpty { Button("Add file…") { Task { await port.addMissing() } } }
+                }
+            }
+            ForEach(port.added) { f in
+                Label {
+                    Text(f.name)
+                    Text("\(f.product). " + (f.source == "DAISY" ? "Comes with DAISY." : "Taken from \(f.source).")).font(.callout).foregroundStyle(.secondary)
+                } icon: { Image(systemName: "checkmark.circle").foregroundStyle(.green) }
+            }
+            ForEach(port.unsure) { f in
+                Label("\(f.askedBy.prefix(3).formatted()) asks for \(f.name), which is not in this folder. The game may not need it.", systemImage: "info.circle").foregroundStyle(.secondary)
+            }
+            if !absent.isEmpty {
+                Label("Transplant does not have these parts of Windows yet: \(absent.formatted()). Many games run without them.", systemImage: "info.circle").foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Files the game lacks")
+        } footer: {
+            if !port.added.isEmpty { Text("Transplant puts the checked files in the app for you. Your game folder stays as it is.").foregroundStyle(.secondary) }
+        }
     }
 }
 
@@ -358,8 +397,19 @@ struct BuildBar: View {
 
     @ViewBuilder var status: some View {
         if !port.problem.isEmpty { Label(port.problem, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
+        if !port.missing.isEmpty, !port.building {
+            HStack {
+                Label("\(port.missing.map(\.name).formatted()) \(port.missing.count == 1 ? "is" : "are") missing. The game may not start", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                Spacer()
+                if port.missing.contains(where: { !$0.product.isEmpty }) { Button("Add file…") { Task { await port.addMissing() } } }
+            }
+        }
+        if let e = port.ending { EndingView(port: port, ending: e) }
         switch port.phase {
-        case .idle: EmptyView()
+        case .idle:
+            if port.target == "mac", port.macApp != nil {
+                HStack { Label(port.playing ? "The game is open" : "The Mac app from the last build", systemImage: "macwindow").foregroundStyle(.secondary); Spacer(); run }
+            }
         case .building:
             ProgressView(value: port.fraction) { Text(port.words).lineLimit(1) }
         case .failed(let why):
@@ -371,13 +421,38 @@ struct BuildBar: View {
                     if !f.steam.isEmpty { Text("Steam: \(f.steam)").font(.callout).foregroundStyle(.secondary) }
                     if f.zipBytes > 0 { Text("Game zip: \(f.zipBytes.formatted(.byteCount(style: .file))), from \(port.scan.bytes.formatted(.byteCount(style: .file))) of files").font(.callout).foregroundStyle(.secondary) }
                     if f.gameFiles == "none" { Text("When it opens, give it a zip you made before or the game's folder").font(.callout).foregroundStyle(.secondary) }
-                    if !f.added.isEmpty { Text("Added to a copy of the game: \(f.added.formatted())").font(.callout).foregroundStyle(.secondary) }
+                    if !f.added.isEmpty { Text("Microsoft files in the app: \(f.added.formatted())").font(.callout).foregroundStyle(.secondary) }
                 }
                 Spacer()
                 if !f.zip.isEmpty { Button("Show game zip") { NSWorkspace.shared.selectFile(f.zip, inFileViewerRootedAtPath: "") } }
                 if f.app.isEmpty { Button("Show IPA") { NSWorkspace.shared.selectFile(f.ipa, inFileViewerRootedAtPath: "") } }
-                else { Button("Open") { NSWorkspace.shared.open(URL(fileURLWithPath: f.app)) } }
+                else { run }
             }
         }
+    }
+
+    @ViewBuilder var run: some View {
+        if port.closed { Text("The game closed").foregroundStyle(.secondary) }
+        Button(port.closed ? "Find out why" : "Check last run") { Task { await port.findOut() } }.disabled(port.asking || port.playing)
+            .help("Reads the log of the last time the game ran here. macOS may ask whether Transplant can read it")
+        Button("Open") { Task { await port.open() } }.disabled(port.playing)
+    }
+}
+
+struct EndingView: View {
+    var port: Port, ending: Ending
+    var body: some View {
+        HStack(alignment: .top) {
+            Image(systemName: ending.advice.isEmpty ? "checkmark.circle" : "exclamationmark.bubble")
+            VStack(alignment: .leading, spacing: 4) {
+                Text(ending.title).bold()
+                Text(ending.detail)
+                if !ending.said.isEmpty { Text("The game said: “\(ending.said)”").lineLimit(4) }
+                if !ending.advice.isEmpty { Text(ending.advice + ".") }
+            }
+            .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            Button { port.ending = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).help("Close").accessibilityLabel("Close")
+        }
+        .padding(10).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
     }
 }

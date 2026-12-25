@@ -29,13 +29,23 @@ struct Scan: Codable {
         var steam: String, launch: String, touch: String, menuEscape: Bool, launcher: String?
         enum CodingKeys: String, CodingKey { case steam, launch, touch, menuEscape = "menu_escape", launcher }
     }
+    /// A library that the game needs and does not have.
+    struct Lacking: Codable, Hashable, Identifiable {
+        var name: String, product: String   // the Microsoft download it is part of, or ""
+        var askedBy: [String], source: String   // where Transplant takes it from, or "" when it is nowhere
+        var id: String { name }
+        enum CodingKeys: String, CodingKey { case name, product, askedBy = "asked_by", source }
+    }
+    struct Runtime: Codable { var needs: [Lacking], missing: [Lacking], absent: [String] }    // absent: parts of Windows
+
+    var runtime: Runtime?       // not in a scan.json from before it was looked for
     var folder: String, title: String, bits: Int, engine: String, bytes: Int64, count: Int, exe: String
     var programs: [Program], groups: [FileGroup], stop: String, notes: [String], preset: String
     var steam: Steam, suggested: Suggested, port: String
     var launcher: String?, launcherFiles: [GameFile]?   // what this scan looked at as the launcher, and its libraries
     enum CodingKeys: String, CodingKey {
         case folder, title, bits, engine, bytes, count, exe, programs, groups, stop, notes, preset, steam, suggested, port, launcher
-        case launcherFiles = "launcher_files"
+        case launcherFiles = "launcher_files", runtime
     }
 }
 
@@ -58,6 +68,9 @@ struct Finished: Codable {
     var zipBytes: Int64, gameFiles: String
     enum CodingKeys: String, CodingKey { case app, ipa, zip, steam, added, zipBytes = "zip_bytes", gameFiles = "game_files" }
 }
+
+/// How the Mac app's last run ended, from its log.
+struct Ending: Codable, Equatable { var title: String, detail: String, advice: String, said: String, when: String }
 
 struct Failure: LocalizedError { var errorDescription: String? }
 
@@ -213,6 +226,75 @@ enum Tool {
     }
     var total: Int { 1 + settings.files.count + (settings.steam == "game" ? 1 : 0) + (launcher.isEmpty ? 0 : 1 + (settings.launcherFiles ?? []).count) }
 
+    /// The program, launcher and files of the build, by lowercase name.
+    private var translated: Set<String> {
+        var names = settings.files + [(settings.exe as NSString).lastPathComponent]
+        if settings.steam == "game" { names.append("steam_api.dll") }
+        if !launcher.isEmpty { names += (settings.launcherFiles ?? []) + [(launcher as NSString).lastPathComponent] }
+        return Set(names.map { $0.lowercased() })
+    }
+    /// Those that a file which is on asks for, or another of these does.
+    private func wanted(_ all: [Scan.Lacking]) -> [Scan.Lacking] {
+        let on = translated.union((scan.runtime?.needs ?? []).map(\.name))
+        return all.filter { !on.isDisjoint(with: $0.askedBy) }
+    }
+    var added: [Scan.Lacking] { wanted(scan.runtime?.needs ?? []).filter { !$0.source.isEmpty } }
+    /// Microsoft's, and what the program itself asks for.
+    var missing: [Scan.Lacking] { wanted((scan.runtime?.needs ?? []).filter(\.source.isEmpty) + (scan.runtime?.missing ?? []).filter { $0.askedBy.contains(program) }) }
+    /// Asked for by a part of the game only. Many games ship without some.
+    var unsure: [Scan.Lacking] { wanted((scan.runtime?.missing ?? []).filter { !$0.askedBy.contains(program) }) }
+    private var program: String { (settings.exe as NSString).lastPathComponent.lowercased() }
+
+    /// Microsoft's installer, or the library itself, for one that is missing. Nothing goes in the game folder.
+    func addMissing() async {
+        let p = NSOpenPanel()
+        p.allowedContentTypes = ["exe", "msi", "cab", "dll"].compactMap { UTType(filenameExtension: $0) }
+        let products = Set(missing.map(\.product).filter { !$0.isEmpty }).sorted()
+        p.message = products.isEmpty ? "Choose \(missing.map(\.name).formatted())" : "Choose the installer of \(products.formatted()), or the file itself"
+        p.prompt = "Add"
+        guard p.runModal() == .OK, let url = p.url else { return }
+        await addMissing(from: url)
+    }
+    func addMissing(from url: URL) async {
+        saving?.cancel()
+        guard await save() else { return }
+        do { _ = try await Tool.run(["add", place.path, url.path]); await look() } catch { problem = error.localizedDescription }
+    }
+
+    /// The app that the last Mac build made.
+    var macApp: URL? {
+        let products = place.appending(path: "mac/Derived/Build/Products/Release-maccatalyst")
+        return (try? FileManager.default.contentsOfDirectory(at: products, includingPropertiesForKeys: nil))?.first { $0.pathExtension == "app" }
+    }
+    var playing = false     // the game that open() started
+    var closed = false      // it was, and has ended since
+    var ending: Ending?
+    var asking = false
+    private var watch: NSObjectProtocol?
+
+    func open() async {
+        guard let app = macApp else { return }
+        ending = nil; closed = false; problem = ""
+        do {
+            let game = try await NSWorkspace.shared.openApplication(at: app, configuration: .init())
+            let center = NSWorkspace.shared.notificationCenter, id = game.processIdentifier
+            if let watch { center.removeObserver(watch) }
+            playing = !game.isTerminated; closed = game.isTerminated
+            watch = center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                guard (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier == id else { return }
+                MainActor.assumeIsolated { self?.playing = false; self?.closed = true }
+            }
+        } catch { problem = "The game could not be opened: \(error.localizedDescription)" }
+    }
+
+    /// Reads the game's log. macOS can ask first, since that is another app's data, so this waits for the person's click.
+    func findOut() async {
+        asking = true
+        defer { asking = false }
+        do { ending = try JSONDecoder().decode(Ending.self, from: try await Tool.run(["why", place.path])); closed = false; problem = "" }
+        catch { problem = error.localizedDescription }
+    }
+
     private func saveSoon() {
         saving?.cancel()
         saving = Task { try? await Task.sleep(for: .milliseconds(400)); if !Task.isCancelled { _ = await save() } }
@@ -248,7 +330,7 @@ enum Tool {
         do {
             let game = program ?? settings.exe, first = (launcher ?? settings.launcher).flatMap { $0.isEmpty || $0 == game ? nil : $0 }
             let skipping = first != nil && (skip ?? (first == settings.launcher && settings.skipLauncher == true))
-            var asked = ["scan", settings.folder, "--exe", game]
+            var asked = ["scan", settings.folder, "--exe", game, "--port", place.path]
             if let first, !skipping { asked += ["--launcher", first] }
             var found = try JSONDecoder().decode(Scan.self, from: try await Tool.run(asked))
             found.port = place.path
@@ -278,7 +360,7 @@ enum Tool {
     func build() async {
         guard !building else { return }
         saving?.cancel()
-        phase = .building; fraction = 0; words = "Reading the game"; log = []; stopped = false
+        phase = .building; fraction = 0; words = "Reading the game"; log = []; stopped = false; ending = nil; closed = false
         guard await save() else { phase = .failed(problem); return }
         if stopped { phase = .idle; return }
         do {

@@ -61,6 +61,12 @@ import AppKit
             await shot("9-finished")
             print("phase \(port.phase)")
         }
+        if let file = env["SNAPSHOT_ADD"] {
+            print("missing: \(port.missing.map(\.name)), added: \(port.added.map(\.name))")
+            await port.addMissing(from: URL(fileURLWithPath: file))
+            print("after \(file): missing \(port.missing.map(\.name)), added \(port.added.map { $0.name + " from " + $0.source }) \(port.problem)"); await shot("9-added")
+        }
+        if env["SNAPSHOT_WHY"] != nil { await port.findOut(); print("ending: \(String(describing: port.ending)) \(port.problem)"); await shot("9-why") }
         if let zip = env["SNAPSHOT_EXPORT"] { print("exported: \(await port.export(to: URL(fileURLWithPath: zip))) \(port.problem)") }
         if env["SNAPSHOT_REMOVE"] != nil {
             let disk = FileManager.default, place = port.place.path

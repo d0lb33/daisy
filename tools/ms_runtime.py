@@ -1,0 +1,217 @@
+"""Microsoft libraries that a 32-bit Windows game expects its installer to have put in Windows: which ones a game lacks, and
+where they can come from. Nothing in the game folder is changed.
+
+A game's own files import msvcr90.dll, msvcp90.dll or mfc90.dll, and its folder has only the installer (vcredist_x86.exe).
+runtime/crt32.c answers for the C runtime, but C++ exceptions, casts between classes and the C++ library are Microsoft's own
+code. vcruntime140.dll, which comes with DAISY, has the first two for every version. The rest is taken out of the installer."""
+import gzip
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+
+import build as daisy_build
+import build_ios
+
+HERE = Path(__file__).resolve().parent.parent
+YEARS = {"70": "2002", "71": "2003", "80": "2005", "90": "2008", "100": "2010", "110": "2012", "120": "2013", "140": "2015-2022"}
+CXX = re.compile(r"^(?:msvc[mp]|mfcm?|atl|vcomp|vcruntime|concrt)(\d{2,3})(?:u|enu|chs|cht|deu|esn|esp|fra|ita|jpn|kor|rus|_\w+)?\.dll$")
+INSTALLER = re.compile(r"vc_?redist|vcredist|vc_red", re.I)
+WIDE = re.compile(r"x64|amd64|ia64|arm64", re.I)
+SHARED = "vcruntime140.dll"
+SOURCES = "sources.json"
+DIRECTX = re.compile(r"d3dx|xapofx|xaudio|xactengine|x3daudio|d3dcompiler|xinput")
+
+
+def product(name):
+    """The Microsoft download a library belongs to, or ''."""
+    m = CXX.match(name)
+    return f"Microsoft Visual C++ {YEARS[m[1]]} (x86)" if m and m[1] in YEARS else ""
+
+
+def kit():
+    """DAISY's folder with the newest of these libraries, which it also gives its own apps."""
+    return Path(os.environ.get("DAISY_SYS32") or "/Applications/DAISY.app/Contents/Resources/kit/sys32")
+
+
+def is_library(path, name):
+    """Whether path is a 32-bit DLL that calls itself name. Installers give these files other names."""
+    from pe2mac.rewrite import PE
+    try:
+        with open(path, "rb") as f:
+            if f.read(2) != b"MZ":
+                return False
+        pe = PE(str(path))
+        at = pe.off(pe.u32(pe.dirs[0][0] + 12))
+        return bytes(pe.b[at:at + 64]).split(b"\0")[0].decode("latin1").lower() == name
+    except (Exception, SystemExit):      # PE ends the program for a file that is not 32-bit
+        return False
+
+
+def unpacker():
+    return next((p for p in (shutil.which("7zz"), "/Applications/DAISY.app/Contents/Resources/bin/7zz",
+                             os.path.expanduser("~/Applications/DAISY.app/Contents/Resources/bin/7zz")) if p and os.path.isfile(p)), None)
+
+
+def cabinets(path, into):
+    """The cabinets inside a file, each as a file of its own. An installer from 2012 on keeps them behind its program."""
+    b, out, at = Path(path).read_bytes(), [], -1
+    while (at := b.find(b"MSCF\0\0\0\0", at + 1)) >= 0 and len(out) < 40:
+        size = struct.unpack_from("<I", b, at + 8)[0] if at + 12 <= len(b) else 0
+        if 64 < size <= len(b) - at:
+            out.append(into / f"{len(out)}.cab")
+            out[-1].write_bytes(b[at:at + size])
+            at += size - 1
+    return out
+
+
+def take_out(source, wanted, dest):
+    """Copy the wanted libraries out of source, one of Microsoft's installers, a cabinet or a DLL, to dest. Returns their names."""
+    wanted, dest, got, tool = set(wanted), Path(dest), [], unpacker()
+
+    def keep(path):
+        for name in sorted(wanted - set(got)):
+            if Path(path).name.lower().find(name[:-4]) >= 0 and is_library(path, name):
+                dest.mkdir(parents=True, exist_ok=True)
+                part = dest / (name + ".part")
+                shutil.copyfile(path, part)
+                os.replace(part, dest / name)
+                got.append(name)
+
+    def look(path, depth):
+        keep(path)
+        if depth > 3 or not tool or not wanted - set(got):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "in").mkdir()
+            (tmp / "cabs").mkdir()
+            subprocess.run([tool, "x", "-y", "-bd", f"-o{tmp / 'in'}", "--", str(path)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+            files = [p for p in sorted((tmp / "in").rglob("*")) if p.is_file() and not p.is_symlink()]
+            for p in files:
+                keep(p)
+            inner = [p for p in files if p.suffix.lower() in (".cab", ".msi", ".exe")]
+            if depth == 0 or not inner:
+                inner += cabinets(path, tmp / "cabs")
+            for p in inner:
+                if wanted - set(got) and p.stat().st_size < Path(path).stat().st_size + 1:
+                    look(p, depth + 1)
+    if Path(source).suffix.lower() == ".dll":
+        keep(source)
+    else:
+        look(source, 0)
+    return got
+
+
+def installers(folder):
+    """Microsoft's own installers of these libraries in a game folder, most of which have one."""
+    out = []
+    for root, dirs, names in os.walk(folder):
+        dirs.sort()
+        for n in sorted(names):
+            path = os.path.join(root, n)
+            if n.lower().endswith((".exe", ".msi")) and INSTALLER.search(n) and not WIDE.search(n) and os.path.getsize(path) < 100 << 20:
+                out.append(Path(path))
+    return out
+
+
+def answered():
+    """(names of libraries that the 32-bit runtime registers functions for, every word in its sources)."""
+    libraries, words = set(), set()
+    for path, _ in build_ios.host32(False):
+        text = Path(path).read_text("utf-8", "replace")
+        for more in re.findall(r'#include "([\w./]+\.inc)"', text):
+            more = Path(path).parent / more
+            text += more.read_text("utf-8", "replace") if more.is_file() else ""
+        text = text.lower()
+        words.update(re.findall(r"[a-z]\w+", text))
+        text = re.sub(r"/\*.*?\*/|//[^\n]*", " ", text, flags=re.S)      # not what a comment mentions
+        libraries.update(re.findall(r"^\s*\w+\((\w+)[,)]", text, re.M))
+        libraries.update(re.findall(r'"(\w+)(?:\.dll)?"', text))
+    return libraries, words
+
+
+def windows_libraries():
+    """Names of libraries that are part of Windows."""
+    with gzip.open(HERE / "tools" / "apiargs.json.gz", "rt") as f:
+        return {n.lower() for n in json.load(f)}
+
+
+def origins(folder):
+    """{library: where it came from} for a folder that libraries were taken out to."""
+    try:
+        return json.loads((Path(folder) / SOURCES).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def note_origin(folder, names, source):
+    if names:
+        (Path(folder) / SOURCES).write_text(json.dumps({**origins(folder), **dict.fromkeys(names, source)}, indent=1))
+
+
+def survey(files, own, sources=()):
+    """What the files of a game ask for that is neither theirs nor Transplant's.
+
+    files: paths of its translated files. own: names of every library in its folder. sources: folders with libraries that
+    were taken out of an installer. Returns (needs, missing, absent):
+    needs: libraries of Microsoft's to put in the app, each {name, product, asked_by, path, source}. The last two are '' for
+      one that is in none of the places.
+    missing: {name, asked_by} that should have been in the game folder.
+    absent: {name, asked_by} of libraries of Windows that Transplant has nothing of."""
+    names, asked = {Path(f).name.lower() for f in files}, {}
+
+    def read(path, who):
+        for dll in daisy_build.imported_libraries(path):
+            asked.setdefault(dll, []).append(who)
+    for f in files:
+        read(f, Path(f).name.lower())
+    needs, found, queue = [], set(), list(asked)
+    places = [*map(Path, sources), kit()]
+    while queue:
+        dll = queue.pop(0)
+        want = SHARED if daisy_build.crt_family(dll) and dll not in names else dll if CXX.match(dll) and dll not in own else ""
+        if dll == "msvcrt.dll" or want in found or want in own or not want:      # msvcrt is Windows's own, and Transplant's
+            continue
+        found.add(want)
+        place = next((p for p in places if (p / want).is_file()), None)
+        path = place and place / want
+        needs.append({"name": want, "product": product(want), "asked_by": asked[dll], "path": str(path or ""),
+                      "source": "" if not path else "DAISY" if place == kit() else origins(place).get(want, "added")})
+        if path:
+            before = set(asked)
+            read(path, want)
+            queue += [d for d in asked if d not in before]
+    taken = names | own | {n["name"] for n in needs}
+    (libraries, words), windows, missing, absent = answered(), windows_libraries(), [], []
+    for dll in sorted(d for d in asked if d not in taken and not daisy_build.crt_family(d) and not d.startswith(("api-ms-", "ext-ms-"))):
+        base = dll.rsplit(".", 1)[0]
+        if base in windows or DIRECTX.match(dll):       # any mention will do: better silent than wrong
+            if not {base, re.sub(r"_\d+$", "", base)} & words:
+                absent.append({"name": dll, "asked_by": asked[dll]})
+        elif base not in libraries:
+            missing.append({"name": dll, "asked_by": asked[dll]})
+    return needs, missing, absent
+
+
+def look(folder, files, own, given, dest):
+    """survey, with what the game's own installers have. given: a folder of libraries that the person added. dest: where those
+    from the installers go, and are found the next time."""
+    done = set()
+    while True:
+        found = survey(files, own, (given, dest))
+        lacking = {n["name"] for n in found[0] if not n["path"]} - done
+        if not lacking:
+            return found
+        done |= lacking       # one that is found can ask for another
+        for source in installers(folder):
+            got = take_out(source, lacking, dest)
+            note_origin(dest, got, source.relative_to(folder).as_posix())
+            lacking -= set(got)
+            if not lacking:
+                break

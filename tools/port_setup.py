@@ -4,6 +4,8 @@
   port_setup.py scan <game folder> [--exe <program>] [--launcher <program>]    one JSON object: programs, files to translate, Steam, advice
   port_setup.py save <port folder> < settings.json      port.json, modules.args and options.args
   port_setup.py build <port folder> --for mac|iphone    runs build_ios.py with those files
+  port_setup.py add <port folder> <file>                take a Microsoft library the game lacks out of its installer
+  port_setup.py why <port folder>                       what the Mac app's last run says about how the game ended
   port_setup.py export <port folder> <new.zip>          settings, logs and a summary, to send to someone who can help
 
 The game folder is only read. The .args files are the ones tools/build_ios.py takes, so a port can move between the app
@@ -25,6 +27,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -33,8 +36,10 @@ HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE / "tools"))
 import build as daisy_build  # noqa: E402
 import build_ios  # noqa: E402
+import ms_runtime  # noqa: E402
 
 PORT = "port.json"
+GIVEN = "added"       # in a port folder: libraries the person added. "runtime" has those from the game's own installers
 STEAM = ("none", "account", "game")
 STEAM_API = "steam_api.dll"
 GAME_FILES = ("blocks", "plain", "none", "inside")   # a compressed zip, a plain one, no new zip, or all in the app
@@ -139,8 +144,8 @@ def answered_by_transplant():
 def imported(path):
     """The libraries a module asks for when it starts."""
     try:
-        return set(daisy_build.os_imports([path]))
-    except (OSError, ValueError, struct.error, IndexError, KeyError):
+        return set(daisy_build.imported_libraries(path))
+    except OSError:
         return set()
 
 
@@ -242,7 +247,7 @@ def files32(folder, exe, listed, near=None):
     return groups, steam, "d3d8.dll" in asked
 
 
-def scan(folder, exe=None, launcher=""):
+def scan(folder, exe=None, launcher="", dest=None):
     folder = game_folder(folder)
     rows = programs(folder)
     if exe is None:
@@ -292,14 +297,21 @@ def scan(folder, exe=None, launcher=""):
     app_id = build_ios.detect_steam_appid(str(folder))
     if tested and tested.steam_appid.isdigit() and int(tested.steam_appid):
         app_id = int(tested.steam_appid)
+    needs = missing = absent = []
+    extra = launcher_files(folder, launcher, {f["path"] for g in groups for f in g["files"]} | {f["path"] for f in steam}) if launcher and bits == 32 else []
+    if bits == 32:
+        with tempfile.TemporaryDirectory() as tmp:       # a scan writes nothing. The build takes them out again to keep them
+            needs, missing, absent = lacking(folder, exe, [f["name"] for g in groups for f in g["files"]] + [f["name"] for f in steam if f["name"].lower() == STEAM_API],
+                                             launcher, [f["name"] for f in extra], Path(dest) if dest else None, Path(tmp))
     choice = "account" if tested and (tested.provision_steam or int(tested.steam_appid or 0)) else "none"
     args = tested.args.split(",") if tested and tested.args else SOURCE_ARGS if source and not tested else []
     return {
         "folder": str(folder), "title": name, "bits": bits, "engine": "Source engine" if source else "",
         "bytes": size, "count": count, "exe": exe, "programs": rows, "groups": groups,
         "stop": stop, "notes": notes, "preset": known[0] if known else "",
-        "launcher": launcher, "launcher_files": launcher_files(
-            folder, launcher, {f["path"] for g in groups for f in g["files"]} | {f["path"] for f in steam}) if launcher and bits == 32 else [],
+        "launcher": launcher, "launcher_files": extra,
+        "runtime": {"needs": [{k: v for k, v in n.items() if k != "path"} for n in needs],
+                    "missing": [{"product": "", "source": "", **n} for n in missing], "absent": [n["name"] for n in absent if n["name"] != "d3d8.dll"]},
         "steam": {"files": steam, "app_id": app_id or 0, "choices": steam_choices(bits, steam)},
         "suggested": {
             "steam": choice if bits == 32 else "none", "launch": shlex.join(args),
@@ -458,37 +470,48 @@ def say(stage, fraction, words):
     print(f"@P {stage} {fraction:.3f} {words}", flush=True)
 
 
-def runtime_libraries(port, launcher=False):
-    """Microsoft's C++ libraries that the files need and the game does not have. launcher: those of the launcher's files."""
-    exe, files = (port["launcher"], port.get("launcher_files", [])) if launcher else (port["exe"], port["files"])
-    index = daisy_build.lib_index(port["folder"], str((Path(port["folder"]) / exe).parent) if launcher_of(port) else None)
-    names = [os.path.basename(exe).lower(), *map(str.lower, files)]
-    asked = set().union(*(imported(index[n]) for n in names if n in index))
-    return sorted(d for d in asked if d in daisy_build.VC32 and d not in index)
+def lacking(folder, exe, files, launcher, launcher_files, dest, keep):
+    """What the files ask for that the game does not have (tools/ms_runtime.py): Microsoft's libraries to put in the app, those
+    that should be in the game folder, and parts of Windows that Transplant lacks. dest: the port, or None. keep: a folder for
+    what is taken out of the installers in the game folder."""
+    paths, own = [], set()
+    for program, names in ((exe, files), (launcher, launcher_files)) if launcher else ((exe, files),):
+        index = daisy_build.lib_index(str(folder), str((Path(folder) / program).parent) if launcher else None)
+        own |= set(index)
+        paths += [index[n] for n in dict.fromkeys([os.path.basename(program).lower(), *map(str.lower, names)]) if n in index]
+    return ms_runtime.look(Path(folder), paths, own, dest / GIVEN if dest else keep, keep)
 
 
-def with_runtime(dest, port):
-    """The folder to build from. A game that lacks Microsoft's C++ libraries gets them in a copy, never in its own folder."""
-    lacks = runtime_libraries(port) if port["bits"] == 32 else []
-    lacks = sorted({*lacks, *(runtime_libraries(port, True) if launcher_of(port) else [])})
-    if not lacks:
-        return port["folder"], []
-    os.environ.setdefault("DAISY_SYS32", "/Applications/DAISY.app/Contents/Resources/kit/sys32")
-    if not os.path.isdir(os.environ["DAISY_SYS32"]):
-        raise Problem(f"The game needs {', '.join(lacks)}, which comes with DAISY. Install the DAISY app first")
-    copy = dest / "Game"
-    if not copy.exists():
-        part = dest / "Game.part"
-        shutil.rmtree(part, ignore_errors=True)
-        subprocess.run(["cp", "-Rc", port["folder"], str(part)], check=True)
-        part.rename(copy)
-    daisy_build.lib_index.cache_clear()
-    daisy_build.add_vc32(str(copy))
-    daisy_build.lib_index.cache_clear()
-    index = daisy_build.lib_index(str(copy))
-    added = sorted(d for d in daisy_build.VC32 if d in index and d not in daisy_build.lib_index(port["folder"]))
-    print(f"Added to a copy of the game: {', '.join(added)}", flush=True)
-    return str(copy), added
+def runtime_files(dest, port):
+    """(Microsoft's libraries to put in the app, what the game goes without) for a build."""
+    if port["bits"] != 32:
+        return [], []
+    files = port["files"] + ([STEAM_API] if port["steam"] == "game" else [])
+    needs, missing, _ = lacking(port["folder"], port["exe"], files, launcher_of(port), port.get("launcher_files", []), dest, dest / "runtime")
+    for n in needs:
+        if n["path"]:
+            print(f"{n['name']} goes in the app, from {n['source']}. {', '.join(n['asked_by'][:3])} needs it", flush=True)
+    without = [n for n in needs if not n["path"]] + missing
+    for n in without:
+        print(f"Missing: {n['name']}, which {', '.join(n['asked_by'][:3])} needs" + (f". It is in {n['product']}" if n.get("product") else ""), flush=True)
+    return [n["path"] for n in needs if n["path"]], [n["name"] for n in without]
+
+
+def provide(dest, source):
+    """Take what the game lacks out of a file the person has: Microsoft's installer, a cabinet or the DLL itself."""
+    dest, source = Path(dest).expanduser().resolve(), Path(source).expanduser().resolve()
+    port = checked(json.loads((dest / PORT).read_text()))
+    if not source.is_file():
+        raise Problem(f"{source.name} cannot be read")
+    needs, _, _ = lacking(port["folder"], port["exe"], port["files"], launcher_of(port), port.get("launcher_files", []), dest, dest / "runtime")
+    wanted = {n["name"]: n["product"] for n in needs if not n["path"]}
+    if not wanted:
+        raise Problem("Nothing is missing any more")
+    got = ms_runtime.take_out(source, wanted, dest / GIVEN)
+    ms_runtime.note_origin(dest / GIVEN, got, source.name)
+    if not got:
+        raise Problem(f"{source.name} does not have {', '.join(wanted)} for 32-bit programs. Look for {' and '.join(sorted(set(wanted.values()) - {''}))}")
+    return got
 
 
 def fingerprint(folder):
@@ -610,19 +633,16 @@ def build(dest, target):
     except OSError:
         raise Problem("This game is already being built")
     say("start", 0.0, "Reading the game")
-    folder, added = with_runtime(dest, port)
+    folder = port["folder"]
+    runtime, without = runtime_files(dest, port)
+    added = [os.path.basename(a) for a in runtime]
     out = dest / target
     if (out / "data").is_symlink() and os.path.realpath(out / "data") != os.path.realpath(folder):
         (out / "data").unlink()   # the game folder moved, or a copy took its place
     modules = (dest / "modules.args").read_text().splitlines()
-    if port["bits"] == 32 and added:
-        have = {m.lower() for m in modules}
-        steam = [m for m in modules if m.lower() == STEAM_API]
-        modules = [m for m in modules if m not in steam] + [a for a in added if a not in have] + steam
     command = [sys.executable, "-I", "-B", "-u", str(HERE / "tools" / "build_ios.py"), folder, str(out), *modules,
                f"@{dest / 'options.args'}"]
-    extra = [a for a in added if launcher_of(port) and a not in map(str.lower, port.get("launcher_files", []))]
-    command += [x for a in extra for x in ("--launcher-dll", a)]
+    command += [x for a in runtime for x in ("--runtime-dll", a)]
     name = app_name(port["title"])
     ipa = zipped = None
     make = False
@@ -643,10 +663,10 @@ def build(dest, target):
     print(f"Compile jobs: {jobs}, for the memory that is free now", flush=True)
     mark = fingerprint(folder)
     tail = []
-    count = len(modules) + (1 + len(port.get("launcher_files", [])) + len(extra) if launcher_of(port) else 0)
+    count = len(modules) + len(added) + (1 + len(port.get("launcher_files", [])) + len(added) if launcher_of(port) else 0)
     progress = Progress(out, count, kind if make else "")
     record = {"for": target, "started": now(), "transplant": transplant_version(), "settings": port, "modules": modules,
-              "options": (dest / "options.args").read_text().splitlines(), "added": added, "jobs": jobs, "result": "stopped before the end"}
+              "options": (dest / "options.args").read_text().splitlines(), "added": added, "missing": without, "jobs": jobs, "result": "stopped before the end"}
     note = dest / f"built-{target}.json"      # what this build used. The settings may change after it
     note.write_text(json.dumps(record, indent=1, ensure_ascii=False))
     child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
@@ -689,6 +709,95 @@ def build(dest, target):
 
 def now():
     return time.strftime("%Y-%m-%d %H:%M:%S %z")
+
+
+# ---- after it has run ----------------------------------------------------------------------------------------------
+
+NO_CODE = re.compile(r"pe2: (?:callback to|indirect branch to) (0x[0-9a-f]+).*no (?:rewritten|lifted) code")
+LACKS = re.compile(r"pe2: (?:game called unimplemented (\S+)!(\S+)|(\S+)!(\S+) is not implemented yet)")
+SIGNAL = re.compile(r"pe2: signal (\d+) ")
+ENDED = re.compile(r"\] .* exited (?:normally|\(code (\d+) at)")
+SAYS = re.compile(r"pe2: the game says: (?:.*? \| )?(.+)")
+SEND = "Use Export and send the report to someone who can help with Transplant"
+
+
+def container(name):
+    return Path.home() / "Library/Containers" / f"local.daisy.{name}Mac" / "Data"
+
+
+def own_words(data, since):
+    """The last line of the newest log that the game itself wrote about a crash or an error in this run, or ''."""
+    found = []
+    for root, dirs, names in os.walk(data / "Library" / "Application Support"):
+        if len(Path(root).relative_to(data).parts) > 9:
+            dirs[:] = []
+        for n in names:
+            if re.search(r"crash|error|fatal", n, re.I) and n.lower().endswith((".log", ".txt")):
+                st = os.stat(os.path.join(root, n))
+                if st.st_mtime >= since and 0 < st.st_size < 1 << 20:
+                    found.append((st.st_mtime, os.path.join(root, n)))
+    lines = [t.strip() for t in Path(max(found)[1]).read_text("utf-8", "replace").splitlines() if t.strip()] if found else []
+    return lines[-1][:300] if lines else ""
+
+
+def reason(lines, port, build, words=""):
+    """What a log says about how the game ended: {title, detail, advice, said}. words: what the game wrote about it itself."""
+    boxes = [m[1].strip()[:300] for m in map(SAYS.search, lines) if m]
+    said = words or (boxes[-1] if boxes else "")
+    ended = next((m for m in map(ENDED.search, reversed(lines)) if m), None)
+    lacks = [(m[1] or m[3], m[2] or m[4]) for m in map(LACKS.search, lines) if m]
+    stopped = any("game called unimplemented" in t for t in lines)
+    advice = SEND
+
+    def answer(title, detail, advice=advice):
+        return {"title": title, "detail": detail, "advice": advice, "said": said}
+    missed = next((m for m in map(NO_CODE.search, lines) if m), None)
+    if missed:
+        browser = [f for f in port["files"] if group_of(f.lower()) == "browser"]
+        if browser:
+            advice = "Switch off In-game web browser and build again. A browser writes code while it runs, which Transplant cannot translate. If that changes nothing, export a report"
+        return answer("The game reached code that Transplant did not translate", f"It stopped at {missed[1]}.", advice)
+    for m in filter(None, (re.search(r"pe2: cannot read (.+)", t) for t in lines)):
+        return answer("A file of the game is missing", f"The app could not read {os.path.basename(m[1])}.",
+                      "Give the app the game's files again. If you changed the game folder, build again first")
+    failed = stopped or ended and ended[1] not in (None, "0")
+    if failed and lacks:
+        dll, function = lacks[-1]
+        cxx = daisy_build.crt_family(dll) or ms_runtime.CXX.match(dll.lower())
+        if cxx and not build.get("added"):
+            return answer("The game needs Microsoft's C++ files, which this build does not have", f"It asked for {function} from {dll}, then closed.",
+                          "Build it again. Transplant puts these files in the app now")
+        return answer("The game closed after it asked for something Transplant does not have", f"The last thing was {function} from {dll}. "
+                      + ("The game cannot go on without it." if stopped else "That may be why it closed."), advice)
+    crash = next((m for m in map(SIGNAL.search, reversed(lines)) if m), None)
+    if crash or any("unhandled exception" in t or "terminate() - an exception" in t for t in lines):
+        return answer("The game crashed", "The log has the place where it happened.")
+    if failed:
+        return answer("The game closed itself", f"It ended with code {ended[1]}, which usually means that something went wrong.")
+    if ended:
+        return answer("The game closed normally", "The log has no sign of a problem.", "")
+    return answer("The log does not say why", "The app was closed while the game was still running.", "If it froze or closed by itself, export a report")
+
+
+def why(dest):
+    """What the Mac app's last run says about how the game ended."""
+    dest = Path(dest).expanduser().resolve()
+    port = checked(json.loads((dest / PORT).read_text()))
+    name = app_name(port["title"])
+    data, note = container(name), dest / "built-mac.json"
+    log = data / "Documents/DAISY Logs/Current.log"
+    try:
+        lines, st = end_of(log).splitlines(), log.stat()
+        build = json.loads(note.read_text()) if note.is_file() else {}
+        words = own_words(data, st.st_birthtime)
+    except FileNotFoundError:
+        raise Problem("The Mac app has not run yet")
+    except OSError as e:
+        raise Problem(f"The game's log could not be read: {e.strerror}. Allow Transplant to read data from other apps if macOS asks")
+    out = reason(lines, port, build, words)
+    if note.is_file() and st.st_mtime < note.stat().st_mtime:
+        out.update(detail=out["detail"] + " This was before the last build.")
+    return {**out, "when": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))}
 
 
 # ---- exporting -----------------------------------------------------------------------------------------------------
@@ -783,7 +892,7 @@ def left_out(dest, port):
 def game_logs(name):
     """(name in the zip, path) of what the Mac app wrote while it ran, and a note for each place that could not be read."""
     found, notes = [], []
-    logs = Path.home() / "Library/Containers" / f"local.daisy.{name}Mac" / "Data/Documents/DAISY Logs"
+    logs = container(name) / "Documents/DAISY Logs"
     try:
         found += [(f"game/{p.name}", p) for p in sorted(logs.iterdir()) if p.suffix == ".log" and p.is_file()]
     except FileNotFoundError:
@@ -860,7 +969,12 @@ def export(dest, out, replace=False):
               f"  {'macOS:':20}{answer('sw_vers', '-productVersion')} ({answer('sw_vers', '-buildVersion')})",
               f"  {'Mac:':20}{answer('sysctl', '-n', 'machdep.cpu.brand_string')}, {int(memory or 0) >> 30} GB",
               f"  {'Xcode:':20}{answer('xcodebuild', '-version').replace(chr(10), ', ')}"]
-    summary = [port["title"], f"Exported {now()}", "", "Settings now", *describe(port), "", *(builds or ["Not built yet", ""]),
+    try:
+        last = why(dest)
+        ran = [f"The Mac app's last run, {last['when']}", f"  {last['title']}. {last['detail']}", *([f"  The game's own words: {last['said']}"] if last["said"] else []), ""]
+    except (Problem, OSError, ValueError):
+        ran = []
+    summary = [port["title"], f"Exported {now()}", "", "Settings now", *describe(port), "", *(builds or ["Not built yet", ""]), *ran,
                "Files that are not translated" if off else "Every file that was found is translated", *off, "", "This Mac", *system, "",
                *(["Not included", *(f"  {n}" for n in notes), ""] if notes else []),
                "An iPhone or iPad keeps its own log. In the Files app it is under On My iPhone, the game, DAISY Logs.",
@@ -889,6 +1003,7 @@ def main():
     s.add_argument("folder")
     s.add_argument("--exe")
     s.add_argument("--launcher", default="")
+    s.add_argument("--port", help="its port folder, for libraries that were added to it")
     s = sub.add_parser("save")
     s.add_argument("port")
     s = sub.add_parser("build")
@@ -898,15 +1013,24 @@ def main():
     s.add_argument("port")
     s.add_argument("zip")
     s.add_argument("--replace", action="store_true", help="write over an earlier export")
+    s = sub.add_parser("add")
+    s.add_argument("port")
+    s.add_argument("file")
+    s = sub.add_parser("why")
+    s.add_argument("port")
     args = p.parse_args()
     if args.cmd == "scan":
-        found = scan(args.folder, args.exe, args.launcher)
-        found["port"] = str(port_folder(found["folder"], found["title"]))
+        found = scan(args.folder, args.exe, args.launcher, args.port)
+        found["port"] = args.port or str(port_folder(found["folder"], found["title"]))
         print(json.dumps(found, ensure_ascii=False))
     elif args.cmd == "save":
         print(save(args.port, json.load(sys.stdin)))
     elif args.cmd == "export":
         print(export(args.port, args.zip, args.replace))
+    elif args.cmd == "add":
+        print(json.dumps(provide(args.port, args.file)))
+    elif args.cmd == "why":
+        print(json.dumps(why(args.port), ensure_ascii=False))
     else:
         build(args.port, args.target)
 
