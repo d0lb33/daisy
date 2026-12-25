@@ -4,7 +4,7 @@
 #ifdef DAISY_TOUCH_CONTROLLER
 extern int daisy_covered(void);
 #endif
-static BOOL mouseActive, mouseLock, mouseHidden, mouseHeld, mouseMoves, justWarped, gcLeft, gcRight;
+static BOOL mouseActive, mouseLock, mouseHidden, middleIsDown, mouseHeld, mouseMoves, justWarped, gcLeft, gcRight;
 static uint32_t focusWindow;
 static CFTimeInterval lastGameMotion;
 static unsigned mouseGeneration;
@@ -60,6 +60,32 @@ static void lockedButton(BOOL right,BOOL down) {
     updatePointer(pointerWindow,CGPointMake(g_cursor_x,g_cursor_y),
                   right?(down?WM_RBUTTONDOWN:WM_RBUTTONUP):(down?WM_LBUTTONDOWN:WM_LBUTTONUP));
 }
+static BOOL mouseReaches(void) {
+#ifdef DAISY_TOUCH_CONTROLLER
+    if (daisy_covered()) return NO;
+#endif
+    return mouseActive && pointerWindow;
+}
+/* AppKit, UIKit and GameController can all report the same press, so only a change counts. */
+static void middleButton(BOOL down) {
+    if (middleIsDown==down || (down && !mouseReaches())) return;
+    middleIsDown=down;
+    updatePointer(pointerWindow,CGPointMake(g_cursor_x,g_cursor_y),down?WM_MBUTTONDOWN:WM_MBUTTONUP);
+}
+/* Windows counts a wheel in notches, and a click of a slow wheel can arrive as a tenth of one: it is a whole one. */
+static void wheelClicked(double lines) {
+    if (lines && mouseReaches()) turnWheel(pointerWindow,(int)(lines>0?ceil(lines):floor(lines)));
+}
+/* A trackpad's movement is in points. 40 make a notch, and a movement that ends with none sent is one. */
+static void scrolled(double points,BOOL begins,BOOL ends) {
+    static double left,all; static BOOL sent;
+    if (begins) { left=all=0; sent=NO; }
+    left+=points; all+=points;
+    int n=(int)(left/40);
+    left-=n*40;
+    if (!n && ends && !sent && all) n=all>0?1:-1;
+    if (n) { sent=YES; if (mouseReaches()) turnWheel(pointerWindow,n); }
+}
 static void applyMouseMode(void) {
     BOOL next=mouseActive && pointerWindow && relativeMouse() && GCMouse.mice.count>0;
 #ifdef DAISY_TOUCH_CONTROLLER
@@ -96,11 +122,20 @@ static void gameMoved(double x,double y) {
    was made, also while the pointer is held. The first one after a warp has the warp's distance in it as well. */
 static void watchMac(void) {
     id (^seen)(id)=^id(id e) {
-        if (justWarped) justWarped=NO;
+        int type=[[e valueForKey:@"type"] intValue];
+        if (type==25 || type==26) {                                  /* another button down, up */
+            if ([[e valueForKey:@"buttonNumber"] intValue]==2) middleButton(type==25);
+        } else if (type==22) {                                       /* the wheel */
+            double y=[[e valueForKey:@"scrollingDeltaY"] doubleValue];
+            unsigned phase=[[e valueForKey:@"phase"] unsignedIntValue];
+            if (![[e valueForKey:@"hasPreciseScrollingDeltas"] boolValue]) wheelClicked(y);
+            else if (![[e valueForKey:@"momentumPhase"] unsignedIntValue]) scrolled(y,phase&1,phase&8);   /* not what follows after the fingers left */
+        } else if (justWarped) justWarped=NO;
         else gameMoved([[e valueForKey:@"deltaX"] doubleValue],[[e valueForKey:@"deltaY"] doubleValue]);
         return e;
     };
-    unsigned long long moves=1ull<<5|1ull<<6|1ull<<7|1ull<<27;       /* moved, or dragged with the left, right or another button */
+    unsigned long long moves=1ull<<5|1ull<<6|1ull<<7|1ull<<27|       /* moved, or dragged with the left, right or another button */
+                             1ull<<22|1ull<<25|1ull<<26;
     ((id (*)(id,SEL,unsigned long long,id))objc_msgSend)(NSClassFromString(@"NSEvent"),
         NSSelectorFromString(@"addLocalMonitorForEventsMatchingMask:handler:"),moves,seen);
 }
@@ -110,12 +145,16 @@ static void gameMouseFound(GCMouse *m) {
     GCMouseInput *in=m.mouseInput;
 #if !TARGET_OS_MACCATALYST
     in.mouseMovedHandler=^(GCMouseInput *sender,float x,float y){gameMoved(x,-y);};
+    in.middleButton.pressedChangedHandler=^(GCControllerButtonInput *button,float value,BOOL down){if(!down || mouseIsLocked()) middleButton(down);};
+    /* The first axis is the wheel up and down, less than 0 for up. */
+    in.scroll.valueChangedHandler=^(GCControllerDirectionPad *pad,float x,float y){if(mouseIsLocked()) wheelClicked(-x);};
 #endif
     in.leftButton.pressedChangedHandler=^(GCControllerButtonInput *button,float value,BOOL down){lockedButton(NO,down);};
     in.rightButton.pressedChangedHandler=^(GCControllerButtonInput *button,float value,BOOL down){lockedButton(YES,down);};
 }
 static void mouseFocus(BOOL active) {
     mouseActive=active;
+    if (!active) middleButton(NO);
     uint32_t next=active?pointerWindow:0;
     if (focusWindow!=next) {
         if(focusWindow){

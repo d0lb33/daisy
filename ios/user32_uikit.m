@@ -55,7 +55,8 @@ enum {
     WM_SETFONT = 48, WM_NCCREATE = 129, WM_NCDESTROY = 130,
     WM_KEYDOWN = 256, WM_KEYUP = 257, WM_CHAR = 258, WM_COMMAND = 273, WM_TIMER = 275,
     WM_MOUSEMOVE = 0x200, WM_LBUTTONDOWN = 0x201, WM_LBUTTONUP = 0x202,
-    WM_RBUTTONDOWN = 0x204, WM_RBUTTONUP = 0x205
+    WM_RBUTTONDOWN = 0x204, WM_RBUTTONUP = 0x205,
+    WM_MBUTTONDOWN = 0x207, WM_MBUTTONUP = 0x208, WM_MOUSEWHEEL = 0x20a
 };
 enum { windowBase = 0x10010, fontBase = 0x20000, desktopHwnd = 0x10000 };
 static const uint32_t childStyle = 0x40000000u, visibleStyle = 0x10000000u;
@@ -86,7 +87,7 @@ static uint32_t g_display_w = 1024, g_display_h = 768;
 static uint32_t g_active_hwnd;
 
 static int32_t g_cursor_x, g_cursor_y;
-static bool g_lbtn_down, g_lbtn_pressed, g_rbtn_down, g_rbtn_pressed;
+static bool g_lbtn_down, g_lbtn_pressed, g_rbtn_down, g_rbtn_pressed, g_mbtn_down;
 static int32_t g_cursor_show_count;
 static PointerSeen g_seen;            /* what the game's cursor calls ask for; under g_qlock */
 
@@ -103,6 +104,7 @@ static CADisplayLink *g_display_link;
 static void postMessage(GuestMessage msg);
 static void updatePointer(uint32_t handle, CGPoint point, uint32_t msg);
 static void turnPointer(uint32_t handle, double dx, double dy);
+static void turnWheel(uint32_t handle, int notches);
 uint32_t pe2_wait_handles(uint32_t n, const uint32_t *handles, int all, uint32_t ms);   /* k32_core.c */
 int pe2_child_wait(uint32_t n, const uint32_t *handles, uint32_t ms);   /* process.inc */
 extern volatile int pe2_over;   /* tstate.h */
@@ -126,7 +128,7 @@ static bool pointerLocked(void) {
 static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on it
 
 @implementation DaisyGuestCanvas {
-    FingerMouse _finger; BOOL _rightDown, _indirectDown;
+    FingerMouse _finger; BOOL _rightDown, _indirectDown, _middleDown;
     UITouch *_first;          // the finger that is the mouse
     BOOL _ticking, _havePoint;
     CGPoint _lastPoint;
@@ -140,6 +142,12 @@ static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on
         UIHoverGestureRecognizer *hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(handleHover:)];
         [self addGestureRecognizer:hover];
         [self addInteraction:[[UIPointerInteraction alloc] initWithDelegate:self]];
+#if !TARGET_OS_MACCATALYST
+        UIPanGestureRecognizer *wheel = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleWheel:)];
+        wheel.allowedScrollTypesMask = UIScrollTypeMaskAll;
+        wheel.allowedTouchTypes = @[];              // scrolling only, never a finger
+        [self addGestureRecognizer:wheel];
+#endif
     }
     return self;
 }
@@ -166,6 +174,14 @@ static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on
         });
     } else updatePointer(self.guestHandle,p,WM_MOUSEMOVE);
 }
+#if !TARGET_OS_MACCATALYST
+- (void)handleWheel:(UIPanGestureRecognizer *)rec {   // while the pointer is locked the wheel comes from GCMouse
+    if (mouseIsLocked()) return;
+    CGFloat y = [rec translationInView:self].y;
+    [rec setTranslation:CGPointZero inView:self];
+    scrolled(y, rec.state == UIGestureRecognizerStateBegan, rec.state == UIGestureRecognizerStateEnded);
+}
+#endif
 - (void)handleHover:(UIHoverGestureRecognizer *)rec {
     if (rec.state==UIGestureRecognizerStateBegan) _havePoint=NO;
     if (rec.state==UIGestureRecognizerStateBegan || rec.state==UIGestureRecognizerStateChanged)
@@ -211,6 +227,11 @@ static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on
         CGPoint p = [t locationInView:self];
         if (t.type == UITouchTypeIndirectPointer) {     // a real mouse is already there
             if (mouseIsLocked()) continue;
+            if ((event.buttonMask & UIEventButtonMaskForButtonNumber(3)) && !(event.buttonMask & (UIEventButtonMaskPrimary | UIEventButtonMaskSecondary))) {
+                _middleDown = YES;
+                middleButton(YES);
+                continue;
+            }
             if (relativeMouse()) p=CGPointMake(g_cursor_x,g_cursor_y);
             _indirectDown=YES;
             _rightDown = (event.buttonMask & UIEventButtonMaskSecondary) != 0;
@@ -231,6 +252,7 @@ static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     for (UITouch *t in touches) {
         if (t.type == UITouchTypeIndirectPointer) {
+            if (_middleDown) { _middleDown = NO; middleButton(NO); continue; }
             // A menu click can enter capture before UIKit sends the release.
             if (!_indirectDown) continue;
             _indirectDown=NO;
@@ -568,9 +590,10 @@ static bool validatePaint(uint32_t handle) {
     return false;
 }
 
+static uint32_t heldButtons(void) { return (g_lbtn_down ? 1u : 0u) | (g_rbtn_down ? 2u : 0u) | (g_mbtn_down ? 16u : 0u); }
 static void updatePointer(uint32_t handle, CGPoint point, uint32_t msg) {
     int32_t x = (int32_t)point.x, y = (int32_t)point.y;
-    uint16_t button = msg==WM_LBUTTONDOWN?1:msg==WM_LBUTTONUP?2:msg==WM_RBUTTONDOWN?4:msg==WM_RBUTTONUP?8:0;
+    uint16_t button = msg==WM_LBUTTONDOWN?1:msg==WM_LBUTTONUP?2:msg==WM_RBUTTONDOWN?4:msg==WM_RBUTTONUP?8:msg==WM_MBUTTONDOWN?16:msg==WM_MBUTTONUP?32:0;
     if (button) mousePacket(handle,0,0,button,0);
     pthread_mutex_lock(&g_qlock);
     pe2_mouse_dx += x - g_cursor_x;
@@ -581,11 +604,28 @@ static void updatePointer(uint32_t handle, CGPoint point, uint32_t msg) {
     if (msg == WM_LBUTTONUP)   { g_lbtn_down = false; pe2_mouse_btn[0] = 0; pe2_vk[1] = 0; }
     if (msg == WM_RBUTTONDOWN) { g_rbtn_down = g_rbtn_pressed = true; pe2_mouse_btn[1] = pe2_mouse_press[1] = 0x80; pe2_vk[2] = 0x80; }
     if (msg == WM_RBUTTONUP)   { g_rbtn_down = false; pe2_mouse_btn[1] = 0; pe2_vk[2] = 0; }
+    if (msg == WM_MBUTTONDOWN) { g_mbtn_down = true; pe2_mouse_btn[2] = pe2_mouse_press[2] = 0x80; pe2_vk[4] = 0x80; }
+    if (msg == WM_MBUTTONUP)   { g_mbtn_down = false; pe2_mouse_btn[2] = 0; pe2_vk[4] = 0; }
     bool suppressLegacy=raw_enabled && (raw_flags&0x30)==0x30;
-    uint32_t buttons = (g_lbtn_down ? 1u : 0u) | (g_rbtn_down ? 2u : 0u);
+    uint32_t buttons = heldButtons();
     pthread_mutex_unlock(&g_qlock);
     if (!suppressLegacy) postMessage((GuestMessage){
         .window = handle, .message = msg, .wparam = buttons,
+        .lparam = (uint16_t)x | ((uint32_t)(uint16_t)y << 16), .x = x, .y = y
+    });
+}
+
+static void turnWheel(uint32_t handle, int notches) {                 // up, away from the hand, is more than 0
+    int d = 120 * MAX(-20, MIN(20, notches));
+    mousePacket(handle, 0, 0, 0x400, (int16_t)d);
+    pthread_mutex_lock(&g_qlock);
+    pe2_mouse_dz += d;
+    int32_t x = g_cursor_x, y = g_cursor_y;
+    bool suppressLegacy = raw_enabled && (raw_flags & 0x30) == 0x30;
+    uint32_t buttons = heldButtons();
+    pthread_mutex_unlock(&g_qlock);
+    if (!suppressLegacy) postMessage((GuestMessage){
+        .window = handle, .message = WM_MOUSEWHEEL, .wparam = buttons | (uint32_t)(uint16_t)d << 16,
         .lparam = (uint16_t)x | ((uint32_t)(uint16_t)y << 16), .x = x, .y = y
     });
 }
