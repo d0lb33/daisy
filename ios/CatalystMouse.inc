@@ -4,7 +4,7 @@
 #ifdef DAISY_TOUCH_CONTROLLER
 extern int daisy_covered(void);
 #endif
-static BOOL mouseActive, mouseLock, mouseHidden, middleIsDown, mouseHeld, mouseMoves, justWarped, gcLeft, gcRight;
+static BOOL mouseActive, mouseLock, mouseHidden, mouseFreed, middleIsDown, mouseHeld, mouseMoves, justWarped, gcLeft, gcRight;
 static uint32_t focusWindow;
 static CFTimeInterval lastGameMotion;
 static unsigned mouseGeneration;
@@ -64,7 +64,7 @@ static BOOL mouseReaches(void) {
 #ifdef DAISY_TOUCH_CONTROLLER
     if (daisy_covered()) return NO;
 #endif
-    return mouseActive && pointerWindow;
+    return mouseActive && pointerWindow && !mouseFreed;
 }
 /* AppKit, UIKit and GameController can all report the same press, so only a change counts. */
 static void middleButton(BOOL down) {
@@ -86,13 +86,80 @@ static void scrolled(double points,BOOL begins,BOOL ends) {
     if (!n && ends && !sent && all) n=all>0?1:-1;
     if (n) { sent=YES; if (mouseReaches()) turnWheel(pointerWindow,n); }
 }
+/* A line of text over the game that goes away by itself and takes no clicks. */
+static void mouseNotice(NSString *text) {
+    static __weak UILabel *shown;
+    UIWindow *window=g_root_view.window;
+    if (!window) return;
+    [shown removeFromSuperview];
+    UILabel *l=[UILabel new];
+    l.text=text; l.numberOfLines=0; l.textAlignment=NSTextAlignmentCenter;
+    l.font=[UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    l.textColor=UIColor.whiteColor; l.backgroundColor=[UIColor colorWithWhite:0 alpha:.75];
+    l.layer.cornerRadius=12; l.clipsToBounds=YES;
+    CGSize s=[l sizeThatFits:CGSizeMake(window.bounds.size.width-80,CGFLOAT_MAX)];
+    l.frame=CGRectMake((window.bounds.size.width-s.width-32)/2,window.safeAreaInsets.top+24,s.width+32,s.height+20);
+    l.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin|UIViewAutoresizingFlexibleRightMargin;
+    [window addSubview:l];
+    shown=l;
+    [UIView animateWithDuration:.4 delay:5 options:0 animations:^{l.alpha=0;} completion:^(BOOL done){[l removeFromSuperview];}];
+}
+static void mouseHint(void) {                       /* in the first three runs in which a game takes the mouse */
+    static BOOL said;
+    if (said || !GCKeyboard.coalescedKeyboard) return;
+    said=YES;
+    NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
+    NSInteger n=[d integerForKey:@"DaisyMouseHints"];
+    if (n>=3) return;
+    [d setInteger:n+1 forKey:@"DaisyMouseHints"];
+    mouseNotice(@"Control+Command frees the mouse. Command+comma opens settings.");
+}
+static void applyMouseMode(void);
+/* The person's way out, whatever the game asks for. A click on the game, or the same keys, give the mouse back. */
+static void freeMouse(BOOL on) {
+    if (mouseFreed==on || (on && !mouseLock)) return;
+    mouseFreed=on;
+    if (on) middleButton(NO);
+    applyMouseMode();
+    if (!on) return;
+    mouseNotice(@"The mouse is free. Click the game to give it back.");
+    [NSNotificationCenter.defaultCenter postNotificationName:@"DaisyMouseFreed" object:nil];
+}
+/* Control and Command together, let go with no other key between: Control+Command+F and the like stay the system's. */
+static BOOL chordHeld, chordAlone;
+static void chordKeys(BOOL control,BOOL command) {
+    if (control && command) { if (!chordHeld) chordHeld=chordAlone=YES; return; }
+    BOOL now=chordAlone;
+    chordHeld=chordAlone=NO;
+    if (now) freeMouse(!mouseFreed);
+}
+static void openSettings(void) { [NSNotificationCenter.defaultCenter postNotificationName:@"DaisyOpenSettings" object:nil]; }
+#if !TARGET_OS_MACCATALYST
+/* An iPad's keyboard. On a Mac watchMac sees the keys. YES: the key is not the game's. */
+static BOOL mouseKey(UIKey *k,BOOL down) {
+    static BOOL control,command;
+    switch (k.keyCode) {
+        case UIKeyboardHIDUsageKeyboardLeftControl: case UIKeyboardHIDUsageKeyboardRightControl: control=down; break;
+        case UIKeyboardHIDUsageKeyboardLeftGUI: case UIKeyboardHIDUsageKeyboardRightGUI: command=down; break;
+        default:
+            if (!down) return NO;
+            chordAlone=NO;
+            if (![k.charactersIgnoringModifiers isEqual:@","] || !(k.modifierFlags&UIKeyModifierCommand)) return NO;
+            openSettings();
+            return YES;
+    }
+    chordKeys(control,command);
+    return NO;
+}
+#endif
 static void applyMouseMode(void) {
-    BOOL next=mouseActive && pointerWindow && relativeMouse() && GCMouse.mice.count>0;
+    if (mouseFreed && !relativeMouse()) mouseFreed=NO;      /* the game let go of it too */
+    BOOL next=!mouseFreed && mouseActive && pointerWindow && relativeMouse() && GCMouse.mice.count>0;
 #ifdef DAISY_TOUCH_CONTROLLER
     if (daisy_covered()) next=NO;
 #endif
     pthread_mutex_lock(&g_qlock);
-    BOOL hidden=cursorHidden(g_cursor_show_count);
+    BOOL hidden=!mouseFreed && cursorHidden(g_cursor_show_count);
     pthread_mutex_unlock(&g_qlock);
     BOOL restyle=next!=mouseLock || hidden!=mouseHidden;
     BOOL same=next==mouseLock;
@@ -103,6 +170,7 @@ static void applyMouseMode(void) {
     mouseGeneration++;
     lastGameMotion=0;
     if (!next) { lockedButton(NO,NO);lockedButton(YES,NO); }
+    else mouseHint();
     [g_root_view.window.rootViewController setNeedsUpdateOfPrefersPointerLocked];
     holdMouse();
     if(getenv("PE2_TRACE_MOUSE")) fprintf(stderr,"mouse: requested lock=%d, system lock=%d\n",mouseLock,mouseIsLocked());
@@ -122,7 +190,17 @@ static void gameMoved(double x,double y) {
    was made, also while the pointer is held. The first one after a warp has the warp's distance in it as well. */
 static void watchMac(void) {
     id (^seen)(id)=^id(id e) {
+        if (pe2_over) return e;     // a launcher that has ended
         int type=[[e valueForKey:@"type"] intValue];
+        if (type==10 || type==12) {                                  /* a key down, a modifier key */
+            unsigned long keys=[[e valueForKey:@"modifierFlags"] unsignedLongValue];
+            BOOL control=(keys>>18)&1, command=(keys>>20)&1;
+            if (type==12) { chordKeys(control,command); return e; }
+            chordAlone=NO;
+            if (!command || control || (keys>>17&1) || (keys>>19&1) || ![[e valueForKey:@"charactersIgnoringModifiers"] isEqual:@","]) return e;
+            if (![[e valueForKey:@"isARepeat"] boolValue]) openSettings();
+            return nil;
+        }
         if (type==25 || type==26) {                                  /* another button down, up */
             if ([[e valueForKey:@"buttonNumber"] intValue]==2) middleButton(type==25);
         } else if (type==22) {                                       /* the wheel */
@@ -135,7 +213,7 @@ static void watchMac(void) {
         return e;
     };
     unsigned long long moves=1ull<<5|1ull<<6|1ull<<7|1ull<<27|       /* moved, or dragged with the left, right or another button */
-                             1ull<<22|1ull<<25|1ull<<26;
+                             1ull<<22|1ull<<25|1ull<<26|1ull<<10|1ull<<12;
     ((id (*)(id,SEL,unsigned long long,id))objc_msgSend)(NSClassFromString(@"NSEvent"),
         NSSelectorFromString(@"addLocalMonitorForEventsMatchingMask:handler:"),moves,seen);
 }
@@ -154,7 +232,7 @@ static void gameMouseFound(GCMouse *m) {
 }
 static void mouseFocus(BOOL active) {
     mouseActive=active;
-    if (!active) middleButton(NO);
+    if (!active) { middleButton(NO); chordHeld=chordAlone=NO; }
     uint32_t next=active?pointerWindow:0;
     if (focusWindow!=next) {
         if(focusWindow){

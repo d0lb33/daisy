@@ -78,6 +78,7 @@ open work/mac/Derived/Build/Products/Release-maccatalyst/SimpsonsHitAndRun.app
 - The app runs in the Mac's sandbox and is signed for the Mac that built it. Another Mac needs a build signed with a Developer ID.
 - Shader libraries are per platform. `--shader-recipes` compiles them for Catalyst, and an iOS `shaders.metallib` does not load.
 - The on-screen controls start hidden. The gear shows them.
+- A game that takes the mouse holds the pointer in its window. **Control+Command** frees it, and a click on the game gives it back. **Command+comma** opens the settings sheet, which also frees the pointer while it is open. Both work with an iPad's keyboard too, in 32-bit games.
 - UIKit on a Mac cancels a key press that no view takes. `pe2_ios_handle_presses` therefore keeps the presses the game uses to itself.
 
 The Simpsons: Hit & Run has run this way in a scripted test on a Mac with its screen locked: key events took it through the menus, on foot into level 1, to a saved game and back to it after a relaunch, at 60 fps. The pictures checked were the frames the game drew. Not done yet: watching it on a lit screen, holding the mouse pointer for a game that turns its camera with it, a check with a controller, full screen, and 64-bit programs, which need their Direct3D 11 shaders built for Catalyst.

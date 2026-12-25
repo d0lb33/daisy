@@ -156,7 +156,7 @@ static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on
     return (mouseLock || mouseHidden) && self.guestHandle==pointerWindow ? UIPointerStyle.hiddenPointerStyle : nil;
 }
 - (void)physicalMove:(CGPoint)p {
-    if (mouseIsLocked() || mouseHeld) { _havePoint=NO; return; }
+    if (mouseIsLocked() || mouseHeld || mouseFreed) { _havePoint=NO; return; }
     CGPoint last=_lastPoint;
     BOOL have=_havePoint;
     _lastPoint=p; _havePoint=YES;
@@ -227,6 +227,7 @@ static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on
         CGPoint p = [t locationInView:self];
         if (t.type == UITouchTypeIndirectPointer) {     // a real mouse is already there
             if (mouseIsLocked()) continue;
+            if (mouseFreed) { freeMouse(NO); continue; }    // this click only gives the mouse back
             if ((event.buttonMask & UIEventButtonMaskForButtonNumber(3)) && !(event.buttonMask & (UIEventButtonMaskPrimary | UIEventButtonMaskSecondary))) {
                 _middleDown = YES;
                 middleButton(YES);
@@ -533,6 +534,9 @@ NSSet<UIPress *> *pe2_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down) {
     for (UIPress *p in presses) {
         UIKey *k = p.key;
         if (!k) continue;
+#if !TARGET_OS_MACCATALYST
+        if (mouseKey(k, down)) { [others removeObject:p]; continue; }
+#endif
         uint8_t vk = 0, scan = 0;
         if (!hidToWin(k.keyCode, &vk, &scan)) continue;
         if (down && (k.modifierFlags & UIKeyModifierCommand)) continue;     // a shortcut of the system

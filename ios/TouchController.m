@@ -960,6 +960,8 @@ static const CGFloat smallest = .6, largest = 1.6;
     [nc addObserver:_keyboard selector:@selector(letGo) name:UIApplicationWillResignActiveNotification object:nil];
     [nc addObserver:self selector:@selector(field:) name:@"DaisyTextField" object:nil];
     [nc addObserver:self selector:@selector(padConnected) name:@"GCControllerDidConnectNotification" object:nil];
+    [nc addObserver:self selector:@selector(settingsKey) name:@"DaisyOpenSettings" object:nil];
+    [nc addObserver:self selector:@selector(wake) name:@"DaisyMouseFreed" object:nil];
     [nc addObserver:self selector:@selector(keyboardMoved:) name:UIKeyboardWillChangeFrameNotification object:nil];
     return self;
 }
@@ -1315,6 +1317,7 @@ static const CGFloat smallest = .6, largest = 1.6;
 }
 
 - (void)menu { [self settingsOver:self.window.rootViewController]; }
+- (void)settingsKey { if (_open) [self closeSettings]; else if (!_editing) [self menu]; }     // Command and comma
 - (void)settingsOver:(UIViewController *)root {
     [_keyboard resignFirstResponder];
     if (!root || root.presentedViewController) return;
