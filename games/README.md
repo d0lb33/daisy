@@ -8,6 +8,7 @@ Build presets and test results for [Transplant](../README.md). Each entry identi
 | Lawn Mowing Simulator (64-bit, Unity 2021.1 IL2CPP, Direct3D 11) | [lawn-mowing-simulator.args](lawn-mowing-simulator.args) | Plays on iPhone (A20 Pro) at 53 to 60 fps in a level at 720p, where the engine before it ran at about 28. At 1080p, Frame Rate Auto settles on an even 30. Tested for two minutes, without the phone getting warm | Uses about 2.8 GB of memory in a level. Loading pauses for up to 0.7 seconds. Career asks for a company name: use the keyboard button beside the gear |
 | The Simpsons: Hit & Run (32-bit, Direct3D 8) | [simpsons-hit-and-run.args](simpsons-hit-and-run.args) | Plays on iPhone (A20 Pro) at 59 fps on average and 800x600, with a limit of 60. The lowest five seconds in play were 54. About a minute before play, probably videos, runs at 30. Two runs, seven and five minutes of play, with the faster engine and the [Xbox icons](../docs/IOS-MODS.md#controller-button-icons) mod. The phone stayed cool, and memory between 180 and 235 MB | Paired controller, iPad and later missions are untested. The tutorial shows keyboard prompts |
 | Portal 2 (32-bit, Source, Direct3D 9) | [portal-2.args](portal-2.args) | Plays on iPhone (A20 Pro) at 54 to 60 fps at 1024x768, in one session of under three minutes, with a modified copy. See [Portal 2](#portal-2) | A clean Steam copy is expected to stop at Single Player |
+| Left 4 Dead (32-bit, Source, Direct3D 9) | [left-4-dead.args](left-4-dead.args) | Plays on iPhone (A20 Pro) at 38 to 54 fps at 1024x768 after loading, in one session of two minutes, with a modified copy. The controller works. See [Left 4 Dead](#left-4-dead) | An unmodified Steam copy is untested and expected to stop before the menu. Pauses while shaders were made, up to 1.8 seconds, in the build that was measured |
 
 ## Build one
 
@@ -19,7 +20,7 @@ py=/Applications/DAISY.app/Contents/Resources/py/arm64/bin/python3
   --sdk iphoneos --game-zip work/Game.zip --ipa work/Game.ipa
 ```
 
-L.A. Noire's settings check the Steam copy during the build, so have Steam open and signed in on the Mac.
+The settings of L.A. Noire and Left 4 Dead check the Steam copy during the build, so have Steam open and signed in on the Mac.
 
 Sign and install the IPA, then choose the zip when the app first opens. Later builds leave out `--game-zip`, and the app keeps the files it has.
 
@@ -60,6 +61,14 @@ On an M5 Max Mac, the Mac Catalyst build reaches the main menu, loads the first 
 Those builds used a modified copy with its own Steam libraries. **[These settings](portal-2.args), for an unmodified Steam copy, are untested.** Without those libraries the game reached its menu, then refused to join its own local server, because Transplant's Steam support does not supply the ticket it asks for.
 
 The game's libraries sit in `bin` and `portal2/bin`, so the settings list them. `--args=-noip,-nomaster,-processheap` keeps it off the network and on one heap. The physics engine needs a build from 24 December 2026 or later: older ones corrupted its maths, and the first level crashed ([why](../docs/ARM64.md)). A build from before the same day's desktop size fix may have saved a tall, narrow picture: choose Options, Video, Use Defaults, Reset, Apply.
+
+### Left 4 Dead
+
+On an iPhone Duo (A20 Pro) the game reaches its menu, loads a level and plays at 1024x768. The last 20 seconds of the measured session, after loading, averaged 48 fps in stretches from 38 to 54. The phone made 148 shaders during that session, which took 6.8 seconds in all and caused its longest pauses. Newer builds have shaders ready beforehand ([how](../docs/IOS.md)). How much that helps this game has not been measured. Longer play, saves and online play are untested.
+
+**Controller:** `+exec 360controller.cfg` loads the game's own gamepad settings: the right stick looks, the triggers shoot and shove, and the buttons and D-pad work. `+joystick 1` alone gave only the left stick. The file clears the keyboard and mouse controls, so take the option out to play with those. It can be changed on the phone, under [launch options](../docs/IOS.md#launch-options). The other options are those of Portal 2.
+
+That build used a modified copy with its own Steam files and a launcher, which are not part of these settings. **[These settings](left-4-dead.args), for an unmodified Steam copy, are untested.** Without those files the game crashed before its menu, because Transplant's Steam support does not handle an older call that this game makes.
 
 ## Add or update a game
 
