@@ -38,6 +38,13 @@ class PipelineCacheTest(unittest.TestCase):
             self.play(root, "later")
             self.assertIn("6 of 6 pipelines ready", self.play(root, "later-again"))
 
+    def test_new_shaders_do_not_hold_up_the_game(self):
+        with tempfile.TemporaryDirectory() as root:
+            said = self.play(root, "new")
+            self.assertEqual(said.count("cannot translate"), 1)
+            self.assertEqual(said.count("compiled"), 6)   # each function once
+            self.assertIn("3 of 3 pipelines ready", self.play(root, "later-again"))
+
     def test_damaged_records_are_dropped(self):
         with tempfile.TemporaryDirectory() as root:
             self.play(root, "first")

@@ -33,11 +33,38 @@ static device *device_new(void) {
     return d;
 }
 
+// Draws that can be left out wait for their shaders on other threads; the game's thread only writes the Metal source.
+static void new_shaders(void) {
+    device *d = device_new(); d3d_warm_start(d);
+    elem el = {0, 0, 2, 0, 0, 0}; char name[48]; pkey k; memset(&k, 0, sizeof k);
+    k.strides[0] = 12; k.rtfmt[0] = MTLPixelFormatBGRA8Unorm; k.blend[8] = 15;
+    static dispatch_semaphore_t go; go = dispatch_semaphore_create(0);       /* nothing is made until this is let go */
+    for (int i = 0; i < 3; i++) dispatch_async(maker(), ^{ dispatch_semaphore_wait(go, DISPATCH_TIME_FOREVER); });
+    res *vs = shader(VS, sizeof VS / 4, 1), *tex = shader(PS_TEX, sizeof PS_TEX / 4, 2), *col = shader(PS_COL, sizeof PS_COL / 4, 3);
+    k.vs = 1; k.ps = 2;
+    for (int i = 0; i < 5; i++) assert(!pipeline(d, &k, &el, 1, vs, tex, 1));
+    assert(d->n_skip == 5 && !d->n_pipe && !d->libs.count && g_making.count == 2);     /* both asked for, once */
+    pkey c = k; c.ps = 3; assert(pipeline(d, &c, &el, 1, vs, col, 0) && d->n_pipe == 1);   /* a draw that cannot wait has its own at once */
+    pkey f; memset(&f, 0, sizeof f); f.strides[0] = 12; f.rtfmt[0] = MTLPixelFormatBGRA8Unorm; f.blend[8] = 15;
+    f.ff.attr_diffuse = f.ff.attr_specular = f.ff.attr_normal = -1; memset(f.ff.attr_tex, -1, 8);
+    assert(!pipeline(d, &f, &el, 1, NULL, NULL, 1) && g_making.count == 4);
+    static uint32_t BAD[] = {0xFFFF0300, 0x02000001, 0x800F0800, 0xA0E40000, 0x0000FFFF}; res *bad = shader(BAD, 5, 4); static uint32_t junk[] = {0x12340300, 0x0000FFFF, 0, 0, 0}; bad->code = junk;
+    pkey b = k; b.ps = 4; for (int i = 0; i < 3; i++) assert(!pipeline(d, &b, &el, 1, vs, bad, 1));
+    for (int i = 0; i < 3; i++) dispatch_semaphore_signal(go);
+    double t0 = CACurrentMediaTime();
+    while (!pipeline(d, &k, &el, 1, vs, tex, 1) || !pipeline(d, &f, &el, 1, NULL, NULL, 1)) { assert(CACurrentMediaTime() - t0 < 20); usleep(500); }
+    assert(d->n_pipe == 3);
+    uint32_t skipped = d->n_skip; for (int i = 0; i < 3; i++) assert(!pipeline(d, &b, &el, 1, vs, bad, 1));
+    assert(d->n_skip == skipped);                                   /* one that cannot be made is not waited for */
+    puts("new shaders ok");
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         assert(argc == 3);
         pe2_root = argv[1];
         if (!strcmp(argv[2], "later-again")) { device *d = device_new(); d3d_warm_start(d); sleep(2); return 0; }
+        if (!strcmp(argv[2], "new")) { new_shaders(); return 0; }
         int again = !strcmp(argv[2], "again");
         res *vs = shader(VS, sizeof VS / 4, 1), *tex = shader(PS_TEX, sizeof PS_TEX / 4, 2), *col = shader(PS_COL, sizeof PS_COL / 4, 3);
         elem el = {0, 0, 2, 0, 0, 0};                     /* float3 position */
@@ -55,9 +82,9 @@ int main(int argc, char **argv) {
         }
 
         /* the vertex shader writes all PS_TEX reads, so that pairing uses the plain function */
-        [shader_function(d, vs, &k.vk, tex, name) release]; assert(!strstr(name, "_v"));
+        [shader_function(d, vs, &k.vk, tex, name, NULL) release]; assert(!strstr(name, "_v"));
         /* it does not write PS_COL's colour: a variant supplies it */
-        [shader_function(d, vs, &k.vk, col, name) release]; assert(strstr(name, "_v"));
+        [shader_function(d, vs, &k.vk, col, name, NULL) release]; assert(strstr(name, "_v"));
 
         k.ps = 2; assert(pipeline(d, &k, &el, 1, vs, tex, 0));
         k.ps = 3; assert(pipeline(d, &k, &el, 1, vs, col, 0));

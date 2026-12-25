@@ -214,11 +214,42 @@ typedef struct { uint32_t magic, size; uint64_t sum; pdesc d; } pipe_rec;
 #define PIPE_MAGIC 0x31504344u
 #define PIPE_MAX 8192              /* bounds the file and what a launch prepares */
 static pthread_mutex_t g_warm_lock = PTHREAD_MUTEX_INITIALIZER;   /* guards the two dictionaries */
-static NSMutableDictionary *g_warm_pipes, *g_warm_fns, *g_making;   /* pdesc -> pipeline or NSNull (recorded, not ready); name -> function; pdesc being made now, or that failed */
+static NSMutableDictionary *g_warm_pipes, *g_warm_fns, *g_making;   /* pdesc -> pipeline or NSNull (recorded, not ready); name -> function; pdesc or name being made now, a pdesc that failed, or name -> NSNull that failed */
 static MTLRenderPipelineDescriptor *pipe_descriptor(const pdesc *k, id<MTLFunction> vf, id<MTLFunction> pf);
 static id<MTLFunction> warmed_function(NSString *name) {
     pthread_mutex_lock(&g_warm_lock); id<MTLFunction> f = [g_warm_fns[name] retain]; pthread_mutex_unlock(&g_warm_lock); return f;
 }
+#ifdef DAISY_IOS_D3D9
+/* Three queues for what a draw needs and nothing has made yet: more would take the fast cores the game runs on. */
+static dispatch_queue_t maker(void) {
+    static dispatch_queue_t q[3]; static unsigned turn;
+    if (!q[0]) for (int i = 0; i < 3; i++) q[i] = dispatch_queue_create("daisy.pipelines", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    return q[turn++ % 3];
+}
+enum { FN_NEW, FN_MAKING, FN_FAILED };
+static int function_state(NSString *name) {
+    pthread_mutex_lock(&g_warm_lock); id s = g_making[name]; pthread_mutex_unlock(&g_warm_lock); return !s ? FN_NEW : s == (id)NSNull.null ? FN_FAILED : FN_MAKING;
+}
+static void function_is(NSString *name, id state) { pthread_mutex_lock(&g_warm_lock); g_making[name] = state; pthread_mutex_unlock(&g_warm_lock); }
+/* A function no run has made before, from its Metal source. With later the draw can be left out: the source is compiled
+   away from the game's thread, *later is set, and a draw after that finds the function in g_warm_fns. */
+static id<MTLFunction> make_function(device *d, NSString *name, NSString *entry, char *source, int *later) {
+    if (!source || !later) {
+        id<MTLFunction> f = compile_msl(d->dev, name, entry, source);
+        if (!f) function_is(name, NSNull.null);                                             /* not tried again */
+        return f;
+    }
+    *later = 1; function_is(name, @1);
+    id<MTLDevice> dev = d->dev;
+    dispatch_async(maker(), ^{ @autoreleasepool {
+        id<MTLFunction> f = compile_msl(dev, name, entry, source);
+        pthread_mutex_lock(&g_warm_lock);
+        if (f) { g_warm_fns[name] = f; [g_making removeObjectForKey:name]; } else g_making[name] = NSNull.null;
+        pthread_mutex_unlock(&g_warm_lock); [f release];
+    } });
+    return nil;
+}
+#endif
 static id<MTLFunction> recipe_function(id<MTLDevice> dev, NSString *name) {
     const char *dir = learn_dir(); if (!dir) return nil;
     NSData *file = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%s/%@.recipe", dir, name]];
@@ -298,15 +329,13 @@ static void remember_pipeline(NSData *key, id<MTLRenderPipelineState> p) {
     int fd = open(pipe_file(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (fd >= 0) { (void)!write(fd, &r, sizeof r); close(fd); }
 }
-/* Make a pipeline away from the game's thread. Three queues: more would take the fast cores the game runs on.
+/* Make a pipeline away from the game's thread.
    Returns 1 when this call started it, 0 when it was under way. */
 static int make_later(device *d, NSData *key, id<MTLFunction> vf, id<MTLFunction> pf) {
-    static dispatch_queue_t q[3]; static unsigned turn;
-    if (!q[0]) for (int i = 0; i < 3; i++) q[i] = dispatch_queue_create("daisy.pipelines", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     pthread_mutex_lock(&g_warm_lock); int known = g_making[key] != nil; if (!known) g_making[key] = @1; pthread_mutex_unlock(&g_warm_lock);
     if (known) return 0;
     id<MTLDevice> dev = d->dev; MTLRenderPipelineDescriptor *pd = pipe_descriptor(key.bytes, vf, pf);
-    dispatch_async(q[turn++ % 3], ^{ @autoreleasepool {
+    dispatch_async(maker(), ^{ @autoreleasepool {
         NSError *e = nil; id<MTLRenderPipelineState> p = warmed_pipeline(key) ? nil : [dev newRenderPipelineStateWithDescriptor:pd error:&e];
         if (p) { remember_pipeline(key, p); [p release]; }
         else if (e) { static _Atomic int shown; if (shown++ < 6) fprintf(stderr, "d3d: pipeline failed: %s\n", e.localizedDescription.UTF8String); return; }   /* stays in g_making: not tried again */
@@ -314,7 +343,7 @@ static int make_later(device *d, NSData *key, id<MTLFunction> vf, id<MTLFunction
     } });
     return 1;
 }
-/* May this draw be left out while its pipeline is made? Then an object appears a moment late and the game never stops
+/* May this draw be left out while its pipeline or its shaders are made? Then an object appears a moment late and the game never stops
    for it. Only depth-tested drawing into targets that are drawn again every frame or two: a picture made once (a
    cached reflection, a static shadow map) would stay wrong, and a full-screen step left out would blank the frame. */
 static int drawn_often(res *surf, uint64_t frame) {
@@ -329,7 +358,8 @@ static int may_skip(device *d, res *ds, uint64_t frame) {
     return often && ds && d->s.rs[7];
 }
 #endif
-static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0, res *ps_for_link, char *name) {
+/* later: NULL when the draw needs the function now; else set when it is being made and the draw has to be left out */
+static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0, res *ps_for_link, char *name, int *later) {
     load_library(d);
     shader_key k = *k0;
     vlink link = {0};
@@ -352,6 +382,11 @@ static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0,
     NSString *ns = [NSString stringWithUTF8String:name];
     id<MTLFunction> cached = d->libs[ns];
     if (cached) return [cached retain];
+#ifdef DAISY_IOS_D3D9
+    int made = function_state(ns);
+    if (made == FN_FAILED) return nil;
+    if (made == FN_MAKING && later) { *later = 1; return nil; }
+#endif
     if (g_aot) { id<MTLFunction> f = [g_aot newFunctionWithName:ns]; if (f) { d->libs[ns] = f; return f; } }
     { id<MTLFunction> f = source_function(ns); if (f) return f; }
     learn(name, sh->info.ps ? 1 : 0, &k, &link, 0, sh->code, sh->ncode);
@@ -362,7 +397,9 @@ static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0,
         char err[512] = {0};
         char *src = shader_to_msl(sh->code, sh->ncode, &k, link.n ? &link : NULL, err, sizeof err);
         if (!src) fprintf(stderr, "d3d: cannot translate %s: %s\n", name, err);
-        fn = compile_msl(d->dev, ns, ns, src);
+        int wait = 0;                /* only this one: the other function of the pair may be waited for already */
+        fn = make_function(d, ns, ns, src, later ? &wait : NULL);
+        if (wait) { *later = 1; return nil; }
     }
     if (fn) d->libs[ns] = fn;
 #else
@@ -371,19 +408,26 @@ static id<MTLFunction> shader_function(device *d, res *sh, const shader_key *k0,
     if (!fn) report_missing(name);
     return fn;
 }
-static id<MTLFunction> ff_function(device *d, const ff_key *f, const vlink *link, int ps, char *name) {
+static id<MTLFunction> ff_function(device *d, const ff_key *f, const vlink *link, int ps, char *name, int *later) {
     struct { ff_key f; vlink l; } key; memset(&key, 0, sizeof key); key.f = *f; if (!ps) key.l = *link;
     snprintf(name, 48, "%s_%016llx", ps ? "ffp" : "ffv", fnv64(&key, sizeof key));
     NSString *ns = [NSString stringWithUTF8String:name];
     id<MTLFunction> fn = d->libs[ns];
     if (fn) return [fn retain];
+#ifdef DAISY_IOS_D3D9
+    int made = function_state(ns);
+    if (made == FN_FAILED) return nil;
+    if (made == FN_MAKING && later) { *later = 1; return nil; }
+#endif
     fn = [g_aot newFunctionWithName:ns];
     if (!fn) fn = source_function(ns);
     if (!fn) {
         learn(name, ps ? 3 : 2, 0, link, f, 0, 0);
 #ifdef DAISY_IOS_D3D9
         fn = warmed_function(ns);
-        if (!fn) fn = compile_msl(d->dev, ns, ps ? @"ps_main" : @"vs_main", ps ? ff_ps_msl(f) : ff_vs_msl(f, link->n ? link : NULL));
+        int wait = 0;                /* only this one: the other function of the pair may be waited for already */
+        if (!fn) fn = make_function(d, ns, ps ? @"ps_main" : @"vs_main", ps ? ff_ps_msl(f) : ff_vs_msl(f, link->n ? link : NULL), later ? &wait : NULL);
+        if (wait) { *later = 1; return nil; }
         if (fn) d->libs[ns] = fn;
 #else
         fn = make_source(name);
@@ -395,13 +439,14 @@ static id<MTLFunction> ff_function(device *d, const ff_key *f, const vlink *link
 /* PE2_LEARN_DIR: every shader the game creates, drawn or not */
 void d3d_harvest_shader(res *sh) {
 #ifdef DAISY_IOS_D3D9
-    (void)sh; return;              /* a device keeps only what it drew and had to compile */
+    if (!TARGET_OS_MACCATALYST) return;   /* a phone keeps only what it drew and had to compile; the Mac app also collects for the next build */
 #endif
     if (!learn_dir()) return;
     load_library(0); shader_key k; memset(&k, 0, sizeof k); memset(k.attr_slot, -1, sizeof k.attr_slot);
     for (int i = 0; i < 16; i++) k.samp_kind[i] = 2;
     char name[48]; snprintf(name, sizeof name, "%s_%016llx", sh->info.ps ? "ps" : "vs", fnv64(sh->code, 4 * sh->ncode));
-    if (g_aot && [g_aot.functionNames containsObject:[NSString stringWithUTF8String:name]]) return;
+    static NSSet *have; if (!have) have = [[NSSet alloc] initWithArray:g_aot.functionNames ?: @[]];
+    if ([have containsObject:[NSString stringWithUTF8String:name]]) return;
     if ([[NSBundle mainBundle] pathForResource:[NSString stringWithUTF8String:name] ofType:@"metal" inDirectory:SHADERLIB @"-src"]) return;   /* carried as source */
     vlink none = {0}; learn(name, sh->info.ps ? 1 : 0, &k, &none, 0, sh->code, sh->ncode);
 }
@@ -457,17 +502,20 @@ static MTLRenderPipelineDescriptor *pipe_descriptor(const pdesc *k, id<MTLFuncti
 }
 /* *later: in, whether the draw can be left out; out, whether it has to be because the pipeline is not ready */
 static id<MTLRenderPipelineState> make_pipeline(device *d, const pkey *k, NSData *key, const elem *el, int nel, res *vs, res *ps, int *later) {
-    int can = *later; *later = 0; (void)can;
+    int can = *later, wait = 0, *w = NULL; *later = 0; (void)can;
+#ifdef DAISY_IOS_D3D9
+    if (can && g_making) w = &wait;
+#endif
     pdesc q; memset(&q, 0, sizeof q);
     double t0 = CACurrentMediaTime();
-    id<MTLFunction> vf = vs ? shader_function(d, vs, &k->vk, ps, q.vs) : nil, pf = ps ? shader_function(d, ps, &k->pk, 0, q.ps) : nil;
+    id<MTLFunction> vf = vs ? shader_function(d, vs, &k->vk, ps, q.vs, w) : nil, pf = ps ? shader_function(d, ps, &k->pk, 0, q.ps, w) : nil;
     if (!vs || !ps) {
         load_library(d); vlink link = {0}; if (ps) link = ps->info.link;
-        if (!vs) vf = ff_function(d, &k->ff, &link, 0, q.vs);
-        if (!ps) pf = ff_function(d, &k->ff, &link, 1, q.ps);
+        if (!vs) vf = ff_function(d, &k->ff, &link, 0, q.vs, w);
+        if (!ps) pf = ff_function(d, &k->ff, &link, 1, q.ps, w);
     }
     double t1 = CACurrentMediaTime(); d->t_shader += t1 - t0;
-    if (!vf || !pf) { [vf release]; [pf release]; return nil; }
+    if (!vf || !pf) { [vf release]; [pf release]; *later = wait; return nil; }
     /* elements go to the fixed slots the shaders read (attr_slot_for); inputs the layout lacks read (0,0,0,1) */
     uint32_t used_streams = 0, slots = 0;
     for (int i = 0; i < nel; i++) {

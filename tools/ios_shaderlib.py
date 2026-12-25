@@ -42,8 +42,10 @@ def build(recipes, out, target, workers, sdk="iphoneos"):
                     airs.append(obj)
                 if i % 200 == 0:
                     print(f"{i}/{len(files)} processed, {i - len(airs)} failed", flush=True)
-        if len(airs) != len(files):
-            raise SystemExit(f"{len(files) - len(airs)} shaders failed")
+        if not airs:
+            raise SystemExit("No shader compiled")
+        if len(airs) != len(files):          # one the program loads but may never draw with is no reason to have no app
+            print(f"{len(files) - len(airs)} of {len(files)} shaders failed and are left out. What draws with them is not shown", flush=True)
         # Relative paths keep long input lists under the system argument limit.
         result = tmp / "shaders.metallib"
         subprocess.run(["xcrun", "-sdk", xcrun, "metallib", "-o", result.resolve(),
