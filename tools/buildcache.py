@@ -7,7 +7,8 @@ whole compile). A step whose inputs changed in any byte has another key and is m
   DAISY_BUILD_CACHE_GB=<n>     the most it holds (default 12); the least recently used go first
   buildcache.py --selftest"""
 import sys; sys.dont_write_bytecode = True
-import hashlib, os, shutil, tempfile, time
+import hashlib, os, shutil, tempfile, threading, time
+_lk = threading.Lock()
 
 def root():
     r = os.environ.get('DAISY_BUILD_CACHE') or os.path.expanduser('~/Library/Caches/DAISY/build')
@@ -55,11 +56,12 @@ def put(kind, k, files):
     r = root()
     if not r: return
     try:
-        d = os.path.join(r, kind, k); os.makedirs(os.path.join(r, kind), exist_ok=True)
-        t = tempfile.mkdtemp(prefix='.put-', dir=os.path.join(r, kind))
-        for n, src in files.items(): shutil.copyfile(src, os.path.join(t, n))
-        shutil.rmtree(d, ignore_errors=True); os.replace(t, d)
-        prune(r)
+        with _lk:
+            d = os.path.join(r, kind, k); os.makedirs(os.path.join(r, kind), exist_ok=True)
+            t = tempfile.mkdtemp(prefix='.put-', dir=os.path.join(r, kind))
+            for n, src in files.items(): shutil.copyfile(src, os.path.join(t, n))
+            shutil.rmtree(d, ignore_errors=True); os.replace(t, d)
+            prune(r)
     except OSError as e:
         print(f'buildcache: not kept ({e})', file=sys.stderr)
 

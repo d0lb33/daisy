@@ -288,8 +288,13 @@ static const w64_mod *load_deferred(const char *dll) {
     if (!r) for (int i = 0; i < g_nmods; i++) if (!strcasecmp(g_mods[i]->name, dll)) r = g_mods[i];   /* another thread finished it first */
     pthread_mutex_unlock(&g_ldm); return r;
 }
+static void missing_names(const char *module, uint32_t from, uint32_t to) {
+    for (uint32_t i = from; i < to; i++) fprintf(stderr, "w64: missing %s in %s\n", g_miss[i], module);
+}
+
 int w64_load(const w64_mod *m) {
     if (defer_load(m)) return 0;
+    uint32_t miss0 = g_nmiss;
     uint32_t *nt = AT(m, *AT(m, 0x3c, uint32_t), uint32_t), imp = nt[(24 + 112 + 8) / 4], tls = nt[(24 + 112 + 72) / 4], dly = nt[(24 + 112 + 104) / 4], miss = 0, n = 0;
     if (nt[0] != 0x4550) { fprintf(stderr, "w64: %s is not mapped at %#llx\n", m->name, m->base); return 1; }
     *(uint64_t *)m->slot = (uint64_t)g_key * 8;
@@ -327,6 +332,7 @@ int w64_load(const w64_mod *m) {
             *iat = (uint64_t)f;
         }
     }
+    if (miss) missing_names(m->name, miss0, g_nmiss);
     uint64_t *td = tls ? AT(m, tls, uint64_t) : 0;
     if (td) pthread_mutex_lock(&g_tlsm);
     if (td && g_tls_count < W64_MAXMODS) {

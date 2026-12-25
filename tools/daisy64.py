@@ -69,7 +69,7 @@ files = {f.lower(): os.path.join(SYS, f) for f in os.listdir(SYS)}; files.update
 # run-time code generators (tools/codegen.py, docs/CODEGEN.md): LuaJIT 2.1 swapped for the Mac build with its JIT compiled
 # out (its DLL is not built; tools/luajit_bridge.c answers it), CEF named with its version, any other generator named
 # here and stopped by name if it asks for executable memory while running (w64/codegen.c)
-sys.path.insert(0, H + '/tools'); import codegen as _codegen, sign_masks
+sys.path.insert(0, H + '/tools'); import codegen as _codegen, sign_masks, buildcache
 _cg = _codegen.decide(folder) if os.environ.get('DAISY_LUAJIT', 'swap') != 'off' else dict(luajit=None, cef=None, generic=[])
 _lj = _cg.get('luajit') if (_cg.get('luajit') or {}).get('route') == 'swap' and os.environ.get('DAISY_LUAJIT', 'swap') == 'swap' else None
 if _cg.get('luajit'): print(f'LuaJIT {_cg["luajit"].get("version") or "?"} ({_cg["luajit"]["dll"]}): {_cg["luajit"]["route"]} - {_cg["luajit"]["why"]}', flush=True)
@@ -282,6 +282,46 @@ host = os.environ.get('DAISY_HOST', 'local'); R = f'pe2mac-run/app_{name}'
 # Opt in per app. Direct launches of bin can use W64_RETINA=1.
 retina = ('<true/><key>LSEnvironment</key><dict><key>W64_RETINA</key><string>1</string></dict>'
           if '--retina' in sys.argv else '<false/>')
+def shader_helpers(L, name, order, files):
+    """Make a directly built ARM64 Mac app able to rewrite a D3D11 shader it meets while it runs, as convert.sh does.
+    A precompiled library is not needed on the Mac: the program's bytecode is enough. The learn folder is what
+    tests/w64/exe_main.c sets as W64_LEARN_DIR; a D3DCompile import also gets Wine's HLSL compiler."""
+    os.makedirs(f'{L}/learn/d3d9', exist_ok=True)
+    wants = set()
+    for f in order:
+        path = files.get(f.lower())
+        if not path: continue
+        try:
+            for dll, names in pe64.PE64(path).imports():
+                dll = dll.lower()
+                if dll == 'd3d11.dll': wants.add('dxshader')
+                if dll.startswith('d3dcompiler') or 'D3DCompile' in names: wants.add('hlslc')
+        except Exception:
+            pass
+    if not wants: return
+    app = f'{L}/{name}.app'; h = f'{app}/Contents/Helpers'; x = f'{app}/Contents/Resources/dx'
+    os.makedirs(h, exist_ok=True); os.makedirs(x + '/tools', exist_ok=True); os.makedirs(x + '/pe2mac', exist_ok=True)
+    if 'dxshader' in wants:
+        # Python goes in Resources, not Helpers: signing treats the interpreter there as nested code.
+        shutil.copytree(sys.prefix, x + '/py', symlinks=True, dirs_exist_ok=True)
+        shutil.copy2(H + '/tools/dxone.py', x + '/tools/dxone.py')
+        shutil.copy2(H + '/pe2mac/dxbc.py', x + '/pe2mac/dxbc.py')
+        sh = h + '/dxshader'
+        with open(sh, 'w') as f:
+            f.write('#!/bin/sh\nPATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH\n'
+                    'd="${0%/*}/../Resources/dx"\n'
+                    'PYTHONDONTWRITEBYTECODE=1 exec "$d/py/bin/python3" -I -B "$d/tools/dxone.py" "$@"\n')
+        os.chmod(sh, 0o755)
+    if 'hlslc' in wants:
+        res = os.path.dirname(os.path.dirname(os.path.realpath(sys.prefix)))
+        hlslc = next((p for p in (res + '/bin/hlslc', '/Applications/DAISY.app/Contents/Resources/bin/hlslc') if os.path.isfile(p)), 0)
+        if not hlslc: sys.exit('daisy64: D3DCompile needs Contents/Helpers/hlslc, but the compiler is missing')
+        shutil.copy2(hlslc, h + '/hlslc'); os.chmod(h + '/hlslc', 0o755)
+        lic = hlslc + '-LICENSE.txt'
+        if os.path.isfile(lic): shutil.copy2(lic, x + '/hlslc-LICENSE.txt')
+    _c = subprocess.run(['codesign', '--deep', '-s', '-', '-f', app], capture_output=True, text=True)
+    if _c.returncode: sys.exit('daisy64: codesign the app: ' + _c.stderr.strip())
+    print('shaders: ' + ', '.join(sorted(wants)) + ' in the app', flush=True)
 script = f'''cd {R} && rm -f bin && clang -arch x86_64 -O1 -g -fdebug-prefix-map=$PWD=. -ffile-prefix-map=$PWD=. -Wl,-oso_prefix,$PWD/ -Wno-everything -Wl,-no_pie -Wl,-no_fixup_chains -Wl,-w -Wl,-no_compact_unwind -Wl,-pagezero_size,0x10000 -Wl,-image_base,0x100000000 -framework Cocoa -framework Metal -framework QuartzCore -framework IOSurface -framework OpenGL -framework AudioToolbox -framework CoreAudio -framework GameController -framework Security -I src -o bin src/*.c $(ls src/*.m 2>/dev/null) $(ls src/m*.s) src/w64/*.c src/w64/*.s src/w64/*.m -Wa,-Isrc $(cat src/flags) 2>&1 | grep -E 'error|Undefined|"_' | head -20
 A={name}.app; rm -rf $A; mkdir -p $A/Contents/MacOS $A/Contents/Resources; cp bin $A/Contents/MacOS/{name}; cp -R Resources/* $A/Contents/Resources/ 2>/dev/null
 printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>{name}</string><key>CFBundleIdentifier</key><string>daisy.{name}</string><key>CFBundleName</key><string>{name}</string><key>CFBundlePackageType</key><string>APPL</string><key>NSHighResolutionCapable</key>{retina}</dict></plist>' > $A/Contents/Info.plist; codesign -s - -f $A 2>/dev/null; ls -la $A/Contents/MacOS | tail -1'''
@@ -326,9 +366,20 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
         open('src/mark/a.c', 'w').write('__attribute__((used, aligned(16))) void a64lift_begin(void) { __asm__ volatile("nop"); }\n')
         open('src/mark/z.c', 'w').write('__attribute__((used, aligned(16))) void a64lift_end(void) { __asm__ volatile("nop"); }\n')
         srcs += ['src/mark/a.c'] + sorted(f'src/{d}/{x}' for d in os.listdir('src') if d.endswith('_a64') for x in os.listdir(f'src/{d}') if x.endswith('.c')) + ['src/mark/z.c']
+    _ccid = subprocess.run(['clang', '--version'], capture_output=True, text=True).stdout
     def one(f):
-        if '_a64/' in f: return sign_masks.compile(cc[:-1] + ['-O2', '-fno-strict-aliasing', '-I', 'src/w64'], f, 'obj/' + f.replace('/', '_') + '.o')
-        return subprocess.run(cc + [f, '-o', 'obj/' + f.replace('/', '_') + '.o'], capture_output=True, text=True)
+        o = 'obj/' + f.replace('/', '_') + '.o'
+        orig = f.replace('.a64.c', '.c').replace('.a64.m', '.m')   # generated thunks include the original; hash it too
+        k = buildcache.key('macarm64-obj 2', _ccid, cc, ('file', f), ('file', orig), ('dir', 'src', ('.h', '.inc')), ('file', H + '/tools/sign_masks.py'))
+        if buildcache.get('macarm64-obj', k, {'o': o}):
+            return subprocess.CompletedProcess(cc, 0, '', '')
+        if '_a64/' in f:
+            r = sign_masks.compile(cc[:-1] + ['-O2', '-fno-strict-aliasing', '-I', 'src/w64'], f, o)
+        else:
+            r = subprocess.run(cc + [f, '-o', o], capture_output=True, text=True)
+        if r.returncode == 0:
+            buildcache.put('macarm64-obj', k, {'o': o})
+        return r
     stot = sum(os.path.getsize(f) for f in srcs); sdone = 0; bad = []
     with cf.ThreadPoolExecutor(JOBS) as ex:
         for f, r in zip(srcs, ex.map(one, srcs)):
@@ -345,6 +396,7 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
     if r.returncode: print('\n'.join([l for l in (r.stdout + r.stderr).splitlines() if 'error' in l or 'Undefined' in l or '"_' in l or 'referenced from' in l][:20])); sys.exit('link failed')
     progress('compile', 1, 1); shutil.rmtree('obj', ignore_errors=True)
     subprocess.run(['bash', '-s'], input=f'cd "{L}" && ' + script.split('\n', 1)[1], text=True, check=True)
+    if ARCH == 'arm64': shader_helpers(L, name, order, files)
     if _cefb:   # the CEF framework and the helper bundles its subprocesses start from
         _cefgen.helpers(f'{L}/{name}.app', name, ARCH, _cefb['dist'])
         _c = subprocess.run(['codesign', '-s', '-', '-f', f'{L}/{name}.app'], capture_output=True, text=True)

@@ -3,7 +3,7 @@
 
   port_setup.py scan <game folder> [--exe <program>] [--launcher <program>]    one JSON object: programs, files to translate, Steam, advice
   port_setup.py save <port folder> < settings.json      port.json, modules.args and options.args
-  port_setup.py build <port folder> --for mac|iphone    runs build_ios.py with those files
+  port_setup.py build <port folder> --for mac|iphone    runs the builder with those files (daisy64.py for a 64-bit Mac, build_ios.py otherwise)
   port_setup.py add <port folder> <file>                take a Microsoft library the game lacks out of its installer
   port_setup.py why <port folder>                       what the Mac app's last run says about how the game ended
   port_setup.py export <port folder> <new.zip>          settings, logs and a summary, to send to someone who can help
@@ -762,13 +762,69 @@ def kept_shaders(dest, port):
     return len(list(kept.glob("*.recipe")))
 
 
+def build_port_mac64(dest, port, folder, started):
+    """Build a 64-bit game as a native ARM64 Mac app with tools/daisy64.py. The same progress.json and log that the
+    Transplant app follows are written here, so a build started from a terminal appears in its window."""
+    name = app_name(port["title"])
+    out = dest / "mac"
+    exe = Path(folder) / port["exe"]
+    command = [sys.executable, "-I", "-B", "-u", str(HERE / "tools" / "daisy64.py"),
+               str(exe.parent), exe.name, name, "--arch", "arm64", "--top", str(folder)]
+    launch = launch_args(port["launch"])
+    if launch:
+        command.append("--args=" + ",".join(launch))
+    jobs = free_jobs()
+    env = dict(os.environ, DAISY_ARCH="arm64", DAISY_OUT=str(out), DAISY_JOBS=str(jobs))
+    env.setdefault("DAISY_SYS", "/Applications/DAISY.app/Contents/Resources/kit/sys")
+    env.setdefault("DAISY_BUILD_CACHE", str(dest.parent / "mac64-build-cache"))
+    print("$ " + shlex.join(command), flush=True)
+    print(f"Compile jobs: {jobs}, for the memory that is free now", flush=True)
+    note = dest / "built-mac.json"
+    record = {"for": "mac", "started": now(), "transplant": transplant_version(), "settings": port,
+              "modules": [port["exe"], "--auto"], "options": [], "added": [], "missing": [], "videos": 0,
+              "videos_without_copy": 0, "jobs": jobs, "result": "stopped before the end"}
+    note.write_text(json.dumps(record, indent=1, ensure_ascii=False))
+    tail = []
+    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                             env=env, start_new_session=True)
+    started(child)
+    with open(dest / "mac.log", "w") as log:
+        Status.now.set(log=True)
+        for text in child.stdout:
+            log.write(text)
+            log.flush()
+            text = text.rstrip("\n")
+            print(text, flush=True)
+            tail = (tail + [text])[-200:]
+            if m := re.match(r"@P (data|rewrite|compile) ([0-9.]+)$", text):
+                stage, v = m.group(1), float(m.group(2))
+                if stage == "data":
+                    say("data", 0.01 + 0.04 * v, "Copying the game files")
+                elif stage == "rewrite":
+                    say("translate", 0.05 + 0.20 * v, "Translating the game")
+                else:
+                    say("compile", 0.25 + 0.70 * v, "Compiling the translated game")
+    failed = child.wait()
+    record.update(ended=now(), result="failed: " + explain(tail) if failed else "finished")
+    note.write_text(json.dumps(record, indent=1, ensure_ascii=False))
+    if failed:
+        raise Problem(explain(tail))
+    app = out / f"{name}.app"
+    if not app.exists():
+        raise Problem("The build finished without making the app")
+    steam = next((t.split(": ", 1)[1] for t in tail if t.startswith("steam bridge: ")), "")
+    done = {"for": "mac", "app": str(app), "ipa": "", "zip": "", "zip_bytes": 0,
+            "game_files": port["game_files"], "steam": steam, "added": []}
+    say("done", 1.0, "Done")
+    Status.now.set(done=done)
+    print("@DONE " + json.dumps(done), flush=True)
+
+
 def build_port(dest, target):
     try:
         port = checked(json.loads((dest / PORT).read_text()))
     except (OSError, ValueError) as e:
         raise Problem(f"The port's settings cannot be read: {e}")
-    if target == "mac" and port["bits"] == 64:
-        raise Problem("64-bit games build for iPhone and iPad only here. Use the DAISY app for the Mac")
     for exe in filter(None, (port["exe"], launcher_of(port))):
         rc, stop, _ = intake("--packer-stop", port["folder"], exe)
         if rc or stop:
@@ -800,6 +856,11 @@ def build_port(dest, target):
         except (Problem, OSError) as e:
             print(f"The Transplant app will not list this game: {e}", flush=True)
     folder = port["folder"]
+    if target == "mac" and port["bits"] == 64:
+        def build_started(p):
+            nonlocal child
+            child = p
+        return build_port_mac64(dest, port, folder, build_started)
     runtime, without = runtime_files(dest, port)
     added = [os.path.basename(a) for a in runtime]
     videos, silent = videos_for(dest, port)

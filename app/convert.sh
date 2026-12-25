@@ -912,7 +912,7 @@ if [ "$bits" = 64 ] && grep -qail 'd3d11\.dll' "$f"/*.[eE][xX][eE] "$f"/*.[dD][l
     # and refuses to sign the app
     H11="$B/$n.app/Contents/Helpers"; X11="$B/$n.app/Contents/Resources/dx"; mkdir -p "$H11" "$X11/tools" "$X11/pe2mac"
     cp -R "$R/py/x86_64" "$X11/py" && cp "$K/kit/tools/dxone.py" "$X11/tools/" && cp "$K/kit/pe2mac/dxbc.py" "$X11/pe2mac/" || { echo "FAILED: could not add the Direct3D 11 shader tool"; exit 1; }
-    printf '#!/bin/sh\nPATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH\nd="${0%%/*}/../Resources/dx"\nPYTHONDONTWRITEBYTECODE=1 exec "$d/py/bin/python3" -I -B "$d/tools/dxone.py" "$@"\n' > "$H11/dxshader"; chmod 755 "$H11/dxshader"    # a program that compiles HLSL while it runs (D3DCompile; OBS builds every effect this way) gets the vkd3d-shader
+    printf '#!/bin/sh\nPATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH\nd="${0%/*}/../Resources/dx"\nPYTHONDONTWRITEBYTECODE=1 exec "$d/py/bin/python3" -I -B "$d/tools/dxone.py" "$@"\n' > "$H11/dxshader"; chmod 755 "$H11/dxshader"    # a program that compiles HLSL while it runs (D3DCompile; OBS builds every effect this way) gets the vkd3d-shader
     # compiler (LGPL-2.1, from the Wine project, unmodified; its licence goes with it)
     if grep -qail 'd3dcompiler' "$f"/*.[eE][xX][eE] "$f"/*.[dD][lL][lL] 2>/dev/null; then
         if [ "$experimental" = 1 ] && [ ! -f "$R/bin/hlslc" ]; then
