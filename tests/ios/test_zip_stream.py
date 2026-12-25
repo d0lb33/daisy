@@ -76,6 +76,17 @@ class ZipStreamTest(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, "ok\n"), r.stderr)
         self.assertFalse(list(self.tmp.rglob("*.daisy-zip")))
 
+    def test_many_files(self):
+        """A game with tens of thousands of files opens soon: the work must not grow with the square of their number."""
+        for k in range(15000):
+            p = self.game / f"Loose/{k // 500}/{k}.txt"
+            if k % 500 == 0:
+                p.parent.mkdir(parents=True)
+            p.write_bytes(b"%d" % k)
+        game_data.write_manifest(self.game, self.manifest, "Test", ["Game.exe"])
+        game_data.write_zip(self.game, self.zip)
+        subprocess.run([self.exe, self.manifest, self.tmp / "Root", self.zip, "open"], check=True, timeout=15, capture_output=True)   # 7 seconds, and 22 when it did
+
     def test_in_blocks(self):
         game_data.write_zip(self.game, self.zip)
         with zipfile.ZipFile(self.zip) as z:

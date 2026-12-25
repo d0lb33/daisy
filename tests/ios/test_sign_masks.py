@@ -54,6 +54,33 @@ class SignMasks(unittest.TestCase):
                 if after: self.assertIn('\n'.join(after), out)
                 else: self.assertIn(before, out)
 
+    def test_unlike_lanes(self):
+        """A constant with a NaN in some lanes only, as clang makes for a number with a zero beside it."""
+        for before, words in (
+            ('\tmovi\td0, #0x000000ffffffff\n\tfneg.2s\tv0, v0', (0x800000007fffffff, 0)),
+            ('\tmovi.2d\tv3, #0x000000ffffffff\n\tfneg.4s\tv0, v3', (0x800000007fffffff, 0x800000007fffffff)),
+            ('\tmovi\td0, #0xffffffffffffffff\n\tfneg.2d\tv0, v0', (0x7fffffffffffffff, 0x8000000000000000)),
+        ):
+            with self.subTest(before), tempfile.TemporaryDirectory() as d:
+                asm, n = sign_masks.fix('\t.section\t__TEXT,__text,regular,pure_instructions\n\t.globl\t_f\n\t.p2align\t2\n_f:\n' + before + '\n\tret\n\t.subsections_via_symbols\n')
+                self.assertEqual(n, 1)
+                s, c, exe = (os.path.join(d, x) for x in ('f.s', 'm.c', 'm'))
+                with open(s, 'w') as f: f.write(asm)
+                with open(c, 'w') as f: f.write('''
+#include "x86cpu.h"
+#include <arm_neon.h>
+#include <stdio.h>
+uint8_t *pe2_mem;
+uint64x2_t f(void);
+int main(void) {
+    uint64_t was = a64_fpcr(); a64_fpmode(was | A64_AH);
+    uint64x2_t v = f();
+    a64_fpmode(was); printf("%llx %llx", v[0], v[1]); return 0;
+}''')
+                subprocess.run(['clang', '-arch', 'arm64', '-w', '-DA64_PINNED_REGS=1', '-I', os.path.join(ROOT, 'runtime', 'arm64'),
+                                '-I', os.path.join(ROOT, 'runtime'), s, c, '-o', exe], check=True)
+                self.assertEqual(subprocess.run([exe], capture_output=True, text=True).stdout, '%x %x' % words)
+
     def test_two_ways(self):
         with self.assertRaises(ValueError):
             sign_masks.fix('_f:\n\tcbz\tw0, L1\n\tmovi.2d\tv0, #0xffffffffffffffff\n\tb\tL2\nL1:\n\tfadd.2d\tv0, v1, v2\nL2:\n\tfneg.2d\tv0, v0\n\tret')

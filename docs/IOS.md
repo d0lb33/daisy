@@ -154,15 +154,20 @@ The third step is for geometry and tessellation stages, which are merged into on
 
 ### Steam in 64-bit programs
 
-A 64-bit Steam game can use `--steam account`. Steam on the Mac confirms that the signed-in account owns the game, and the app keeps that profile in the Keychain for offline play. `w64/steam_account.c` answers the game's Steam calls; without a verified profile, `w64/steam_none.c` reports that Steam is unavailable. The game's own `steam_api64.dll` is not translated.
+There is no Steam client on iOS, so `w64/steam_none.c` answers for `steam_api64.dll`. The game's own copy is not translated.
+
+- `--steam account --steam-appid <ID>`: Steam on the Mac, open and signed in, confirms during the build that the account owns the game. The app then keeps that profile in the Keychain (`ios/SteamProfile.m`), and `w64/steam_account.c` answers as Steam does offline. The player is known and owns this game. There are no friends, achievements, cloud saves, DLC or online servers, and no ticket is made up.
+- Without it, starting Steam fails, nobody is signed in and nothing is owned. A game that continues without Steam runs; one that requires it stops.
 
 A 64-bit program protected with SteamStub v3 needs `--steam account`. Transplant verifies ownership first, then unpacks working copies of the executable and any protected DLLs under the build output for translation; the game folder is not changed. Supported versions are x64 3.0.0, 3.1.0 and 3.1.2.
+
+`--prepare-wifi` and `--steam game` are for 32-bit programs. `tests/ios/steam64.sh <booted simulator UDID> <App ID you own>` checks both cases with a small program.
 
 ## Scope & License
 
 - **32-bit Windows (`x86` → `arm64`):** Supported end-to-end via `pe2mac/lift_a64.py`, `ios/`, and `tools/build_ios.py` (including Keychain-backed `--provision-steam` and `--prepare-wifi`).
 - **64-bit Windows (`PE32+` / `w64` → `arm64`):** Supported end-to-end in `tools/build_ios.py` (`--sdk iphoneos | iphonesimulator | both`) via `pe2mac/lift_a64.py`, `tools/a64thunks.py`, iOS-ported `w64/`, and `ios/AppHost64.m` (D3D9/D3D11/D3D12, GDI/GDI+, WASAPI/WinMM, XInput), with Keychain-backed Steam ownership verification through `--steam account`. Desktop OpenGL (WGL) is not supported yet. A Unity game runs on an iPhone at the default module addresses ([results](../games/README.md)).
-- **License:** Inherited from upstream DAISY (**PolyForm Noncommercial 1.0.0**). Personal/non-commercial use only; never redistribute game assets. SteamStub unpacking is only for games you own, after Steam confirms ownership.
+- **License:** Inherited from upstream DAISY (**PolyForm Noncommercial 1.0.0**). Personal/non-commercial use only; never redistribute game assets or bypass copy protection/DRM. SteamStub unpacking is only for games you own, after Steam confirms ownership.
 
 ### Keeping game files out of the app
 

@@ -91,6 +91,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         CHECK(argc == 5);
         manifest = [NSURL fileURLWithPath:@(argv[1])]; root = [NSURL fileURLWithPath:@(argv[2])]; zipURL = [NSURL fileURLWithPath:@(argv[3])];
+        if (!strcmp(argv[4], "open")) { install(game(YES)); return 0; }       /* how long that takes, for a game with many files */
         big = strdup(inData(@"Data/big.pak").fileSystemRepresentation);
         original = strdup([@(argv[4]) stringByAppendingPathComponent:@"Data/big.pak"].fileSystemRepresentation);
 

@@ -19,7 +19,7 @@ run() {     # options, then what the log must say
     rm -rf "$tmp/out"
     "$py" -I -B tools/build_ios.py "$tmp/Game" "$tmp/out" steam64.exe --auto --name Steam64Test --bundle-id $id --device-family universal --sdk iphonesimulator --build "$@" > "$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
     xcrun simctl install "$udid" "$tmp/out/Derived/Build/Products/Release-iphonesimulator/Steam64Test.app"
-    xcrun simctl launch "$udid" $id > /dev/null
+    SIMCTL_CHILD_PE2_PLAY=1 xcrun simctl launch "$udid" $id > /dev/null
     local log; log="$(xcrun simctl get_app_container "$udid" $id data)/Documents/DAISY Logs/Current.log"
     for _ in $(seq 20); do sleep 1; grep -q "steam64: " "$log" 2>/dev/null && break; done
     grep -E "^steam|steam64" "$log" || tail -20 "$log"
