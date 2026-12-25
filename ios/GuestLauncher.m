@@ -149,12 +149,15 @@ static void run(const char *root, const char *game, DaisyEnd *end) {
     fflush(NULL);
 }
 
+static int borrowed(void) { return pe2_window_borrowed; }
 static int end(void) {
     silence();
     int left = pe2_end_program(2);
+    if (pe2_window_borrowed) left = pe2_quiet_program(5);
     // only now its windows: a thread that still ran would have found them gone in the middle of a message
     dispatch_sync(dispatch_get_main_queue(), ^{ pe2_ios_remove_windows(); });
     if (left) fprintf(stderr, "launcher: %d of its threads still run; its memory stays\n", left);
+    else if (pe2_window_borrowed) usleep(250000);       // the graphics chip's last pictures: their handlers note them in this memory
     else pe2_drop_window();
     return left;
 }
@@ -164,6 +167,6 @@ __attribute__((visibility("default"))) const DaisyLauncherGuest *daisy_launcher_
     host = *h;
     static DaisyLauncherGuest guest;
     guest = (DaisyLauncherGuest){pe2_program_exe, pe2_ios_attach_windows, pe2_ios_handle_presses,
-                                 pe2_ios_wants_mouse_lock, run, pe2_handoff_age, leaveIt, pe2_handoff_ready, end};
+                                 pe2_ios_wants_mouse_lock, pe2_lend_window, borrowed, run, pe2_handoff_age, leaveIt, pe2_handoff_ready, end};
     return &guest;
 }

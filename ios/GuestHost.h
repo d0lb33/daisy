@@ -67,13 +67,17 @@ typedef struct {
     void (*attach)(UIView *root);       // main thread, before run
     NSSet<UIPress *> *(*presses)(NSSet<UIPress *> *presses, BOOL down);
     BOOL (*wantsMouseLock)(void);
+    // Before run: the game's memory, for a launcher that finds no room for its own. borrowed: it runs there.
+    void (*lend)(uint8_t *base, uint64_t from, uint64_t size);
+    int (*borrowed)(void);
     // Runs it until it ends, however it does, or until leave. game: the program it may start.
     void (*run)(const char *root, const char *game, DaisyEnd *end);
     double (*asked)(void);              // seconds since it asked for the game, or -1
     void (*leave)(void);                // the player does not wait for it to end
     int (*next)(pe2_handoff *what);     // what it asked for, once it has ended
     int (*end)(void);                   // not on the main thread: stops its sound and threads, then removes its windows and gives
-                                        // its memory back; the number of threads that did not stop
+                                        // its memory back; the number of threads that did not stop.
+                                        // Borrowed memory is the app's to empty, and only when that number is 0
 } DaisyLauncherGuest;
 
 typedef const DaisyLauncherGuest *(*DaisyLauncherEntry)(const DaisyHost *host, uint32_t size);

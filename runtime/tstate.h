@@ -19,7 +19,7 @@ static void wake(void) { pthread_cond_broadcast(&g_wc); }
 /* a thread's state for the collector's stop (SuspendThread below): guest = runs program code; poll = a stop is
    asked; hard = suspensions by the collector, how = 1 stopped by thread_suspend, 2 parked or in a native; port = its
    own send right to the thread; cpu = its lifted register file (arm64) */
-struct pe2_ts { atomic_int guest; volatile uint32_t poll; int exited, hard, how; mach_port_t port; void *cpu; struct pe2_ts *next; };
+struct pe2_ts { atomic_int guest, parked; volatile uint32_t poll; int exited, hard, how; mach_port_t port; void *cpu; struct pe2_ts *next; };
 static pthread_mutex_t g_spm = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_spc = PTHREAD_COND_INITIALIZER;
 static pthread_key_t g_tskey; static pthread_once_t g_tsonce = PTHREAD_ONCE_INIT;
 static __thread pe2_ts *t_ts;
@@ -48,7 +48,9 @@ static int polled(const pe2_ts *ts) { return __atomic_load_n(&ts->poll, __ATOMIC
 static void park(pe2_ts *ts) {
     pthread_mutex_lock(&g_spm);
     pthread_cond_broadcast(&g_spc);
+    atomic_store(&ts->parked, 1);
     while (polled(ts)) pthread_cond_wait(&g_spc, &g_spm);
+    atomic_store(&ts->parked, 0);
     pthread_mutex_unlock(&g_spm);
 }
 /* this thread goes back to program code (guest = g): it parks first while a stop is asked of it */

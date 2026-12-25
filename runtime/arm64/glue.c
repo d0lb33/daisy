@@ -81,6 +81,84 @@ static int find_own_image(uint64_t *out_lo, uint64_t *out_hi) {
 #if TARGET_OS_IOS
 static volatile uint32_t g_alias_probe = 0x12345678u;
 
+/* An iPhone gives an app without the extended address space room for one window. A launcher then runs in the one the app has
+   already taken for the game, which has not used it yet (guest_launch.h). iOS does not let every mapping be replaced, so
+   nothing that is there is: the launcher's image goes behind the alias of the game's, and only plain memory is emptied. */
+static uint64_t window_size;             /* how much of the window is ours: all of it, or as far as the image's alias */
+static uint64_t alias_end;               /* where that alias ends */
+static uint8_t *lent; static uint64_t lent_from, lent_size;
+static char why_not[160];                /* why there is no second window, for the log */
+int pe2_window_borrowed;
+void pe2_lend_window(uint8_t *base, uint64_t from, uint64_t size) { lent = base; lent_from = from; lent_size = size; }
+uint64_t pe2_window_bytes(void) { return window_size; }
+uint64_t pe2_window_alias_end(void) { return alias_end; }
+
+/* This binary's segments at `to`, where nothing is. What the program can only read is a copy, so no code is mapped twice;
+   what the runtime writes is shared. */
+static kern_return_t place_image(uint64_t lo, vm_address_t to, const char **what) {
+    extern const struct mach_header_64 __dso_handle;
+    const struct mach_header_64 *h = &__dso_handle;
+    const struct load_command *lc = (const struct load_command *)(h + 1);
+    mach_port_t task = mach_task_self();
+    uint64_t slide = 0; int slid = 0;
+    for (uint32_t i = 0; i < h->ncmds; i++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize)) {
+        const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+        if (lc->cmd != LC_SEGMENT_64 || !sg->vmsize || !strcmp(sg->segname, "__PAGEZERO") || !strcmp(sg->segname, "__LINKEDIT")) continue;
+        if (!slid) { if (strcmp(sg->segname, "__TEXT")) continue; slide = (uint64_t)(uintptr_t)h - sg->vmaddr; slid = 1; }
+        uint64_t from = sg->vmaddr + slide; vm_address_t dst = to + (from - lo); kern_return_t kr = KERN_FAILURE;
+        *what = sg->segname;
+        if (strcmp(sg->segname, "__DATA_CONST") && (sg->initprot & VM_PROT_WRITE)) {
+            vm_prot_t cur = 0, max = 0;
+            kr = vm_remap(task, &dst, (vm_size_t)sg->vmsize, 0, VM_FLAGS_FIXED, task, (vm_address_t)from, FALSE, &cur, &max, VM_INHERIT_SHARE);
+        } else if ((kr = vm_allocate(task, &dst, (vm_size_t)sg->vmsize, VM_FLAGS_FIXED)) == KERN_SUCCESS) {
+            memcpy((void *)dst, (const void *)(uintptr_t)from, sg->vmsize);
+            mprotect((void *)dst, sg->vmsize, PROT_READ);
+        }
+        if (kr != KERN_SUCCESS) return kr;
+    }
+    return KERN_SUCCESS;
+}
+static int borrow_window(char *err, size_t errcap) {
+    uint64_t lo = 0, hi = 0; char m[256];
+    if (find_own_image(&lo, &hi) != 0) { set_win_err(err, errcap, "the launcher's image could not be found"); return -1; }
+    mach_port_t task = mach_task_self();
+    vm_size_t n = (vm_size_t)(hi - lo); const char *what = "no room"; kern_return_t kr = KERN_NO_SPACE;
+    for (uint64_t at = (lent_from + 0xfffff) & ~0xfffffull; at + n <= WINDOW - 0x1000000; at += 0x1000000) {
+        vm_address_t to = (vm_address_t)lent + at, probe = to;
+        if (at + n <= lent_size) vm_deallocate(task, to, n);         /* reserved, and never used */
+        if (vm_allocate(task, &probe, n, VM_FLAGS_FIXED) != KERN_SUCCESS) continue;
+        vm_deallocate(task, probe, n);
+        if ((kr = place_image(lo, to, &what)) != KERN_SUCCESS) { vm_deallocate(task, to, n); continue; }
+        /* pe2_a32 counts from PE2_HOSTALIAS: a start that much lower gives the addresses of this place */
+        pe2_img_lo = lo - (at - PE2_HOSTALIAS); pe2_img_hi = hi;
+        pe2_mem = lent;
+        pe2_window_borrowed = 1;
+        fprintf(stderr, "pe2: the launcher runs in the game's memory, its image at %#llx (%s)\n", (unsigned long long)at, why_not);
+        return 0;
+    }
+    snprintf(m, sizeof m, "no place in the game's memory: %s: %s; no window of its own: %s", what, mach_error_string(kr), why_not);
+    set_win_err(err, errcap, m);
+    return -1;
+}
+/* The app's window as it was before the launcher ran in it. The alias of the app's own image was not touched. */
+int pe2_reset_window(char *err, size_t errcap) {
+    const char *how = "mmap";
+    if (mmap(pe2_mem, PE2_HOSTALIAS, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
+        int e = errno; vm_address_t base = (vm_address_t)pe2_mem;
+        kern_return_t kr = vm_deallocate(mach_task_self(), base, PE2_HOSTALIAS);
+        if (kr == KERN_SUCCESS) kr = vm_allocate(mach_task_self(), &base, PE2_HOSTALIAS, VM_FLAGS_FIXED);
+        if (kr != KERN_SUCCESS) {
+            char m[160]; snprintf(m, sizeof m, "its memory could not be emptied (%s; %s)", strerror(e), mach_error_string(kr));
+            set_win_err(err, errcap, m);
+            return -1;
+        }
+        how = "vm_allocate";
+    }
+    if (mprotect(pe2_mem, 0x10000, PROT_NONE)) fprintf(stderr, "pe2: the first page stays readable: %s\n", strerror(errno));
+    fprintf(stderr, "pe2: the guest window is empty again (%s)\n", how);
+    return 0;
+}
+
 int pe2_arm64_init_window(char *err, size_t errcap) {
     if (pe2_mem) return 0;
     uint64_t lo = 0, hi = 0;
@@ -92,17 +170,19 @@ int pe2_arm64_init_window(char *err, size_t errcap) {
     uintptr_t probe_off = (uintptr_t)&g_alias_probe - (uintptr_t)lo;
     mach_port_t task = mach_task_self();
     /* On iOS/iPadOS, try 4 GB-aligned bases starting at 4 GiB upward using public vm_allocate/vm_remap. */
-    for (uint64_t mult = 1; mult <= 512; mult++) {
+    int places = 0; kern_return_t refused = KERN_SUCCESS;
+    for (uint64_t mult = lent && getenv("PE2_ONE_WINDOW") ? 513 : 1; mult <= 512; mult++) {
         vm_address_t base = (vm_address_t)(mult * WINDOW);
         vm_address_t start = base;
         if (vm_allocate(task, &start, PE2_HOSTALIAS, VM_FLAGS_FIXED) != KERN_SUCCESS) continue;
+        places++;
         if (mprotect((void *)base, 0x10000, PROT_NONE) != 0) {
             vm_deallocate(task, base, PE2_HOSTALIAS);
             continue;
         }
         vm_address_t dst = base + PE2_HOSTALIAS;
         vm_prot_t cur = 0, max = 0;
-        if (vm_remap(task, &dst, img_sz, 0, VM_FLAGS_FIXED, task, (vm_address_t)lo, FALSE, &cur, &max, VM_INHERIT_SHARE) != KERN_SUCCESS) {
+        if ((refused = vm_remap(task, &dst, img_sz, 0, VM_FLAGS_FIXED, task, (vm_address_t)lo, FALSE, &cur, &max, VM_INHERIT_SHARE)) != KERN_SUCCESS) {
             vm_deallocate(task, base, PE2_HOSTALIAS);
             continue;
         }
@@ -119,17 +199,24 @@ int pe2_arm64_init_window(char *err, size_t errcap) {
             vm_deallocate(task, base, PE2_HOSTALIAS);
             continue;
         }
-        vm_address_t rest = (dst + img_sz + 0xffffu) & ~(vm_address_t)0xffffu;
+        vm_address_t rest = (dst + img_sz + 0x3fffu) & ~(vm_address_t)0x3fffu;     /* no page is left between them */
+        alias_end = window_size = rest - base;
         if (rest < base + WINDOW) {
             vm_address_t tail = rest;
             vm_size_t tlen = (vm_size_t)(base + WINDOW - rest);
-            if (vm_allocate(task, &tail, tlen, VM_FLAGS_FIXED) == KERN_SUCCESS)
+            if (vm_allocate(task, &tail, tlen, VM_FLAGS_FIXED) == KERN_SUCCESS) {
                 mprotect((void *)tail, tlen, PROT_NONE);
+                window_size = WINDOW;
+            }
         }
         pe2_mem = (uint8_t *)base;
         pe2_img_lo = lo;
         pe2_img_hi = hi;
         return 0;
+    }
+    if (lent) {
+        snprintf(why_not, sizeof why_not, "%d free places for one of its own, %s", places, places ? mach_error_string(refused) : "none tried");
+        return borrow_window(err, errcap);
     }
     set_win_err(err, errcap, "cannot map the 4 GB guest window on iOS/iPadOS");
     return -1;

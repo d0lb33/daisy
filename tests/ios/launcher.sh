@@ -49,11 +49,13 @@ play() {    # mode, what the log says at the end
     stop
     if ! grep -qF "$2" "$log" || grep -q FAILED "$log" || ! grep -q 'runtime stopped in .* 0 threads left' "$log"; then
         echo "FAILED: ${1:-launcher and game}, on $where"; cut -c1-200 "$log"; exit 1; fi
+    [ -z "${PE2_ONE_WINDOW:-}" ] || grep -qF "ran in the game's memory" "$log" || { echo "FAILED: the launcher had memory of its own"; exit 1; }
 }
-for i in $(seq "${RUNS:-3}"); do
+for i in $(seq "${RUNS:-3}"); do for one in "" 1; do       # 1: in the game's memory, as on an iPhone with room for one window
+    if [ -n "$one" ]; then export PE2_ONE_WINDOW=1 SIMCTL_CHILD_PE2_ONE_WINDOW=1; else unset PE2_ONE_WINDOW SIMCTL_CHILD_PE2_ONE_WINDOW; fi
     play "" "exited (code 123"; grep -qF 'child: all of it arrived' "$log"
     grep -qF 'unsupported: this program waits for C:\data\bin\child.exe' "$log"
     grep -qF 'cannot start "gone.exe"' "$log"
     play thread "exited (code 123"; play none "closed without starting the game (code 5)"
-done
+done; done
 echo "launcher: passed on $where"

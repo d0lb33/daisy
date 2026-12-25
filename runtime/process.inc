@@ -212,3 +212,32 @@ int pe2_end_program(double seconds) {
         usleep(1000);
     }
 }
+
+/* The next program gets this one's memory, so a thread that is in a Windows function must not come back and write its result
+   there. One that parks is done. One that has only waited in the kernel, for longer than a picture or a file takes, is
+   suspended for good: by then it holds none of the system's locks. */
+int pe2_quiet_program(double seconds) {
+    enum { MAX = 256 }; static struct { pe2_ts *ts; double since; uint64_t ran; int stopped; } seen[MAX];
+    pe2_ts *self = t_ts; double end = secs() + seconds; int left;
+    memset(seen, 0, sizeof seen);
+    for (;;) {
+        double now = secs(); left = 0;
+        pthread_mutex_lock(&g_wl);
+        for (pe2_ts *t = g_ts_all; t; t = t->next) {
+            if (t == self || t->exited || !t->port || atomic_load(&t->parked)) continue;
+            int i = 0; while (i < MAX && seen[i].ts && seen[i].ts != t) i++;
+            if (i == MAX) { left++; continue; }
+            if (seen[i].stopped) continue;
+            thread_basic_info_data_t b; mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT;
+            if (thread_info(t->port, THREAD_BASIC_INFO, (thread_info_t)&b, &c)) { left++; continue; }
+            uint64_t ran = 1000000ull * (uint64_t)(b.user_time.seconds + b.system_time.seconds) + (uint64_t)(b.user_time.microseconds + b.system_time.microseconds);
+            if (!seen[i].ts || seen[i].ran != ran || b.run_state != TH_STATE_WAITING || atomic_load(&t->guest)) {
+                seen[i].ts = t; seen[i].ran = ran; seen[i].since = now;
+            } else if (now - seen[i].since > 1.1 && thread_suspend(t->port) == KERN_SUCCESS) { seen[i].stopped = 1; continue; }
+            left++;
+        }
+        pthread_mutex_unlock(&g_wl);
+        if (!left || now > end) return left;
+        usleep(10000);
+    }
+}

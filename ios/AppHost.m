@@ -126,6 +126,7 @@ static NSString *runLauncher(NSURL *root, UIViewController *over) {
     char game[600];
     snprintf(game, sizeof game, "%s\\%s", pe2_gamedir_win, pe2_module_rel(pe2_program_exe));
     DaisyEnd end = {0};
+    guest->lend(pe2_mem, pe2_window_alias_end(), pe2_window_bytes());
     guest->run(root.fileSystemRepresentation, game, &end);
     BOOL go = guest->next(&next);
     dispatch_sync(dispatch_get_main_queue(), ^{
@@ -140,6 +141,12 @@ static NSString *runLauncher(NSURL *root, UIViewController *over) {
     launcherEnded = YES;
     NSLog(@"[DAISY iOS] %s ended (code %u); its runtime stopped in %.2f s, %d threads left%s%s", guest->program,
           end.code, CACurrentMediaTime() - t, left, go ? ". Starting " : "", go ? next.exe : "");
+    if (guest->borrowed()) {
+        char why[160] = "it did not stop";
+        if (left || pe2_reset_window(why, sizeof why))
+            return [NSString stringWithFormat:@"The game could not take over from %s: %s.\nClose this app and open it again.", guest->program, why];
+        NSLog(@"[DAISY iOS] %s ran in the game's memory, which is empty again", guest->program);
+    }
     if (go) return nil;
     return [NSString stringWithFormat:@"%s closed without starting the game (code %u).\nClose this app and open it again to go back to it.",
             guest->program, end.code];

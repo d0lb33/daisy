@@ -23,3 +23,12 @@ int pe2_end_program(double seconds);
 extern volatile int pe2_over;           /* it has been stopped */
 int pe2_halt(void);                     /* where a Windows function calls the program: does not return once it has (tstate.h) */
 void pe2_drop_window(void);             /* gives the ended program's memory back; its addresses stay taken, and read as zero */
+/* One window for both programs, where the device has no room for a second (glue.c, iOS). The app lends the launcher the
+   game's before the game has used it, and empties it once nothing of the launcher can write there any more. */
+void pe2_lend_window(uint8_t *base, uint64_t from, uint64_t size);     /* from: behind the alias of the app's image; size: what is reserved */
+uint64_t pe2_window_alias_end(void);
+uint64_t pe2_window_bytes(void);
+extern int pe2_window_borrowed;
+int pe2_reset_window(char *err, size_t errcap);
+int pe2_quiet_program(double seconds);  /* after pe2_end_program: threads still in a Windows function are stopped there for good.
+                                           Returns how many could not be */
