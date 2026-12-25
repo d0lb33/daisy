@@ -794,8 +794,22 @@ COM(D3DTexture, AddDirtyRect, 2) { return D3D_OK; }
 COM(D3DCube, LockRect, 6) { res *t = R(a[0]); t->locked_off = a[5]; return lock_rect(t, a[2], a[1], a[3], a[4]); }
 COM(D3DCube, UnlockRect, 3) { @autoreleasepool { res *t = R(a[0]); if (!(t->locked_off & 0x10)) upload_sub(g_dev, t, a[2], a[1]); return D3D_OK; } }
 COM(D3DCube, AddDirtyRect, 3) { return D3D_OK; }
-COM(D3DVolTex, LockBox, 5) { @autoreleasepool { res *t = R(a[0]); uint32_t pitch, slice; uint8_t *p = lock_sub(g_dev, t, a[1], 0, &pitch, &slice); uint32_t *o = P(a[2]); o[0] = pitch; o[1] = slice; PUTPTR(A32(o + 2), p); return D3D_OK; } }
-COM(D3DVolTex, UnlockBox, 2) { @autoreleasepool { upload_sub(g_dev, R(a[0]), a[1], 0); return D3D_OK; } }
+/* D3DBOX is left, top, right, bottom, front, back. The pointer is to its corner: a program may fill a volume one slice at a time. */
+static uint32_t lock_box(res *t, uint32_t l, uint32_t out, uint32_t box, uint32_t flags) {
+    if (l >= t->levels || !out) return D3DERR_INVALIDCALL;
+    uint32_t w, h, dd, pitch, slice; level_dims(t, l, &w, &h, &dd);
+    const uint32_t *b = box ? P(box) : 0;
+    if (b && (b[0] >= b[2] || b[1] >= b[3] || b[4] >= b[5] || b[2] > w || b[3] > h || b[5] > dd)) return D3DERR_INVALIDCALL;
+    uint8_t *p = lock_sub(g_dev, t, l, 0, &pitch, &slice);
+    if (b) p += (size_t)b[4] * slice + b[1] / t->fi->block * pitch + b[0] / t->fi->block * t->fi->bpp;
+    TR("d3d: LockBox %ux%ux%u fmt %#x level %u box %d [%u,%u,%u,%u,%u,%u] flags %#x\n", t->w, t->h, t->d, t->fmt, l, b != 0,
+       b ? b[0] : 0, b ? b[1] : 0, b ? b[2] : w, b ? b[3] : h, b ? b[4] : 0, b ? b[5] : dd, flags);
+    uint32_t *o = P(out); o[0] = pitch; o[1] = slice; PUTPTR(A32(o + 2), p);
+    t->locked_off = flags;
+    return D3D_OK;
+}
+COM(D3DVolTex, LockBox, 5) { @autoreleasepool { return lock_box(R(a[0]), a[1], a[2], a[3], a[4]); } }
+COM(D3DVolTex, UnlockBox, 2) { @autoreleasepool { res *t = R(a[0]); if (a[1] >= t->levels) return D3DERR_INVALIDCALL; if (!(t->locked_off & 0x10)) upload_sub(g_dev, t, a[1], 0); return D3D_OK; } }
 COM(D3DVolTex, AddDirtyBox, 2) { return D3D_OK; }
 COM(D3DVolume, QueryInterface, 3) { return E_NOINTERFACE; }
 COM(D3DVolume, AddRef, 1) { return res_addref(R(a[0])); }
@@ -806,8 +820,8 @@ COM(D3DVolume, GetPrivateData, 4) { return 0x88760866u; }
 COM(D3DVolume, FreePrivateData, 2) { return 0; }
 COM(D3DVolume, GetContainer, 3) { res *s = R(a[0]); res_addref(s->parent); PUTOBJ(a[2], s->parent->obj); return 0; }
 COM(D3DVolume, GetDesc, 2) { res *s = R(a[0]); uint32_t *o = P(a[1]); o[0] = s->fmt; o[1] = 3; o[2] = s->usage; o[3] = s->pool; o[4] = s->w; o[5] = s->h; o[6] = s->d; return 0; }
-COM(D3DVolume, LockBox, 4) { @autoreleasepool { res *s = R(a[0]); uint32_t pitch, slice; uint8_t *p = lock_sub(g_dev, s->parent, s->level, 0, &pitch, &slice); uint32_t *o = P(a[1]); o[0] = pitch; o[1] = slice; PUTPTR(A32(o + 2), p); return 0; } }
-COM(D3DVolume, UnlockBox, 1) { @autoreleasepool { res *s = R(a[0]); upload_sub(g_dev, s->parent, s->level, 0); return 0; } }
+COM(D3DVolume, LockBox, 4) { @autoreleasepool { res *v = R(a[0]); return lock_box(v->parent, v->level, a[1], a[2], a[3]); } }
+COM(D3DVolume, UnlockBox, 1) { @autoreleasepool { res *v = R(a[0]); if (!(v->parent->locked_off & 0x10)) upload_sub(g_dev, v->parent, v->level, 0); return D3D_OK; } }
 COM(D3DSurface, GetContainer, 3) {
     res *s = R(a[0]);
     if (s->parent && s->parent->sub_obj[0] != s->obj) { res_addref(s->parent); PUTOBJ(a[2], s->parent->obj); return 0; }
@@ -941,6 +955,22 @@ COM(IDirect3DDevice9, SetRenderTarget, 3) {
 COM(IDirect3DDevice9, GetRenderTarget, 3) { DEV; res *s = a[1] < 4 ? d->rt[a[1]] : 0; if (!s) return 0x8876086Cu; s->ref++; PUTOBJ(a[2], s->obj); return 0; }
 COM(IDirect3DDevice9, SetDepthStencilSurface, 2) { DEV; res *s = R(a[1]); if (d->ds != s) { enc_end(d); d->ds = s; } return 0; }
 COM(IDirect3DDevice9, GetDepthStencilSurface, 2) { DEV; if (!d->ds) { *(uint32_t *)P(a[1]) = 0; return 0x8876086Cu; } d->ds->ref++; PUTOBJ(a[1], d->ds->obj); return 0; }
+/* Occlusion queries. Metal counts passed pixels into one place at a time, chosen on the encoder. So every encoder, and every
+   query that begins or ends, starts a new counter, and a query is the sum of all counters that started while it was open. */
+enum { VIS_N = 8192 };                /* 64 KB: the largest offset every GPU family takes */
+static void vis_mark(device *d) {
+    if (!d->enc || !d->vis) return;
+    if (!d->vis_open) { [d->enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0]; return; }
+    uint32_t i = d->vis_next++ % VIS_N;
+    ((uint64_t *)d->vis.contents)[i] = 0;
+    [d->enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:i * 8];
+}
+static uint32_t vis_pixels(device *d, const res *r) {
+    uint64_t n = 0;
+    if (!r->qbegun || !d->vis || d->vis_next - r->qfirst > VIS_N) return 100000;   /* unknown: call it visible */
+    for (uint64_t i = r->qfirst; i < r->qlast; i++) n += ((uint64_t *)d->vis.contents)[i % VIS_N];
+    return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+}
 void begin_pass(device *d) {
     if (d->enc) return;
     cmd_begin(d);
@@ -965,7 +995,9 @@ void begin_pass(device *d) {
         }
     }
     d->clear_flags = 0;
+    rp.visibilityResultBuffer = d->vis;
     d->enc = [[d->cmd renderCommandEncoderWithDescriptor:rp] retain]; d->enc_serial++; d->n_pass++;
+    if (d->vis_open) vis_mark(d);
 }
 COM(IDirect3DDevice9, Clear, 7) {
     @autoreleasepool { DEV;
@@ -1237,8 +1269,10 @@ COM(D3DShader, GetFunction, 3) { res *r = R(a[0]); if (a[1]) memcpy(P(a[1]), r->
 
 /* ---------------- queries ---------------- */
 COM(IDirect3DDevice9, CreateQuery, 3) {
+    DEV;
     if (a[1] != 8 && a[1] != 9) return D3DERR_NOTAVAILABLE;
     if (!a[2]) return D3D_OK;
+    if (a[1] == 9 && !d->vis) { enc_end(d); d->vis = [d->dev newBufferWithLength:VIS_N * 8 options:MTLResourceStorageModeShared]; }
     res *r = res_new(K_QUERY); r->qtype = a[1]; PUTOBJ(a[2], r->obj); return 0;
 }
 COM(D3DQuery, QueryInterface, 3) { return E_NOINTERFACE; }
@@ -1247,14 +1281,23 @@ COM(D3DQuery, Release, 1) { res *r = R(a[0]); if (r->ref) r->ref--; return r->re
 COM(D3DQuery, GetDevice, 2) { PUTOBJ(a[1], g_dev->obj); return 0; }
 COM(D3DQuery, GetType, 1) { return R(a[0])->qtype; }
 COM(D3DQuery, GetDataSize, 1) { return 4; }
-COM(D3DQuery, Issue, 2) { res *r = R(a[0]); if (a[1] & 1) { r->qsubmit = g_dev->submit; r->qissued = 1; } return 0; }
+COM(D3DQuery, Issue, 2) {   /* 2 is D3DISSUE_BEGIN, 1 is D3DISSUE_END */
+    res *r = R(a[0]); device *d = g_dev;
+    if (r->qtype == 9 && (a[1] & 2)) { r->qfirst = d->vis_next; r->qbegun = 1; r->qissued = 0; if (!r->qopen) { r->qopen = 1; d->vis_open++; } vis_mark(d); }
+    if (a[1] & 1) {
+        r->qsubmit = d->submit; r->qissued = 1;
+        if (r->qopen) { r->qlast = d->vis_next; r->qopen = 0; d->vis_open--; vis_mark(d); }
+    }
+    return 0;
+}
 COM(D3DQuery, GetData, 4) {
     @autoreleasepool { res *r = R(a[0]); device *d = g_dev;
+    if (r->qopen) return S_FALSE;                   /* not ended yet */
     if (!r->qissued) { if (a[1] && a[2] >= 4) *(uint32_t *)P(a[1]) = r->qtype == 8 ? 1 : 0; return 0; }
     if (atomic_load(&d->done) < r->qsubmit) {
         if (d->cmd && r->qsubmit == d->submit) { cmd_commit(d, 0); cmd_begin(d); }
         return S_FALSE;
     }
-    if (a[1] && a[2] >= 4) *(uint32_t *)P(a[1]) = r->qtype == 8 ? 1 : 100000;
+    if (a[1] && a[2] >= 4) *(uint32_t *)P(a[1]) = r->qtype == 8 ? 1 : vis_pixels(d, r);
     return D3D_OK; }
 }

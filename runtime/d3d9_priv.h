@@ -34,6 +34,7 @@ struct res {
     uint32_t *elems; uint32_t nelem; uint32_t decl_id;
     uint32_t *code; uint32_t ncode; shader_info_t info; uint32_t sh_id;
     uint32_t qtype; uint64_t qsubmit; uint32_t qissued;
+    uint64_t qfirst, qlast; uint8_t qopen, qbegun;   /* occlusion: the counters [first, last) that ran between Begin and End */
     void *sb;
     uint64_t drawn; uint32_t drawn_run;   /* a target: the last frame drawn into, and for how many frames running */
 };
@@ -105,6 +106,7 @@ typedef struct {
     uint32_t next_id;
     id<MTLBuffer> ring[3]; uint32_t ring_off; uint32_t ring_idx; uint64_t ring_use[3];
     backing *free_bk;
+    id<MTLBuffer> vis; uint64_t vis_next; uint32_t vis_open;   /* pixel counters (a ring), the next one, and the occlusion queries under way */
     uint32_t swap;
     uint64_t draws;
     uint32_t n_pass, n_up, n_tex; uint64_t up_bytes;   /* render passes, uploads and textures made in this frame */
