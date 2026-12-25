@@ -716,6 +716,7 @@ def now():
 NO_CODE = re.compile(r"pe2: (?:callback to|indirect branch to) (0x[0-9a-f]+).*no (?:rewritten|lifted) code")
 LACKS = re.compile(r"pe2: (?:game called unimplemented (\S+)!(\S+)|(\S+)!(\S+) is not implemented yet)")
 SIGNAL = re.compile(r"pe2: signal (\d+) ")
+INSIDE = re.compile(r"pe2: in n_([A-Za-z0-9]+(?:_\d+)?)_(\w+)")       # the runtime's own function (runtime/pe2.h, NATIVE)
 ENDED = re.compile(r"\] .* exited (?:normally|\(code (\d+) at)")
 SAYS = re.compile(r"pe2: the game says: (?:.*? \| )?(.+)")
 SEND = "Use Export and send the report to someone who can help with Transplant"
@@ -737,7 +738,7 @@ def own_words(data, since):
                 if st.st_mtime >= since and 0 < st.st_size < 1 << 20:
                     found.append((st.st_mtime, os.path.join(root, n)))
     lines = [t.strip() for t in Path(max(found)[1]).read_text("utf-8", "replace").splitlines() if t.strip()] if found else []
-    return lines[-1][:300] if lines else ""
+    return next((t[:300] for t in reversed(lines) if re.search(r"[A-Za-z]{3}", t)), "")
 
 
 def reason(lines, port, build, words=""):
@@ -771,6 +772,9 @@ def reason(lines, port, build, words=""):
                       + ("The game cannot go on without it." if stopped else "That may be why it closed."), advice)
     crash = next((m for m in map(SIGNAL.search, reversed(lines)) if m), None)
     if crash or any("unhandled exception" in t or "terminate() - an exception" in t for t in lines):
+        inside = next((m for m in map(INSIDE.search, reversed(lines)) if m), None) if crash else None
+        if inside:
+            return answer("The game crashed inside Transplant", f"It was in {inside[2]} of {inside[1]}, which Transplant has its own version of. Your game files are not the cause.")
         return answer("The game crashed", "The log has the place where it happened.")
     if failed:
         return answer("The game closed itself", f"It ended with code {ended[1]}, which usually means that something went wrong.")
