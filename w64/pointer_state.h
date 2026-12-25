@@ -9,11 +9,12 @@
 /* ---- the program's cursor calls: does it want a position, or only movement? */
 enum { PointerFree, PointerConfined, PointerLocked };
 typedef struct {
-    int hidden, clipped; int32_t clip[4];   /* ShowCursor, ClipCursor (left, top, right, bottom) */
+    int hidden, clipped; int32_t clip[4];   /* ShowCursor or SetCursor(NULL), ClipCursor (left, top, right, bottom) */
     int x, y, count; double last, moved;    /* SetCursorPos to one place again and again; the first movement since */
 } PointerSeen;
-static inline int pointer_point(const PointerSeen *s) {
-    return s->clipped && (int64_t)s->clip[2] - s->clip[0] <= 1 && (int64_t)s->clip[3] - s->clip[1] <= 1; }
+/* A clip this small holds the pointer still. SDL asks for two pixels each way, centre - 1 to centre + 1. */
+static inline int pointer_still(const int32_t *r) { return (int64_t)r[2] - r[0] <= 2 && (int64_t)r[3] - r[1] <= 2; }
+static inline int pointer_point(const PointerSeen *s) { return s->clipped && pointer_still(s->clip); }
 /* A hidden cursor alone locks nothing: a game played with a controller hides it and still has menus to tap. */
 static inline int pointer_mode(const PointerSeen *s) {
     if (s->hidden && (pointer_point(s) || s->count >= 4)) return PointerLocked;

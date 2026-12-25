@@ -28,7 +28,7 @@ typedef struct w64win { uint32_t magic; W64HostWin *win; wndproc proc; int lcw, 
 #include <ctype.h>
 void *w64_native_fn(const char *, const char *); extern const w64_mod *w64_main; static const uint8_t *w_base(void) { return (const uint8_t *)(w64_main ? w64_main->base : 0); }
 static w64win *g_w[NWIN]; static int g_nw; static msg64 g_q[4096]; static uint32_t g_qr, g_qw; static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER; static int g_quit = -1; static uint8_t g_key[256]; static double g_mx, g_my; static int g_ox, g_oy;   /* the pointer in its window, and that window's place on the screen (iOS) */
- static int g_hide, g_raw; static w64win *g_focus;
+ static int g_hide, g_nocurs, g_raw; static w64win *g_focus;   /* g_nocurs: SetCursor(NULL), which hides the pointer as ShowCursor does */
 static struct { int32_t dx, dy; uint32_t btn, wheel, vk, scan, up, kind; } g_rawq[256]; static uint32_t g_rawn;
 #define U(n, r, ...) W64(user32, n, r, __VA_ARGS__)
 #define BOTH(n, r, args, body) W64(user32, n##A, r, args) body W64(user32, n##W, r, args) body
@@ -185,7 +185,7 @@ static pthread_mutex_t g_seen_lock = PTHREAD_MUTEX_INITIALIZER; static PointerSe
 __attribute__((weak)) int daisy_covered(void) { return 0; }   /* the settings sheet or the keyboard is up (ios/TouchController.m) */
 static void pointer_update(void) {
     static int was;
-    pthread_mutex_lock(&g_seen_lock); g_seen.hidden = g_hide; int m = pointer_mode(&g_seen), now = m * 2 + (g_hide != 0), new = now != was; was = now; g_mode = m; pthread_mutex_unlock(&g_seen_lock);
+    pthread_mutex_lock(&g_seen_lock); g_seen.hidden = g_hide || g_nocurs; int m = pointer_mode(&g_seen), now = m * 2 + (g_seen.hidden != 0), new = now != was; was = now; g_mode = m; pthread_mutex_unlock(&g_seen_lock);
     if (new) dispatch_async(dispatch_get_main_queue(), ^{ pointer_apply(); }); }
 static int pointer_held(void) { pthread_mutex_lock(&g_seen_lock); int p = pointer_point(&g_seen); pthread_mutex_unlock(&g_seen_lock); return p; }
 /* movement without a place: a finger's drag or a locked mouse while the program holds the pointer */
@@ -224,7 +224,7 @@ static void pointer_apply(void) {   /* main thread */
 @end
 @implementation W64View
 /* a program that hides its cursor hides the iPad's arrow too; any other keeps the system's */
-- (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)i styleForRegion:(UIPointerRegion *)r { return g_hide ? UIPointerStyle.hiddenPointerStyle : nil; }
+- (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)i styleForRegion:(UIPointerRegion *)r { return g_hide || g_nocurs ? UIPointerStyle.hiddenPointerStyle : nil; }
 - (void)setupGestures {
     UIPointerInteraction *pi = [[UIPointerInteraction alloc] initWithDelegate:self]; [self addInteraction:pi]; [pi release];
     UIHoverGestureRecognizer *hv = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(onHover:)];
@@ -424,7 +424,8 @@ static void autoclick(void) { static const char *c; static int init; static doub
    game's window takes it again. Games re-centre the pointer every frame, which otherwise froze it for the whole Mac. */
 static int g_clip, g_letgo, g_cursor_hidden; static volatile int g_owned = 1;
 /* A window-sized clip is a boundary, not a request for relative motion.
-   Keep the host pointer connected. Only a single point can request a lock. */
+   Keep the host pointer connected. Only a clip that
+   leaves no room to move can request a lock. */
 static int32_t g_clip_rect[4];
 static pthread_mutex_t g_clip_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_point_clip, g_detached;
@@ -435,6 +436,7 @@ static int free_mouse(void) {
     return enabled;
 }
 #include "mouse_bounds.h"
+#include "pointer_state.h"
 static int confine_mouse(void) {
     static int enabled;
     static dispatch_once_t once;
@@ -472,16 +474,19 @@ static void mouse_apply(void) {   /* main thread */
         fprintf(stderr, "w64: mouse %s\n", own ? "taken by the game" : "given back");
     g_owned = own;
     pthread_mutex_lock(&g_clip_lock);
-    int clip = g_clip, point = g_point_clip;
+    int clip = g_clip, point = g_point_clip, hidden = g_hide || g_nocurs; int32_t at[4]; memcpy(at, g_clip_rect, sizeof at);
     pthread_mutex_unlock(&g_clip_lock);
     int bounded = confine_mouse();
     int edges = bounded && own && g_clicked && clip;
     mouse_edges(edges);
-    int detach = !bounded && own && point && g_hide;
-    if (detach != g_detached && CGAssociateMouseAndMouseCursorPosition(!detach) == kCGErrorSuccess)
+    int detach = !bounded && own && point && hidden;
+    if (detach != g_detached && CGAssociateMouseAndMouseCursorPosition(!detach) == kCGErrorSuccess) {
         g_detached = detach;
-    if (getenv("PE2_INPUTLOG")) fprintf(stderr, "mouse: free=%d active=%d owned=%d clip=%d point=%d detached=%d hideRequest=%d edges=%d\n", free_mouse(), NSApp.isActive, own, clip, point, g_detached, g_hide, edges);
-    int hide = own && g_hide && (!bounded || edges); if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
+        /* held where the program asked, as on Windows: left outside the window, its clicks went to other programs */
+        if (detach) CGWarpMouseCursorPosition(w64_host_point((at[0] + at[2]) / 2, (at[1] + at[3]) / 2));
+    }
+    if (getenv("PE2_INPUTLOG")) fprintf(stderr, "mouse: free=%d active=%d owned=%d clip=%d point=%d detached=%d hideRequest=%d edges=%d\n", free_mouse(), NSApp.isActive, own, clip, point, g_detached, hidden, edges);
+    int hide = own && hidden && (!bounded || edges); if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
 }
 static void mouse_watch(void) {   /* main thread, once */
     static int once; if (once) return; once = 1; NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -611,7 +616,7 @@ U(ClipCursor, int, const int32_t *r) {
     pointer_update();
 #else
     if (r && (r[2] < r[0] || r[3] < r[1])) return 0;
-    int point = r && (int64_t)r[2] - r[0] <= 1 && (int64_t)r[3] - r[1] <= 1;
+    int point = r && pointer_still(r);
     pthread_mutex_lock(&g_clip_lock);
     int changed = (r != NULL) != g_clip || point != g_point_clip;
     if (r) memcpy(g_clip_rect, r, sizeof g_clip_rect);

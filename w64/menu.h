@@ -34,9 +34,9 @@ W64(shell32, ExtractIconExW, uint32_t, const uint16_t *f, int i, void **l, void 
 /* ---- cursors */
 static void *g_curs = (void *)32512;
 #if TARGET_OS_IOS
-U(SetCursor, void *, void *c) { void *o = g_curs; g_curs = c; return o; }
+U(SetCursor, void *, void *c) { void *o = g_curs; g_curs = c; if (g_nocurs != !c) { g_nocurs = !c; pointer_update(); } return o; }
 #else
-U(SetCursor, void *, void *c) { void *o = g_curs; if (c == o) return o; g_curs = c; uint64_t k = (uint64_t)c; if (!k || k > 0x10000) k = 32512; on_main(^{ NSCursor *q = k == 32513 ? [NSCursor IBeamCursor] : k == 32515 ? [NSCursor crosshairCursor] : k == 32649 ? [NSCursor pointingHandCursor] : k == 32644 ? [NSCursor resizeLeftRightCursor] : k == 32645 ? [NSCursor resizeUpDownCursor] : k == 32648 ? [NSCursor operationNotAllowedCursor] : k == 32646 ? [NSCursor openHandCursor] : [NSCursor arrowCursor]; [q set]; }); return o; }
+U(SetCursor, void *, void *c) { void *o = g_curs; if (c == o) return o; g_curs = c; if (g_nocurs != !c) { g_nocurs = !c; on_main(^{ mouse_apply(); }); } if (!c) return o; uint64_t k = (uint64_t)c; if (k > 0x10000) k = 32512; on_main(^{ NSCursor *q = k == 32513 ? [NSCursor IBeamCursor] : k == 32515 ? [NSCursor crosshairCursor] : k == 32649 ? [NSCursor pointingHandCursor] : k == 32644 ? [NSCursor resizeLeftRightCursor] : k == 32645 ? [NSCursor resizeUpDownCursor] : k == 32648 ? [NSCursor operationNotAllowedCursor] : k == 32646 ? [NSCursor openHandCursor] : [NSCursor arrowCursor]; [q set]; }); return o; }
 #endif
 U(GetCursor, void *, void) { return g_curs; }
 U(LoadCursorW, void *, void *m, const uint16_t *n) { return !m && (uint64_t)n < 0x10000 ? (void *)n : (void *)32512; }
