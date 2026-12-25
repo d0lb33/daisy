@@ -85,6 +85,28 @@ static void shown_whole(void) {
     assert(read_(screen, 3, 60, 0) == 0xff345678 && read_(screen, 40, 3, 0) == 0xff000000 && read_(screen, 70, 3, 0) == 0xff000000);
 }
 
+// The passes of one frame are timed and the longest is named first, with its size and what it drew.
+static void slowest_pass_first(void) {
+    char path[] = "/tmp/daisy-times-XXXXXX", said[8192] = {0}; int file = mkstemp(path), was = dup(2); unlink(path);
+    if (![d->dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) return;
+    uint32_t big[2], small = color(21);
+    for (int i = 0; i < 2; i++) { DEVICE(CreateRenderTarget, 2048, 2048, 21, 0, 0, 0, A32(mem), 0); big[i] = mem[0]; }
+    assert(!g_timed && !d3d_time_draw);
+    g_time_next = 1; times_start(d); assert(g_timed && d3d_time_draw && !g_time_next);
+    DEVICE(SetDepthStencilSurface, 0);
+    DEVICE(SetRenderTarget, 0, small); view(0, 0, N, N); triangle(0xff112233);
+    DEVICE(SetRenderTarget, 0, big[0]); view(0, 0, 2048, 2048); for (int i = 0; i < 40; i++) triangle(0xff112233);
+    DEVICE(SetRenderTarget, 0, small); view(0, 0, N, N); triangle(0xff112233);
+    fflush(stderr); dup2(file, 2);
+    enc_end(d); times_end(d); cmd_commit(d, 1); usleep(200000);
+    fflush(stderr); dup2(was, 2); close(was); pread(file, said, sizeof said - 1, 0); close(file);
+    assert(!g_timed && !d3d_time_draw); cmd_begin(d);
+    char *first = strstr(said, "3 passes drew for"); assert(first && (first = strchr(first, '\n')));
+    assert(atof(first + 7) > 0 && strstr(first, "pass 2 at") && strstr(first, "2048x2048 format 21") && strstr(first, "40 draws of"));
+    assert(strstr(first, "pass 2 at") < strstr(first, "64x64"));
+    if (getenv("SHOW")) fputs(said, stderr);
+}
+
 int main(void) {
     @autoreleasepool {
         pe2_mem = mmap(0, 1ull << 32, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0); assert(pe2_mem != MAP_FAILED);
@@ -96,7 +118,7 @@ int main(void) {
         d->layer = [[CAMetalLayer layer] retain]; d->obj = LO32(com_new(com_vtable("IDirect3DDevice9", DEV_M, 119), 16));
         d->pp[0] = d->pp[1] = N; d->pp[2] = 22; d->pp[8] = 1; d->pp[9] = 1; d->pp[10] = 75;
         cmd_begin(d); make_backbuffer(d); state_defaults(d); set_default_viewport(d);
-        each_clear_on_its_target(); only_the_viewport(75); only_the_viewport(80); no_alpha_to_lose(); shown_whole();
+        each_clear_on_its_target(); only_the_viewport(75); only_the_viewport(80); no_alpha_to_lose(); shown_whole(); slowest_pass_first();
         puts("targets ok");
     }
     return 0;

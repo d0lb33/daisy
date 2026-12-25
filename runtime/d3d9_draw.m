@@ -759,6 +759,7 @@ static uint32_t draw_one(device *d, uint32_t prim, uint32_t count, int indexed, 
         if (on.serial != d->enc_serial) { memset(&on, 0, sizeof on); on.serial = d->enc_serial; }
         int first = !on.fixed;
         if (on.pipe != p) { [e setRenderPipelineState:p]; on.pipe = p; }
+        if (d3d_time_draw) d3d_time_draw(ps ? fnv64(ps->code, 4 * ps->ncode) : 0, count * inst, rs[27] != 0);
         static int nodepth = -1; if (nodepth < 0) nodepth = getenv("PE2_NODEPTH") != 0;
         id<MTLDepthStencilState> ds = dsstate(d, dsr != 0 && !nodepth, dsr && dsr->fi->stencil && !nodepth);
         if (on.dss != ds) { [e setDepthStencilState:ds]; on.dss = ds; }

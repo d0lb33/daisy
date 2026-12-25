@@ -307,6 +307,7 @@ More lines describe the whole five seconds:
 
 - `average frame` splits the usual frame the same way. `game` is what remains after everything measured, and `GPU busy` is the GPU's own time. PE32+ apps count file reads, idle and clock time as game.
 - `per frame` counts render passes, uploads and textures made.
+- `passes drew for` appears when frames took the GPU more than 8 ms. The render passes of one frame were timed, and the longest follow, each with its target, its draws and the pixel shaders it used most as `draws/primitives`. A shader's name is also its recipe's.
 - `memory` gives what the program's textures, the copies kept for locking them and its buffers take, how many resources it released, and on iOS how much more the app may use before the system ends it. A log that stops without a crash report after low-memory notices points to that.
 
 The program's last `Release` frees a D3D9 texture, surface, buffer or state block at the end of the frame, or when the device and state blocks no longer hold it. Buffers kept for reuse go after two seconds without use. `PE2_NOFREE=1` keeps everything, to tell whether a fault comes from a program that uses what it released. `tests/ios/release.m` covers this.

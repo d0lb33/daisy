@@ -154,6 +154,8 @@ res *res_new(int kind) {
 float f_of(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 uint32_t u_of(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 
+#include "d3d9_times.inc"
+
 /* ---------------- command stream ---------------- */
 void cmd_begin(device *d) {
     if (d->cmd) return;
@@ -631,6 +633,7 @@ static void frame_report(double now) {
     fprintf(stderr, "d3d: %d late frames, %u new pipelines (%u draws left out meanwhile), worst %.0f ms: shaders %.0f, pipelines %.0f, uploads %.0f, waits %.0f, draws %.0f, other %.0f (files %.0f, idle %.0f, clock %.0f); running %.0f\n",
             g_late, g_pipes, g_skips, 1e3 * g_worst, 1e3 * g_part[0], 1e3 * g_part[1], 1e3 * g_part[2], 1e3 * g_part[3], 1e3 * g_part[4], 1e3 * o, 1e3 * g_file, 1e3 * g_idle, 1e3 * g_clock, 1e3 * g_cpu);
     uint64_t gpu = atomic_exchange(&d3d_gpu_ns, 0); int n = g_sum.n;
+    if (n && gpu / 1e6 / n > HEAVY_MS) g_time_next = 1;
     if (n) {
         double k = 1e3 / n, *p = g_sum.part, *w = g_sum.own, work = g_sum.t - w[0] - w[1] - w[2]; for (int i = 0; i < 5; i++) work -= p[i];
         fprintf(stderr, "d3d: average frame %.1f ms: game %.1f, draws %.1f, shaders and uploads %.1f, GPU and screen %.1f, files %.1f, idle %.1f, clock %.1f; running %.1f; all threads waited %.1f on the clock (%.0f rests, late %.2f, worst %.1f); GPU busy %.1f\n",
@@ -692,6 +695,7 @@ static uint32_t present(device *d) {
         d->t_wait += CACurrentMediaTime() - w1;
         [d->cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) { if (cb.status == MTLCommandBufferStatusError) { static int said; if (said++ < 3) fprintf(stderr, "d3d: frame command buffer failed: %s\n", cb.error.localizedDescription.UTF8String); } dispatch_semaphore_signal(sem); }];   /* a failed buffer drops its frame */
         d->ring_use[d->ring_idx] = d->submit;
+        times_end(d);
         cmd_commit(d, 0);
         /* next frame's transient data goes to the next ring; wait if that ring is still in use */
         d->ring_idx = (d->ring_idx + 1) % 3; d->ring_off = 0;
@@ -699,6 +703,7 @@ static uint32_t present(device *d) {
         wait_for(d, d->ring_use[d->ring_idx]);
         d->t_wait += CACurrentMediaTime() - w2;
         cmd_begin(d);
+        times_start(d);
         res_sweep(d);
         g_frames++;
         double now = CACurrentMediaTime();
@@ -1000,6 +1005,7 @@ void begin_pass(device *d) {
     }
     d->clear_flags = 0;
     rp.visibilityResultBuffer = d->vis;
+    times_pass(d, rp);
     d->enc = [[d->cmd renderCommandEncoderWithDescriptor:rp] retain]; d->enc_serial++; d->n_pass++;
     if (d->vis_open) vis_mark(d);
 }

@@ -121,6 +121,8 @@ void cmd_begin(device *d);
 void enc_end(device *d);
 void cmd_commit(device *d, int wait);
 void begin_pass(device *d);
+/* set while a frame's passes are timed (d3d9_times.inc); weak, so either file can be built without the other */
+__attribute__((weak)) void (*d3d_time_draw)(uint64_t name, uint32_t prims, int blend);
 res *res_new(int kind);
 float f_of(uint32_t u);
 uint32_t u_of(float f);
