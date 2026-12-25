@@ -386,6 +386,8 @@ CRT(_ltoa) { int32_t v = (int32_t)a[0]; itoa_s(a[2] == 10 && v < 0 ? (uint64_t)-
 CRT(_ultoa) { itoa_s(a[0], 0, S(1), (int)a[2]); return a[1]; }
 CRT(_i64toa) { int64_t v = I64(a, 0); itoa_s(a[3] == 10 && v < 0 ? -(uint64_t)v : (uint64_t)v, a[3] == 10 && v < 0, S(2), (int)a[3]); return a[2]; }
 CRT(_ui64toa) { itoa_s((uint64_t)I64(a, 0), 0, S(2), (int)a[3]); return a[2]; }
+CRT(_ui64toa_s) { char t[72]; itoa_s((uint64_t)I64(a, 0), 0, t, (int)a[4]); if (!a[2] || strlen(t) >= a[3]) return 34; strcpy(S(2), t); return 0; }
+CRT(_i64toa_s) { int64_t v = I64(a, 0); int neg = a[4] == 10 && v < 0; char t[72]; itoa_s(neg ? -(uint64_t)v : (uint64_t)v, neg, t, (int)a[4]); if (!a[2] || strlen(t) >= a[3]) return 34; strcpy(S(2), t); return 0; }
 CRT(_itoa_s) { int32_t v = (int32_t)a[0]; char t[40]; itoa_s(a[3] == 10 && v < 0 ? (uint64_t)-(int64_t)v : (uint32_t)v, a[3] == 10 && v < 0, t, (int)a[3]); if (strlen(t) >= a[2]) return 34; strcpy(S(1), t); return 0; }
 CRT(_ltoa_s) { int32_t v = (int32_t)a[0]; char t[40]; itoa_s(a[3] == 10 && v < 0 ? (uint64_t)-(int64_t)v : (uint32_t)v, a[3] == 10 && v < 0, t, (int)a[3]); if (strlen(t) >= a[2]) return 34; strcpy(S(1), t); return 0; }
 static void widen(const char *s, wc *d) { do *d++ = (uint8_t)*s; while (*s++); }
@@ -1579,6 +1581,18 @@ THISCALL(exc_dtor, "??1exception@std@@UAE@XZ", 0) { exc_free(ecx()); return 0; }
 THISCALL(exc_sdel, "??_Gexception@std@@UAEPAXI@Z", 1) { uint32_t s = ecx(); exc_free(s); if (a[0] & 1) w32h_free(P(s)); return s; }
 THISCALL(exc_what, "?what@exception@std@@UBEPBDXZ", 0) { static char *u; if (!u) u = lodup("Unknown exception"); uint32_t *e = P(ecx()); return e[1] ? e[1] : A32(u); }
 DATA(d_exc_vt, "??_7exception@std@@6B@") { return exc_vt(); }
+THISCALL(bad_cast_ctor, "??0bad_cast@std@@QAE@PBD@Z", 1) { exc_set(ecx(), a[0] ? P(a[0]) : 0, 1); return ecx(); }
+THISCALL(bad_cast_copy, "??0bad_cast@std@@QAE@ABV01@@Z", 1) { uint32_t *o = P(a[0]); exc_set(ecx(), o[1] ? P(o[1]) : 0, (int)o[2]); return ecx(); }
+THISCALL(bad_cast_dtor, "??1bad_cast@std@@UAE@XZ", 0) { exc_free(ecx()); return 0; }
+
+/* what msvcp80 and msvcp90 ask the C runtime for: the kernel32 function, after a locale and before a code page */
+static uint32_t k32call(const char *name, const uint32_t *a, int n) { uint32_t b[8]; memcpy(b, a, 4 * n); return (uint32_t)pe2_native_fn("kernel32.dll", name)(b); }
+CRT(__crtCompareStringA) { return k32call("CompareStringA", a + 1, 6); }
+CRT(__crtCompareStringW) { return k32call("CompareStringW", a + 1, 6); }
+CRT(__crtLCMapStringA) { return k32call("LCMapStringA", a + 1, 6); }
+CRT(__crtLCMapStringW) { return k32call("LCMapStringW", a + 1, 6); }
+CRT(__crtGetStringTypeW) { return k32call("GetStringTypeW", a + 1, 4); }
+CRT(_heapwalk) { return (uint32_t)-5; }       /* _HEAPEND: nothing to walk */
 static uint32_t ti_vt(void) { if (!g_ti_vt) { uint32_t *v = lo_alloc(8, 1); v[1] = pe2_native_addr("msvcrt.dll", "??_Gtype_info@@UAEPAXI@Z"); g_ti_vt = A32(v + 1); } return g_ti_vt; }
 DATA(d_ti_vt, "??_7type_info@@6B@") { return ti_vt(); }
 THISCALL(ti_dtor, "??1type_info@@UAE@XZ", 0) { return 0; }

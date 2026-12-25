@@ -865,6 +865,47 @@ NATIVE(user32, GetSystemMetrics, 1) {
         default: return 0;
     }
 }
+/* One monitor, whatever handle a program has for it. MONITORINFO, and MONITORINFOEX with the device's name */
+static uint32_t monitorInfo(uint32_t p, BOOL wide) {
+    uint32_t *o = p ? P(p) : NULL;
+    if (!o || o[0] < 40) { set_last_error(87); return 0; }
+    const uint32_t v[9] = {0, 0, g_display_w, g_display_h, 0, 0, g_display_w, g_display_h, 1};   // monitor, work area, primary
+    memcpy(o + 1, v, sizeof v);
+    static const char name[] = "\\\\.\\DISPLAY1";
+    if (o[0] >= (wide ? 104 : 72)) for (size_t i = 0; i < sizeof name; ++i) { if (wide) ((uint16_t *)(o + 10))[i] = name[i]; else ((char *)(o + 10))[i] = name[i]; }
+    return 1;
+}
+NATIVE(user32, GetMonitorInfoA, 2) { return monitorInfo(a[1], NO); }
+NATIVE(user32, GetMonitorInfoW, 2) { return monitorInfo(a[1], YES); }
+NATIVE(user32, MonitorFromWindow, 2) { return 0x50000; }
+NATIVE(user32, MonitorFromPoint, 3) { return 0x50000; }
+NATIVE(user32, MonitorFromRect, 2) { return 0x50000; }
+
+static int32_t *rectAt(uint32_t p) { return p ? P(p) : NULL; }
+static uint32_t putRect(uint32_t p, int32_t l, int32_t t, int32_t r, int32_t b) { int32_t *o = rectAt(p); if (!o) return 0; o[0] = l; o[1] = t; o[2] = r; o[3] = b; return 1; }
+NATIVE(user32, SetRect, 5) { return putRect(a[0], a[1], a[2], a[3], a[4]); }
+NATIVE(user32, SetRectEmpty, 1) { return putRect(a[0], 0, 0, 0, 0); }
+NATIVE(user32, CopyRect, 2) { const int32_t *r = rectAt(a[1]); return r ? putRect(a[0], r[0], r[1], r[2], r[3]) : 0; }
+NATIVE(user32, OffsetRect, 3) { const int32_t *r = rectAt(a[0]); int32_t x = a[1], y = a[2]; return r ? putRect(a[0], r[0] + x, r[1] + y, r[2] + x, r[3] + y) : 0; }
+NATIVE(user32, InflateRect, 3) { const int32_t *r = rectAt(a[0]); int32_t x = a[1], y = a[2]; return r ? putRect(a[0], r[0] - x, r[1] - y, r[2] + x, r[3] + y) : 0; }
+static BOOL emptyRect(const int32_t *r) { return !r || r[2] <= r[0] || r[3] <= r[1]; }
+NATIVE(user32, IsRectEmpty, 1) { return emptyRect(rectAt(a[0])); }
+NATIVE(user32, EqualRect, 2) { return a[0] && a[1] && !memcmp(P(a[0]), P(a[1]), 16); }
+NATIVE(user32, PtInRect, 3) { const int32_t *r = rectAt(a[0]); int32_t x = a[1], y = a[2]; return r && x >= r[0] && x < r[2] && y >= r[1] && y < r[3]; }
+NATIVE(user32, IntersectRect, 3) {
+    const int32_t *x = rectAt(a[1]), *y = rectAt(a[2]);
+    if (!x || !y) return 0;
+    int32_t r[4] = {MAX(x[0], y[0]), MAX(x[1], y[1]), MIN(x[2], y[2]), MIN(x[3], y[3])};
+    if (emptyRect(x) || emptyRect(y) || emptyRect(r)) { putRect(a[0], 0, 0, 0, 0); return 0; }
+    return putRect(a[0], r[0], r[1], r[2], r[3]);
+}
+NATIVE(user32, UnionRect, 3) {
+    const int32_t *x = rectAt(a[1]), *y = rectAt(a[2]);
+    if (emptyRect(x)) x = y;
+    if (emptyRect(y)) y = x;
+    if (emptyRect(x)) { putRect(a[0], 0, 0, 0, 0); return 0; }
+    return putRect(a[0], MIN(x[0], y[0]), MIN(x[1], y[1]), MAX(x[2], y[2]), MAX(x[3], y[3]));
+}
 NATIVE(user32, GetDesktopWindow, 0) { return desktopHwnd; }
 NATIVE(user32, GetActiveWindow, 0) { return g_active_hwnd; }
 NATIVE(user32, GetForegroundWindow, 0) { return g_active_hwnd; }
@@ -1067,6 +1108,46 @@ NATIVE(user32, LoadIconA, 2) {
     return 0;
 }
 NATIVE(user32, LoadIconW, 2) { return n_user32_LoadIconA(a); }
+/* Handles only, as LoadIcon and LoadCursor give: nothing draws them. */
+NATIVE(user32, LoadImageA, 6) {
+    uint32_t b[2] = {a[0], a[1]};
+    if (!(a[5] & 0x10) && a[2] == 1) return n_user32_LoadIconA(b);          // not LR_LOADFROMFILE
+    if (!(a[5] & 0x10) && a[2] == 2) return n_user32_LoadCursorA(b);
+    set_last_error(1814);
+    return 0;
+}
+NATIVE(user32, LoadImageW, 6) { return n_user32_LoadImageA(a); }
+/* A string table has 16 strings to a block, each with its length in front. */
+static const uint16_t *stringResource(uint32_t module, uint32_t id, uint32_t *length) {
+    extern uint32_t pe2_exe_base;
+    uint32_t base = module ? module : pe2_exe_base, r = pe2_find_resource(base, ((id & 0xffff) >> 4) + 1, 6, NULL);
+    *length = 0;
+    if (!r) { set_last_error(1814); return NULL; }
+    const uint16_t *s = P(base + *(uint32_t *)P(r));
+    for (uint32_t i = 0; i < (id & 15); ++i) s += 1 + *s;
+    *length = *s;
+    return s + 1;
+}
+NATIVE(user32, LoadStringW, 4) {
+    uint32_t n;
+    const uint16_t *s = stringResource(a[0], a[1], &n);
+    if (!s || !a[2]) return 0;
+    if (!a[3]) { *(uint32_t *)P(a[2]) = A32(s); return n; }       // a size of 0 asks where the string is
+    uint16_t *o = P(a[2]);
+    n = MIN(n, a[3] - 1);
+    memcpy(o, s, 2 * n); o[n] = 0;
+    return n;
+}
+NATIVE(user32, LoadStringA, 4) {
+    uint32_t n;
+    const uint16_t *s = stringResource(a[0], a[1], &n);
+    if (!s || !a[2] || !a[3]) return 0;
+    char *o = P(a[2]);
+    n = MIN(n, a[3] - 1);
+    for (uint32_t i = 0; i < n; ++i) o[i] = s[i] < 256 ? (char)s[i] : '?';
+    o[n] = 0;
+    return n;
+}
 NATIVE(user32, FindWindowA, 2) {
     if (a[1]) return 0;
     NSString *cls = a[0] >= 0x10000 ? ansiText(a[0], -1) : @"";

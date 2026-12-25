@@ -7,6 +7,9 @@ typedef unsigned u32; typedef void *H;
 #define G(r) __declspec(dllimport) r __stdcall   /* d3d9 */
 #define S(r) __declspec(dllimport) r __stdcall   /* dsound */
 #define P(r) __declspec(dllimport) r __stdcall   /* psapi */
+#define L(r) __declspec(dllimport) r __stdcall   /* shlwapi */
+#define X(r) __declspec(dllimport) r __stdcall   /* d3dx9_43 */
+#define O(r) __declspec(dllimport) r __stdcall   /* ole32 */
 #define INFINITE 0xffffffff
 #define INVALID ((H)-1)
 #define GENERIC_READ 0x80000000
@@ -28,6 +31,11 @@ W(char *) GetCommandLineA(void); W(u32) GetModuleFileNameA(H, char *, u32); W(u3
 W(int) lstrcmpA(const char *, const char *); W(int) lstrcmpiA(const char *, const char *); W(char *) lstrcpyA(char *, const char *); W(int) lstrlenA(const char *);
 A(int) RegCreateKeyExA(H, const char *, u32, char *, u32, u32, void *, H *, u32 *); A(int) RegOpenKeyExA(H, const char *, u32, u32, H *);
 A(int) RegSetValueExA(H, const char *, u32, u32, const void *, u32); A(int) RegQueryValueExA(H, const char *, u32 *, u32 *, void *, u32 *); A(int) RegCloseKey(H);
+W(int) GetDiskFreeSpaceA(const char *, u32 *, u32 *, u32 *, u32 *); W(int) GetFileAttributesExA(const char *, int, void *); W(H) LoadLibraryA(const char *); W(void *) GetProcAddress(H, const char *);
+L(char *) StrStrIA(const char *, const char *); L(int) PathMatchSpecA(const char *, const char *);
+U(int) SetRect(int *, int, int, int, int); U(int) OffsetRect(int *, int, int); U(int) IntersectRect(int *, const int *, const int *); U(int) GetMonitorInfoA(H, void *); U(int) GetSystemMetrics(int);
+X(u32) D3DXLoadSurfaceFromMemory(void *, void *, const int *, const void *, u32, u32, void *, const int *, u32, u32);
+O(u32) CoCreateInstance(const void *, void *, u32, const void *, void **);
 __declspec(dllimport) int __stdcall added(int);     /* added.c */
 static void say(const char *s) { u32 n; WriteFile(GetStdHandle((u32)-12), s, lstrlenA(s), &n, 0); }
 

@@ -296,7 +296,8 @@ NATIVE(kernel32, CopyFileW, 3) {
 NATIVE(kernel32, GetDiskFreeSpaceA, 5) {
     struct statvfs v; statvfs(pe2_root, &v);
     uint64_t clusters = (uint64_t)v.f_bavail * v.f_frsize / 4096; if (clusters > 0x7fffffff) clusters = 0x7fffffff;
-    *(uint32_t *)P(a[1]) = 8; *(uint32_t *)P(a[2]) = 512; *(uint32_t *)P(a[3]) = clusters; *(uint32_t *)P(a[4]) = clusters * 2;
+    const uint32_t out[4] = {8, 512, (uint32_t)clusters, (uint32_t)clusters * 2};
+    for (int i = 0; i < 4; i++) if (a[i + 1]) *(uint32_t *)P(a[i + 1]) = out[i];     /* a program asks for the ones it wants */
     return 1;
 }
 NATIVE(kernel32, GetDriveTypeA, 1) { return 3; }

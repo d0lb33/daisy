@@ -687,8 +687,11 @@ NATIVE(kernel32, GetTempPathW, 2) { pe2_temp_ready(); return wcopy_ret("C:\\TEMP
 NATIVE(kernel32, GetLogicalDriveStringsW, 2) { if (a[0] < 5) return 4; uint16_t *o = P(a[1]); o[0] = 'C'; o[1] = ':'; o[2] = '\\'; o[3] = 0; o[4] = 0; return 4; }
 NATIVE(kernel32, QueryDosDeviceW, 3) { set_last_error(2); return 0; }
 NATIVE(kernel32, SetHandleInformation, 3) { return 1; }
-NATIVE(kernel32, GetFileAttributesExW, 3) {
-    char *h = hostw(a[0]); if (!h) { set_last_error(2); return 0; }
+static uint32_t file_attributes_ex(char *h, uint32_t *a);
+NATIVE(kernel32, GetFileAttributesExW, 3) { return file_attributes_ex(hostw(a[0]), a); }
+NATIVE(kernel32, GetFileAttributesExA, 3) { return file_attributes_ex(a[0] ? win2host(P(a[0])) : 0, a); }
+static uint32_t file_attributes_ex(char *h, uint32_t *a) {
+    if (!h) { set_last_error(2); return 0; }
     struct stat s; int r = stat(h, &s); free(h); if (r) { host_errno_to_win(); return 0; }
     uint8_t *o = P(a[2]); uint32_t at = S_ISDIR(s.st_mode) ? 0x10 : 0x20; if (!(s.st_mode & 0200)) at |= 1;
     uint64_t c = ft_of(s.st_birthtimespec), x = ft_of(s.st_atimespec), w = ft_of(s.st_mtimespec); uint32_t hi = (uint32_t)((uint64_t)s.st_size >> 32), lo = (uint32_t)s.st_size;
@@ -1557,3 +1560,25 @@ NATIVE(iphlpapi, GetAdaptersInfo, 2) { return 232; }
 NATIVE(ntdll, RtlGetVersion, 1) {
     return a[0] && n_kernel32_GetVersionExW(a) ? 0 : 0xc000000du;
 }
+
+/* ---- more of shlwapi and the heap */
+NATIVE(shlwapi, StrStrIA, 2) { const char *s = a[0] ? P(a[0]) : 0, *f = a[1] ? P(a[1]) : 0; char *r = s && f && *f ? strcasestr(s, f) : 0; return r ? A32(r) : 0; }
+static int spec_match(const char *p, const char *end, const char *f) {       /* one pattern of * and ?, any case */
+    for (; p < end; p++, f++) {
+        if (*p == '*') { do if (spec_match(p + 1, end, f)) return 1; while (*f++); return 0; }
+        if (!*f || (*p != '?' && tolower((uint8_t)*p) != tolower((uint8_t)*f))) return 0;
+    }
+    return !*f;
+}
+NATIVE(shlwapi, PathMatchSpecA, 2) {      /* "*.dds;*.tga" */
+    const char *f = a[0] ? P(a[0]) : 0, *s = a[1] ? P(a[1]) : 0;
+    while (f && s && *s) {
+        while (*s == ' ') s++;
+        const char *e = s + strcspn(s, ";"), *t = e; while (t > s && t[-1] == ' ') t--;
+        if (t > s && ((t - s == 3 && !memcmp(s, "*.*", 3)) || spec_match(s, t, f))) return 1;
+        s = *e ? e + 1 : e;
+    }
+    return 0;
+}
+NATIVE(kernel32, HeapLock, 1) { return 1; }       /* each call to the heap is safe by itself */
+NATIVE(kernel32, HeapUnlock, 1) { return 1; }

@@ -3,7 +3,8 @@
  * at any rate and frequency ratio, with volume, channel volumes and output matrices, into submix voices (by stage)
  * and the mastering voice, which Core Audio plays as 48 kHz stereo float. The program's voice and engine callbacks
  * run on the mixer thread, which has a Windows thread block of its own, as they do on Windows.
- * Effects and filters are accepted and not applied (the sound plays dry); ADPCM and xWMA voices play silence and say so.
+ * Filters are accepted and not applied. Of reverb and echo only the dry part of their mix is heard, so a voice that
+ * other voices send to for the wet part alone is silent, and does not play them twice; ADPCM and xWMA voices play silence and say so.
  */
 #include "pe2.h"
 #include <AudioToolbox/AudioToolbox.h>
@@ -23,12 +24,14 @@
 
 typedef struct { uint32_t fl, len; const uint8_t *d; uint32_t pb, pl, lb, ll, lc, ctx; int started; } xbuf;
 typedef struct voice voice;
+typedef struct { int on; float mix; uint32_t n; uint8_t p[64]; float full; } effect;   /* full: the parameter value that is all wet, or 0 */
 typedef struct xa {
     uint32_t obj; int v27, ver; pthread_mutex_t m; voice *v[MAXV]; int nv; voice *master; AudioQueueRef q; int run; uint32_t ecb[4];
 } xa;
 struct voice {
     uint32_t obj; int kind, dead; xa *x; uint32_t ch, rate, stage, flags, tag, bits, al, cb; float ratio, vol, chv[16];
     int play, nd; voice *dst[8]; float *mat[8]; xbuf q[64]; int qn; double pos; uint64_t played; float mix[QN * 8]; int warned;
+    uint32_t out; int nfx; effect fx[4];                 /* out: channels after the effects */
 };
 
 static const char *X27_M[] = {"QueryInterface", "AddRef", "Release", "GetDeviceCount", "GetDeviceDetails", "Initialize",
@@ -94,7 +97,7 @@ static void fetch(voice *v, const xbuf *b, uint32_t i, float *o) {
     }
 }
 static void defmat(voice *v, int d) {
-    voice *t = v->dst[d]; free(v->mat[d]); uint32_t s = v->ch, o = t->ch; float *m = v->mat[d] = calloc(s * o, 4);
+    voice *t = v->dst[d]; free(v->mat[d]); uint32_t s = v->out, o = t->ch; float *m = v->mat[d] = calloc(s * o, 4);
     if (s == 1) { for (uint32_t i = 0; i < o && i < 2; i++) m[i * s] = 1; }
     else for (uint32_t i = 0; i < s && i < o; i++) m[i * s + i] = 1;
 }
@@ -105,7 +108,14 @@ static void setdst(voice *v, uint32_t sends) {
     for (uint32_t i = 0; i < n && i < 8; i++) { voice *t = host(d[st * i + st - 1]); if (!t) continue; v->dst[v->nd] = t; defmat(v, v->nd); v->nd++; }
 }
 static void vsend(voice *v, float *in) {
-    uint32_t ch = v->ch;
+    uint32_t ch = v->out; float dry = 1, wide[QN * 8];
+    for (int i = 0; i < v->nfx; i++) if (v->fx[i].on) dry *= 1 - v->fx[i].mix;
+    if (dry <= 0) return;
+    if (dry < 1) for (uint32_t i = 0; i < QN * v->ch; i++) in[i] *= dry;
+    if (ch != v->ch) {      /* one channel goes to all, others stay where they are */
+        for (int i = 0; i < QN; i++) for (uint32_t c = 0; c < ch; c++) wide[i * ch + c] = v->ch == 1 ? in[i] : c < v->ch ? in[i * v->ch + c] : 0;
+        in = wide;
+    }
     for (uint32_t c = 0; c < ch && c < 16; c++) { float g = v->vol * v->chv[c]; if (g != 1) for (int i = 0; i < QN; i++) in[i * ch + c] *= g; }
     for (int d = 0; d < v->nd; d++) {
         voice *t = v->dst[d]; if (!t || t->dead) continue; float *m = v->mat[d]; uint32_t tc = t->ch;
@@ -168,11 +178,82 @@ static void xcb(void *u, AudioQueueRef q, AudioQueueBufferRef b) {
 
 static voice *newv(xa *x, int kind, uint32_t ch, uint32_t rate) {
     if (x->nv >= MAXV) return 0;
-    voice *v = calloc(1, sizeof *v); v->x = x; v->kind = kind; v->ch = ch ? (ch > 8 ? 8 : ch) : 2; v->rate = rate ? rate : RATE;
+    voice *v = calloc(1, sizeof *v); v->x = x; v->kind = kind; v->ch = ch ? (ch > 8 ? 8 : ch) : 2; v->rate = rate ? rate : RATE; v->out = v->ch;
     v->ratio = 1; v->vol = 1; for (int i = 0; i < 16; i++) v->chv[i] = 1; x->v[x->nv++] = v; return v;
 }
 static xa *engine(uint32_t *a) { return host(a[0]); }
 #define VX(a) ((voice *)host((a)[0]))
+
+/* ---- effects: objects that a program makes, puts in a voice's chain and sets by their place in it */
+static const char *FX_M[] = {"QueryInterface", "AddRef", "Release", "GetRegistrationProperties", "IsInputFormatSupported", "IsOutputFormatSupported",
+    "Initialize", "Reset", "LockForProcess", "UnlockForProcess", "Process", "CalcInputFrames", "CalcOutputFrames"};
+static uint32_t vt_fx;
+static pthread_once_t g_fx_once = PTHREAD_ONCE_INIT;
+static void mkfx(void) { vt_fx = com_vtable("IXAPO", FX_M, 13); }
+static uint32_t fx_new(float full, float mix) {
+    pthread_once(&g_fx_once, mkfx); effect *e = calloc(1, sizeof *e); e->full = full; e->mix = mix; return wrap(vt_fx, e);
+}
+NATIVE(IXAPO, QueryInterface, 3) {      /* IUnknown and IXAPO */
+    const uint32_t *g = P(a[1]); if (g[0] && g[0] != 0xa90bc001u) { *(uint32_t *)P(a[2]) = 0; return 0x80004002u; }
+    *(uint32_t *)P(a[2]) = a[0]; ((uint32_t *)P(a[0]))[CO_REF]++; return 0;
+}
+NATIVE(IXAPO, AddRef, 1) { return ++((uint32_t *)P(a[0]))[CO_REF]; }
+NATIVE(IXAPO, Release, 1) { uint32_t *o = P(a[0]); if (--o[CO_REF]) return o[CO_REF]; free(host(a[0])); o[0] = 0; lo_free(o); return 0; }
+NATIVE(IXAPO, GetRegistrationProperties, 2) { return 0x80004001u; }
+NATIVE(IXAPO, IsInputFormatSupported, 4) { return 0; }
+NATIVE(IXAPO, IsOutputFormatSupported, 4) { return 0; }
+NATIVE(IXAPO, Initialize, 3) { return 0; }
+NATIVE(IXAPO, Reset, 1) { return 0; }
+NATIVE(IXAPO, LockForProcess, 5) { return 0; }
+NATIVE(IXAPO, UnlockForProcess, 1) { return 0; }
+NATIVE(IXAPO, Process, 6) { return 0; }
+NATIVE(IXAPO, CalcInputFrames, 2) { return a[1]; }
+NATIVE(IXAPO, CalcOutputFrames, 2) { return a[1]; }
+
+static void setchain(voice *v, uint32_t chain) {        /* XAUDIO2_EFFECT_CHAIN: count, {object, on, channels it puts out} */
+    const uint32_t *c = chain ? P(chain) : 0, *d = c && c[0] ? P(c[1]) : 0; uint32_t was = v->out;
+    v->nfx = 0; v->out = v->ch;
+    for (uint32_t i = 0; d && i < c[0] && i < 4; i++) {
+        effect *e = &v->fx[v->nfx++]; memset(e, 0, sizeof *e); uint32_t o = d[3 * i];
+        if (o && vt_fx && *(uint32_t *)P(o) == vt_fx) *e = *(effect *)host(o);
+        e->on = d[3 * i + 1] != 0; if (d[3 * i + 2]) v->out = d[3 * i + 2] > 8 ? 8 : d[3 * i + 2];
+    }
+    if (v->out != was) for (int i = 0; i < v->nd; i++) defmat(v, i);
+}
+static uint64_t v_chain(uint32_t *a) { voice *v = VX(a); pthread_mutex_lock(&v->x->m); setchain(v, a[1]); pthread_mutex_unlock(&v->x->m); return 0; }
+static uint64_t v_enable(uint32_t *a, int on) { voice *v = VX(a); if (a[1] >= (uint32_t)v->nfx) return XAUDIO2_E_INVALID_CALL; v->fx[a[1]].on = on; return 0; }
+static uint64_t v_enabled(uint32_t *a) { voice *v = VX(a); *(uint32_t *)P(a[2]) = a[1] < (uint32_t)v->nfx && v->fx[a[1]].on; return 0; }
+static uint64_t v_setfx(uint32_t *a) {
+    voice *v = VX(a); if (a[1] >= (uint32_t)v->nfx) return XAUDIO2_E_INVALID_CALL;
+    effect *e = &v->fx[a[1]]; const float *p = a[2] ? P(a[2]) : 0; if (!p) return E_INVALIDARG;
+    e->n = a[3] < sizeof e->p ? a[3] : sizeof e->p; memcpy(e->p, p, e->n);
+    if (e->full && e->n >= 4) { float m = p[0] / e->full; e->mix = m > 1 ? 1 : m > 0 ? m : 0; }     /* WetDryMix is the first of both */
+    return 0;
+}
+static uint64_t v_getfx(uint32_t *a) {
+    voice *v = VX(a); memset(P(a[2]), 0, a[3]); if (a[1] >= (uint32_t)v->nfx) return XAUDIO2_E_INVALID_CALL;
+    effect *e = &v->fx[a[1]]; memcpy(P(a[2]), e->p, a[3] < e->n ? a[3] : e->n); return 0;
+}
+/* CoCreateInstance: the reverbs and volume meters of XAudio2 2.0 to 2.7 (and 2.7's debug ones) */
+uint32_t pe2_xaudio2_effect(const uint32_t *g) {
+    static const uint32_t reverb[] = {0x6f6ea3a9, 0xf4769300, 0x629cf0de, 0x9cab402c, 0x8bb7778b, 0xd06df0d0, 0xcecec95a, 0x6a93130e, 0xc4f82dd4},
+                          meter[] = {0xc0c56f46, 0xc1e3f122, 0xf5ca7b34, 0xe180344b, 0xc7338b95, 0x2139e6da, 0xe48c5a3f, 0xcac1105f, 0x2d9a0f9c};
+    for (int i = 0; i < 9; i++) { if (g[0] == reverb[i]) return fx_new(100, 1); if (g[0] == meter[i]) return fx_new(0, 0); }
+    return 0;
+}
+/* XAPOFX: an equalizer, a limiter, a reverb and an echo. Each has an older ID, which ends in 0 to 3 */
+static uint32_t fx_create(uint32_t *a) {
+    if (!a[0] || !a[1]) return E_INVALIDARG;
+    const uint32_t *g = P(a[0]); static const uint32_t ids[] = {0xf5e01117, 0xc4137916, 0x7d9aca56, 0x5039d740}; int kind = -1;
+    for (int i = 0; i < 4; i++) if (g[0] == ids[i]) kind = i;
+    if (g[0] == 0xa90bc001u && g[2] == 0x55433974u && g[3] >> 24 < 4) kind = g[3] >> 24;
+    *(uint32_t *)P(a[1]) = kind < 0 ? 0 : fx_new(kind == 3, kind == 3 ? .5f : 0); return kind < 0 ? 0x80040154u : 0;
+}
+#define XAPOFX(dll) CDECL(dll, CreateFX) { return fx_create(a); }
+XAPOFX(XAPOFX1_0) XAPOFX(XAPOFX1_1) XAPOFX(XAPOFX1_2) XAPOFX(XAPOFX1_3) XAPOFX(XAPOFX1_4) XAPOFX(XAPOFX1_5) XAPOFX(XAudio2_8) XAPOFX(XAudio2_9)
+#define XAFX(dll) NATIVE(dll, CreateAudioReverb, 1) { *(uint32_t *)P(a[0]) = fx_new(100, 1); return 0; } \
+    NATIVE(dll, CreateAudioVolumeMeter, 1) { *(uint32_t *)P(a[0]) = fx_new(0, 0); return 0; }
+XAFX(XAudio2_8) XAFX(XAudio2_9)
 
 /* ---- the engine: the 2.7 and 2.8 tables differ only by the device methods in front and the master's category */
 static uint64_t x_src(uint32_t *a) {
@@ -180,14 +261,14 @@ static uint64_t x_src(uint32_t *a) {
     uint32_t tag = f[0]; if (tag == 0xfffe) { uint32_t g; memcpy(&g, w + 24, 4); tag = g & 0xffff; }
     pthread_mutex_lock(&x->m); voice *v = newv(x, 0, f[1], rate);
     if (!v) { pthread_mutex_unlock(&x->m); return E_INVALIDARG; }
-    v->tag = tag; v->al = f[6]; v->bits = f[7]; v->flags = a[3]; v->cb = a[5]; setdst(v, a[6]);
+    v->tag = tag; v->al = f[6]; v->bits = f[7]; v->flags = a[3]; v->cb = a[5]; setchain(v, a[7]); setdst(v, a[6]);
     v->obj = wrap(x->ver <= 3 ? vt_s23 : x->v27 ? vt_s27 : vt_s28, v); pthread_mutex_unlock(&x->m);
     *(uint32_t *)P(a[1]) = v->obj; return 0;
 }
 static uint64_t x_sub(uint32_t *a) {
     xa *x = engine(a); pthread_mutex_lock(&x->m); voice *v = newv(x, 1, a[2], a[3]);
     if (!v) { pthread_mutex_unlock(&x->m); return E_INVALIDARG; }
-    v->flags = a[4]; v->stage = a[5]; setdst(v, a[6]); v->obj = wrap(x->ver <= 3 ? vt_sub23 : x->v27 ? vt_sub27 : vt_sub28, v); pthread_mutex_unlock(&x->m);
+    v->flags = a[4]; v->stage = a[5]; setchain(v, a[7]); setdst(v, a[6]); v->obj = wrap(x->ver <= 3 ? vt_sub23 : x->v27 ? vt_sub27 : vt_sub28, v); pthread_mutex_unlock(&x->m);
     *(uint32_t *)P(a[1]) = v->obj; return 0;
 }
 static uint64_t x_mst(uint32_t *a) {
@@ -262,12 +343,12 @@ static uint64_t v_scv(uint32_t *a) { voice *v = VX(a); const float *f = P(a[2]);
 static uint64_t v_gcv(uint32_t *a) { voice *v = VX(a); float *f = P(a[2]); for (uint32_t i = 0; i < a[1] && i < 16; i++) f[i] = v->chv[i]; return 0; }
 static uint64_t v_smat(uint32_t *a) {
     voice *v = VX(a), *d = host(a[1]); uint32_t r = XAUDIO2_E_INVALID_CALL; pthread_mutex_lock(&v->x->m);
-    for (int i = 0; i < v->nd; i++) if (!d || v->dst[i] == d) { if (a[2] == v->ch && a[3] == v->dst[i]->ch) { memcpy(v->mat[i], P(a[4]), a[2] * a[3] * 4); r = 0; } break; }
+    for (int i = 0; i < v->nd; i++) if (!d || v->dst[i] == d) { if (a[2] == v->out && a[3] == v->dst[i]->ch) { memcpy(v->mat[i], P(a[4]), a[2] * a[3] * 4); r = 0; } break; }
     pthread_mutex_unlock(&v->x->m); return r;
 }
 static uint64_t v_gmat(uint32_t *a) {
     voice *v = VX(a), *d = host(a[1]); pthread_mutex_lock(&v->x->m);
-    for (int i = 0; i < v->nd; i++) if (!d || v->dst[i] == d) { if (a[2] == v->ch && a[3] == v->dst[i]->ch) memcpy(P(a[4]), v->mat[i], a[2] * a[3] * 4); break; }
+    for (int i = 0; i < v->nd; i++) if (!d || v->dst[i] == d) { if (a[2] == v->out && a[3] == v->dst[i]->ch) memcpy(P(a[4]), v->mat[i], a[2] * a[3] * 4); break; }
     pthread_mutex_unlock(&v->x->m); return 0;
 }
 static uint64_t v_destroy(uint32_t *a) {
@@ -310,12 +391,12 @@ static uint64_t s_gfr(uint32_t *a) { memcpy(P(a[1]), &VX(a)->ratio, 4); return 0
 #define VOICE_NATIVES(T, V27) \
     NATIVE(T, GetVoiceDetails, 2) { return v_details(a, V27); } \
     NATIVE(T, SetOutputVoices, 2) { return v_out(a); } \
-    NATIVE(T, SetEffectChain, 2) { return 0; } \
-    NATIVE(T, EnableEffect, 3) { return 0; } \
-    NATIVE(T, DisableEffect, 3) { return 0; } \
-    NATIVE(T, GetEffectState, 3) { *(uint32_t *)P(a[2]) = 0; return 0; } \
-    NATIVE(T, SetEffectParameters, 5) { return 0; } \
-    NATIVE(T, GetEffectParameters, 4) { memset(P(a[2]), 0, a[3]); return 0; } \
+    NATIVE(T, SetEffectChain, 2) { return v_chain(a); } \
+    NATIVE(T, EnableEffect, 3) { return v_enable(a, 1); } \
+    NATIVE(T, DisableEffect, 3) { return v_enable(a, 0); } \
+    NATIVE(T, GetEffectState, 3) { return v_enabled(a); } \
+    NATIVE(T, SetEffectParameters, 5) { return v_setfx(a); } \
+    NATIVE(T, GetEffectParameters, 4) { return v_getfx(a); } \
     NATIVE(T, SetFilterParameters, 3) { return 0; } \
     NATIVE(T, GetFilterParameters, 2) { return v_gfil(a); } \
     NATIVE(T, SetOutputFilterParameters, 4) { return 0; } \
