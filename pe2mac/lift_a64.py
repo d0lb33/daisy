@@ -612,6 +612,9 @@ class Lifter:
             return self.trap(rva, 0), True
         if self.bits == 32 and i.prefix[3] == 0x67:
             raise Unlifted('16-bit addressing')
+        if any((op.type == X.X86_OP_REG and self.reg(op.reg).startswith('zmm')) or
+               (op.type == X.X86_OP_MEM and op.size == 64) for op in ops):
+            raise Unlifted(f'{m}: AVX-512')
         # Windows x64 codecs can still use MMX alongside SSE.
         if self.bits == 32 and m in THREEDNOW: raise Unlifted(f'3DNow! {m}')
         if m in ('emms', 'femms'): return [], False
