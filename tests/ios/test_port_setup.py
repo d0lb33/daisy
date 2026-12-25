@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -404,6 +405,21 @@ class BuildTest(Case):
         with zipfile.ZipFile(small) as z:
             self.assertIn("big.pak" + game_data.BLOCKS, z.namelist())
         self.assertLess(small.stat().st_size, plain.stat().st_size)
+
+    def test_shaders_met_on_the_mac_are_kept(self):
+        port = {"title": "My Game", "bits": 32}
+        met = self.tmp / "data/Library/Application Support/MyGame/learn/d3d9"
+        with mock.patch.object(port_setup, "container", lambda name: self.tmp / "data"):
+            self.assertEqual(port_setup.kept_shaders(self.tmp, port), 0)
+            self.assertFalse((self.tmp / "shaders").exists())
+            met.mkdir(parents=True)
+            (met / "vs_1.recipe").write_bytes(b"a")
+            (met / "vs_1.metal").write_bytes(b"b")
+            self.assertEqual(port_setup.kept_shaders(self.tmp, port), 1)
+            (met / "vs_1.recipe").rename(met / "ps_2.recipe")       # the app's data was removed and it met another one
+            self.assertEqual(port_setup.kept_shaders(self.tmp, port), 2)
+            self.assertEqual(sorted(f.name for f in (self.tmp / "shaders").iterdir()), ["ps_2.recipe", "vs_1.recipe"])
+            self.assertEqual(port_setup.kept_shaders(self.tmp, {**port, "bits": 64}), 0)
 
     def test_ipa_numbers_go_up(self):
         dest = self.tmp / "title" / "work" / "app"

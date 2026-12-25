@@ -670,6 +670,25 @@ def build(dest, target):
         Status.now = None
 
 
+def kept_shaders(dest, port):
+    """The Direct3D 9 shaders the Mac app has met go in the next build, so a phone does not make them during play.
+    Copies stay in the port folder, for when that app or its data is gone. Returns how many there are."""
+    if port["bits"] != 32:
+        return 0
+    name, kept = app_name(port["title"]), dest / "shaders"
+    try:
+        met = sorted((container(name) / "Library/Application Support" / name / "learn/d3d9").glob("*.recipe"))
+        for f in met:
+            if not (kept / f.name).exists():
+                kept.mkdir(exist_ok=True)
+                part = kept / (f.name + ".part")
+                part.write_bytes(f.read_bytes())
+                os.replace(part, kept / f.name)
+    except OSError as e:      # macOS can refuse another app's data
+        print(f"The shaders the Mac app has met cannot be read: {e}", flush=True)
+    return len(list(kept.glob("*.recipe")))
+
+
 def build_port(dest, target):
     try:
         port = checked(json.loads((dest / PORT).read_text()))
@@ -720,6 +739,10 @@ def build_port(dest, target):
     command += [x for a in runtime for x in ("--runtime-dll", a)]
     command += [x for v in videos for x in ("--video", v)]
     name = app_name(port["title"])
+    shaders = kept_shaders(dest, port)
+    if shaders:
+        command += ["--shader-recipes", str(dest / "shaders")]
+        print(f"Shaders met on the Mac so far, ready in this app: {shaders}", flush=True)
     ipa = zipped = None
     make = False
     kind = port["game_files"]
