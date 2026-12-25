@@ -84,7 +84,8 @@ static uint32_t clr_native_entry(const uint8_t *img, uint32_t opt) {
     return rva && (impl & 3) == 1 ? rva : 0;
 }
 
-static void fatal(const char *fmt, const char *a) { fprintf(stderr, "pe2: "); fprintf(stderr, fmt, a); fputc('\n', stderr); exit(70); }
+int pe2_halt(void);                   /* tstate.h */
+static void fatal(const char *fmt, const char *a) { pe2_halt(); fprintf(stderr, "pe2: "); fprintf(stderr, fmt, a); fputc('\n', stderr); exit(70); }
 
 static int g_tracenat = -1;
 static __thread uint32_t t_lastnat;   /* the last Windows function this thread called: the crash report names it */
@@ -714,7 +715,7 @@ uint8_t *pe2_new_teb(uint32_t stack_size) {
     t[TEB_STACKTOP / 4] = stack + stack_size;
     t[TEB_STACKLIM / 4] = stack;
     t[TEB_SELF / 4] = teb;
-    t[TEB_PID / 4] = (uint32_t)getpid();
+    { extern uint32_t pe2_pid_add; t[TEB_PID / 4] = (uint32_t)getpid() + pe2_pid_add; }
     t[TEB_TID / 4] = (uint32_t)pthread_mach_thread_np(pthread_self());
     t[TEB_TLSPTR / 4] = tls;
     t[TEB_PEB / 4] = g_peb;
@@ -789,6 +790,7 @@ static int is_guest_service(uint32_t orig) {
 #endif
 }
 uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n) {
+    if (pe2_halt()) return 0;                                /* the program was stopped, and this thread was in a native */
     uint32_t neu = orig >= g_text_lo && orig < g_text_hi ? orig : code_at(orig), ecx = 0, self = 0;
     uint32_t a2[16];
     if (!neu && (neu = thunk_target(orig, &ecx, &self)) && self && n >= 1 && n <= 16) { memcpy(a2, args, 4 * n); a2[0] = self; args = a2; }
@@ -811,6 +813,7 @@ long double a64_call_game_fp(uint64_t, const uint32_t *, uint32_t, uint64_t, uin
 extern long double pe2_call_game_fp(uint64_t, const uint32_t *, uint32_t, uint64_t, uint64_t, uint64_t) __asm("_pe2_call_game");
 #endif
 long double pe2_callback_fp(uint32_t orig, const uint32_t *args, uint32_t n) {
+    if (pe2_halt()) return 0;
     uint32_t neu = orig >= g_text_lo && orig < g_text_hi ? orig : code_at(orig), ecx = 0, self = 0;
     uint32_t a2[16];
     if (!neu && (neu = thunk_target(orig, &ecx, &self)) && self && n >= 1 && n <= 16) { memcpy(a2, args, 4 * n); a2[0] = self; args = a2; }
@@ -915,10 +918,11 @@ static void crash(int sig, siginfo_t *si, void *uc_) {
 }
 #endif
 
+extern const struct mach_header_64 __dso_handle;         /* this image: the program, or GuestLauncher.dylib */
 void pe2_init(int argc, char **argv) {
     (void)argc; g_game_main = pthread_self(); g_game_main_set = 1;
     unsigned long sz = 0;
-    g_nat = (const pe2_native *)getsectiondata(&_mh_execute_header, "__DATA", "pe2nat", &sz);
+    g_nat = (const pe2_native *)getsectiondata(&__dso_handle, "__DATA", "pe2nat", &sz);
     g_nnat = sz / sizeof(pe2_native);
     if (g_nnat > 16384) fatal("%s", "too many natives");
     for (const pe2_modreg *r=pe2_modules;r->name;r++)
@@ -950,7 +954,7 @@ void pe2_init(int argc, char **argv) {
 #else
     if (0)
 #endif
-    { unsigned long tsz = 0; uint8_t *t = getsectiondata(&_mh_execute_header, "__TEXT", "__text", &tsz); g_text_lo = (uint64_t)(uintptr_t)t; g_text_hi = g_text_lo + tsz; }
+    { unsigned long tsz = 0; uint8_t *t = getsectiondata(&__dso_handle, "__TEXT", "__text", &tsz); g_text_lo = (uint64_t)(uintptr_t)t; g_text_hi = g_text_lo + tsz; }
     g_peb = pages_alloc(0x1000);
     /* PEB->ProcessParameters (+0x10): C runtimes read its flags; an empty RTL_USER_PROCESS_PARAMETERS */
     ((uint32_t *)P(g_peb))[4] = pages_alloc(0x1000);

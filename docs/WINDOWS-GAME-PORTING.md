@@ -119,7 +119,7 @@ Record the route, installer hash and version in the [port record](PORT-RECORD.md
 
 ## 2. Identify the program and verify the Mac baseline
 
-Run intake on the working copy. Folder mode can populate missing DirectX helper DLLs from bundled cabinets. Inspect the candidates, selected EXE, bitness, engine and arguments. A launcher and its game can have different bitness. Keep the full relative path for a nested EXE. The examples below assume the game root is the EXE directory.
+Run intake on the working copy. Folder mode can populate missing DirectX helper DLLs from bundled cabinets. Inspect the candidates, selected EXE, bitness, engine and arguments. A launcher and its game can have different bitness. A 32-bit launcher can run before a 32-bit game: see [Games that start through a launcher](IOS.md#games-that-start-through-a-launcher). Keep the full relative path for a nested EXE. The examples below assume the game root is the EXE directory.
 
 ```bash
 DAISY_EXE="$exe" "$py" -I -B "$repo/tools/intake.py" \
@@ -445,6 +445,7 @@ Run from the fork root. The SDK test uses the bundled PE fixtures, creates a tem
 ```bash
 python3 -B -m unittest discover -s tests/ios -v
 PYTHON="$py" tests/ios/ports.sh
+PYTHON="$py" tests/ios/launcher.sh catalyst   # or the UDID of a booted simulator
 tests/ios/touch_ui.sh "$sid"  # booted ARM64 simulator
 # Mac regressions need clang, lld-link and llvm-dlltool on PATH.
 export PYTHON="$py"

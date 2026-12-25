@@ -98,6 +98,8 @@ static void postMessage(GuestMessage msg);
 static void updatePointer(uint32_t handle, CGPoint point, uint32_t msg);
 static void turnPointer(uint32_t handle, double dx, double dy);
 uint32_t pe2_wait_handles(uint32_t n, const uint32_t *handles, int all, uint32_t ms);   /* k32_core.c */
+int pe2_child_wait(uint32_t n, const uint32_t *handles, uint32_t ms);   /* process.inc */
+extern volatile int pe2_over;   /* tstate.h */
 #include "RawMouse32.inc"
 #include "CatalystMouse.inc"
 static bool pointerLocked(void) {
@@ -396,6 +398,7 @@ void pe2_ios_remove_windows(void) {
     [g_display_link invalidate];
     g_display_link = nil;
     pe2_ios_close_movie();
+    g_root_view = nil;        // what the program still asks for shows nothing
     for (UIView *v in g_views.allValues) [v removeFromSuperview];
     [g_views removeAllObjects];
     [g_paint_labels removeAllObjects];
@@ -1202,6 +1205,7 @@ static uint32_t waitForMessage(uint32_t n, uint32_t handles, uint32_t all, uint3
     double end = ms == UINT32_MAX ? INFINITY : CACurrentMediaTime() + ms / 1e3;
     for (;;) {
         if (n) {
+            if (pe2_child_wait(n, P(handles), ms)) return UINT32_MAX;
             uint32_t r = pe2_wait_handles(n, P(handles), all, 0);
             if (r != 0x102) return r;
         }

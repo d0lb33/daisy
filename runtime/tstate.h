@@ -19,10 +19,12 @@ static void wake(void) { pthread_cond_broadcast(&g_wc); }
 /* a thread's state for the collector's stop (SuspendThread below): guest = runs program code; poll = a stop is
    asked; hard = suspensions by the collector, how = 1 stopped by thread_suspend, 2 parked or in a native; port = its
    own send right to the thread; cpu = its lifted register file (arm64) */
-struct pe2_ts { atomic_int guest; volatile uint32_t poll; int exited, hard, how; mach_port_t port; void *cpu; };
+struct pe2_ts { atomic_int guest; volatile uint32_t poll; int exited, hard, how; mach_port_t port; void *cpu; struct pe2_ts *next; };
 static pthread_mutex_t g_spm = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_spc = PTHREAD_COND_INITIALIZER;
 static pthread_key_t g_tskey; static pthread_once_t g_tsonce = PTHREAD_ONCE_INIT;
 static __thread pe2_ts *t_ts;
+static pe2_ts *g_ts_all;          /* every thread that ever ran program code; under g_wl */
+volatile int pe2_over;            /* the program was stopped for good (process.inc, pe2_end_program) */
 static void ts_gone(void *p) {
     pe2_ts *ts = p;
     pthread_mutex_lock(&g_wl); ts->exited = 1; atomic_store(&ts->guest, 0); mach_port_t pt = ts->port; ts->port = MACH_PORT_NULL;
@@ -34,7 +36,7 @@ static void ts_key(void) { pthread_key_create(&g_tskey, ts_gone); }
 static pe2_ts *ts_adopt(pe2_ts *ts) {
     if (!ts) ts = calloc(1, sizeof *ts);
     pthread_once(&g_tsonce, ts_key);
-    pthread_mutex_lock(&g_wl); ts->port = mach_thread_self(); pthread_mutex_unlock(&g_wl);   /* a send right of its own */
+    pthread_mutex_lock(&g_wl); ts->port = mach_thread_self(); ts->next = g_ts_all; g_ts_all = ts; if (pe2_over) ts->poll = 1; pthread_mutex_unlock(&g_wl);   /* a send right of its own */
     t_ts = ts; pthread_setspecific(g_tskey, ts);
     return ts;
 }
@@ -64,6 +66,16 @@ void pe2_guest_leave(int prev) { to_guest(t_ts, prev); }
 /* a safepoint of lifted code (runtime/arm64/glue.c): its registers are already in its cpu_t */
 void pe2_safepoint(void) { pe2_ts *ts = t_ts; if (ts && polled(ts)) { atomic_store(&ts->guest, 0); park(ts); to_guest(ts, 1); } }
 
+/* A thread that is in a Windows function when its program is stopped for good stays there until it wants something of the
+   program again, which is no longer there. 1 on the app's main thread, which goes on without it. */
+int pe2_halt(void) {
+    if (!pe2_over) return 0;
+    if (pthread_main_np()) return 1;
+    pe2_ts *ts = pe2_ts_self();
+    __atomic_store_n(&ts->poll, 1, __ATOMIC_SEQ_CST); atomic_store(&ts->guest, 0);
+    for (;;) park(ts);
+}
+
 /* stop another thread (g_wl held): ts->how = 1 stopped by thread_suspend in program code (x86-64), 2 parked or in a
    native. On arm64 this waits for the thread to reach a safepoint or a native; a thread that has not got there after
    5 s is named on stderr once, and waited for still (stopping it anywhere else would leave its registers inexact). */
@@ -89,6 +101,7 @@ static void stop(pe2_ts *ts) {
     ts->how = 2;
 }
 static void unstop(pe2_ts *ts) {
+    if (pe2_over) return;
     __atomic_store_n(&ts->poll, 0, __ATOMIC_SEQ_CST);
 #if defined(__x86_64__)
     if (ts->how == 1 && !ts->exited && ts->port) thread_resume(ts->port);

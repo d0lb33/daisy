@@ -135,6 +135,7 @@ static void setupGameMouse(void) {
         NSNotificationCenter *nc=NSNotificationCenter.defaultCenter;
         for(NSString *name in @[GCMouseDidConnectNotification,GCMouseDidDisconnectNotification,@"DaisyCovered",UIWindowDidBecomeKeyNotification,UIWindowDidResignKeyNotification,UIApplicationDidBecomeActiveNotification,UIApplicationWillResignActiveNotification,UIPointerLockStateDidChangeNotification,@"NSApplicationDidBecomeActiveNotification",@"NSApplicationDidResignActiveNotification"]){
             [nc addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+                if(pe2_over) return;     // a launcher that has ended: the game has the mouse
                 if([n.name isEqual:GCMouseDidConnectNotification]) gameMouseFound(n.object);
                 if([n.name isEqual:GCMouseDidDisconnectNotification] || ([n.name isEqual:UIPointerLockStateDidChangeNotification] && !mouseIsLocked())) {lockedButton(NO,NO);lockedButton(YES,NO);}
                 if([n.name isEqual:UIApplicationWillResignActiveNotification] || [n.name isEqual:@"NSApplicationDidResignActiveNotification"] ||

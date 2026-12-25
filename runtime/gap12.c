@@ -78,13 +78,20 @@ NATIVE(kernel32, lstrcpyW, 2) {
 }
 
 /* ---- shell ---- */
-/* ShellExecuteW: a web or mail link opens in the Mac's own handler (what the program asked Windows for); anything else
-   is "file not found" (2), which programs show as a failed open rather than wait on */
+/* ShellExecuteW: a web or mail link opens in the Mac's own handler (what the program asked Windows for), and the program
+   this app runs next starts as from CreateProcess (process.inc). Anything else is "file not found" (2), which programs show
+   as a failed open rather than wait on */
+int pe2_shell_start(const char *verb, const char *file, const char *args, const char *dir);
 NATIVE(shell32, ShellExecuteW, 6) {
     if (!a[2]) return 2;
     char *f = w2u(P(a[2])); int web = !strncasecmp(f, "http://", 7) || !strncasecmp(f, "https://", 8) || !strncasecmp(f, "mailto:", 7);
     uint32_t r = 2;
     if (web) { pid_t p; char *av[] = {"/usr/bin/open", f, 0}; if (!posix_spawn(&p, av[0], 0, 0, av, environ)) r = 42; }
+    else {
+        char *v = a[1] ? w2u(P(a[1])) : 0, *g = a[3] ? w2u(P(a[3])) : 0, *d = a[4] ? w2u(P(a[4])) : 0;
+        if (pe2_shell_start(v, f, g, d)) r = 42;
+        free(v); free(g); free(d);
+    }
     free(f); return r;
 }
 NATIVE(shlwapi, PathRemoveFileSpecW, 1) {

@@ -14,10 +14,11 @@ import functools, sign_masks
 
 
 @functools.lru_cache(maxsize=8)
-def lib_index(gamedir):
+def lib_index(gamedir, near=None):
     """the program's libraries by file name: its own folder first, then folders below it (a Source engine game keeps
     launcher.dll, engine.dll and the rest in bin\\ and its game code in <mod>\\bin\\, and loads them by path; the
-    runtime finds a converted library by its file name). The nearest copy of a name wins."""
+    runtime finds a converted library by its file name). The nearest copy of a name wins, but one in the
+    folder `near` goes before: a game and its launcher in different folders each have their own (tools/build_ios.py)."""
     idx = {}
     for root, dirs, files in os.walk(gamedir):
         depth = os.path.relpath(root, gamedir).count(os.sep) + (root != gamedir)
@@ -26,11 +27,15 @@ def lib_index(gamedir):
         for f in sorted(files):
             if f.lower().endswith(('.dll', '.exe', '.mfx', '.asi')) and (f.lower() not in idx or idx[f.lower()][0] > depth):
                 idx[f.lower()] = (depth, os.path.join(root, f))
-    return {k: v[1] for k, v in idx.items()}
+    out = {k: v[1] for k, v in idx.items()}
+    if near:
+        out.update({f.lower(): os.path.join(near, f) for f in sorted(os.listdir(near))
+                    if f.lower().endswith(('.dll', '.exe', '.mfx', '.asi')) and os.path.isfile(os.path.join(near, f))})
+    return out
 
 
-def find(gamedir, name):
-    p = lib_index(gamedir).get(name.lower())
+def find(gamedir, name, near=None):
+    p = lib_index(gamedir, near).get(name.lower())
     if p: return p
     raise SystemExit(f'{name} not in {gamedir}')
 
@@ -90,13 +95,13 @@ def one(job):
     open(out + '.base', 'w').write(hex(base) + os.environ.get('DAISY_ORIGINAL_CODE_PTRS', ''))
     return r.stdout.strip()
 
-def auto_modules(gamedir, exe):
+def auto_modules(gamedir, exe, near=None):
     """The program's own libraries: those its modules import, and those named in a module's bytes (loaded by name while
     running). Returns (needed, optional): a library that is only named may fail to rewrite without stopping the build."""
     sys.path.insert(0, HERE); from pe2mac.rewrite import PE
     import struct
     # .mfx = a Clickteam Fusion extension, a DLL by another name (tools/clickteam.py takes them out of the program)
-    idx = lib_index(gamedir)
+    idx = lib_index(gamedir, near)
     try: packed = [l.strip().lower() for l in open(os.path.join(gamedir, '.daisy-packed')) if l.strip()]
     except OSError: packed = []
     def is32(p):

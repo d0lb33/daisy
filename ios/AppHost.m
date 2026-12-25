@@ -6,7 +6,8 @@
  *     built with --external-data, has it from the game zip or folder the player chose. ios/Launcher.m comes first.
  *  3. Starts optional Steam verification / Keychain offline profile (pe2_ios_steam_begin).
  *  4. Runs the lifted 32-bit Windows executable on a dedicated guest thread while UIKit owns the main thread.
- *  5. Catches ExitProcess / TerminateProcess gracefully via pe2_host_exit so the app displays status & Relaunch.
+ *     A build with --launcher runs that program first, on a runtime of its own (ios/GuestHost.h).
+ *  5. Catches ExitProcess / TerminateProcess gracefully via pe2_host_exit (ios/GuestRun.m) so the app displays status & Relaunch.
  */
 #import "Mods.h"
 #import <UIKit/UIKit.h>
@@ -20,8 +21,9 @@
 #import "daisy_ios.h"
 #import "seed_data.h"
 #import "Launcher.h"
+#import "GuestHost.h"
+#include <dlfcn.h>
 #include <pthread.h>
-#include <setjmp.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -32,35 +34,12 @@ extern const char *pe2_module_rel(const char *name);
 
 NSString *const DaisyIOSStatusNotification = @"DaisyIOSStatusNotification";
 
-static _Thread_local jmp_buf g_exit_jmp;
-static _Thread_local int g_exit_armed;
-static _Thread_local uint32_t g_exit_code;
-static _Thread_local uint32_t g_exit_caller;
-
-void pe2_host_exit(uint32_t code, uint32_t caller) {
-    if (g_exit_armed) {
-        g_exit_code = code;
-        g_exit_caller = caller;
-        longjmp(g_exit_jmp, 1);
-    }
-    pthread_exit(NULL);
-}
-
 void pe2_ios_report_status(NSString *message) {
     if (!message) return;
     NSLog(@"[DAISY iOS] %@", message);
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSNotificationCenter.defaultCenter postNotificationName:DaisyIOSStatusNotification object:message];
     });
-}
-
-uint32_t pe2_ios_image_bytes(uint32_t address) {
-    extern const pe2_modreg pe2_modules[];
-    for (const pe2_modreg *r = pe2_modules; r->name; r++) {
-        uint32_t off = address - r->desc->base;
-        if (off < r->size) return r->size - off;
-    }
-    return 0;
 }
 
 static NSString *appDisplayName(void) {
@@ -91,8 +70,83 @@ static NSURL *prepareWritableGameRoot(NSError **error) {
 
 extern BOOL pe2_ios_wants_mouse_lock(void);
 
+// ---------------------------------------------------------------- the launcher that comes before the game
+
+static const DaisyLauncherGuest *front;         // the launcher's runtime while it runs; main thread
+static pe2_handoff next;                        // the game as the launcher asked for it; next.exe is set once it has
+static BOOL launcherEnded;                      // its runtime is used up: it can not run again in this process
+
+static NSString *launcherPath(void) {
+    return [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"GuestLauncher.dylib"];
+}
+static const DaisyLauncherGuest *loadLauncher(NSString **problem) {
+    static const DaisyLauncherGuest *guest;
+    if (guest) return guest;
+    void *lib = dlopen(launcherPath().fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    DaisyLauncherEntry entry = lib ? (DaisyLauncherEntry)dlsym(lib, DAISY_LAUNCHER_ENTRY) : NULL;
+    DaisyHost host = {
+#define X(type, name, params, args) .name = name,
+        DAISY_HOST_CALLS(X)
+#undef X
+        .daisy_queue_start = daisy_queue_start, .daisy_queue_dispose = daisy_queue_dispose, .daisy_zip_open = daisy_zip_open,
+    };
+    if (entry) guest = entry(&host, sizeof host);
+    if (!guest) *problem = lib ? @"The launcher was built from other sources than this app." : @(dlerror() ?: "The launcher could not be loaded.");
+    return guest;
+}
+
+/* A launcher that stays open while its game runs. Here the game waits for it to close, so the player can close it. */
+static UIAlertController *stillOpen;
+static void askToLeave(UIViewController *over, const DaisyLauncherGuest *guest, double after) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (front != guest) return;
+        if (guest->asked() < after || stillOpen) { askToLeave(over, guest, after); return; }
+        NSLog(@"[DAISY iOS] unsupported: the launcher is still open %.0f s after it asked for the game", guest->asked());
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"The launcher is still open"
+            message:@"The game starts after the launcher closes. Start the game now to close the launcher." preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"Start the Game" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; stillOpen = nil; if (front == guest) guest->leave(); }]];
+        [a addAction:[UIAlertAction actionWithTitle:@"Keep It Open" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
+            (void)x; stillOpen = nil; askToLeave(over, guest, guest->asked() + 30);
+        }]];
+        stillOpen = a;
+        [over presentViewController:a animated:YES completion:nil];
+    });
+}
+
+/* Runs the launcher to its end. nil when the game is to start; else what to tell the player. */
+static NSString *runLauncher(NSURL *root, UIViewController *over) {
+    NSString *problem = nil;
+    const DaisyLauncherGuest *guest = loadLauncher(&problem);
+    if (!guest) return [@"Could not open the launcher.\n" stringByAppendingString:problem];
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        front = guest;
+        guest->attach(over.view);
+        askToLeave(over, guest, 10);
+    });
+    char game[600];
+    snprintf(game, sizeof game, "%s\\%s", pe2_gamedir_win, pe2_module_rel(pe2_program_exe));
+    DaisyEnd end = {0};
+    guest->run(root.fileSystemRepresentation, game, &end);
+    BOOL go = guest->next(&next);
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        front = NULL;
+        [stillOpen dismissViewControllerAnimated:NO completion:nil];
+        stillOpen = nil;
+        [over setNeedsUpdateOfPrefersPointerLocked];
+    });
+    if (end.problem[0]) return [NSString stringWithFormat:@"The launcher could not start: %s", end.problem];
+    CFTimeInterval t = CACurrentMediaTime();
+    int left = guest->end();
+    launcherEnded = YES;
+    NSLog(@"[DAISY iOS] %s ended (code %u); its runtime stopped in %.2f s, %d threads left%s%s", guest->program,
+          end.code, CACurrentMediaTime() - t, left, go ? ". Starting " : "", go ? next.exe : "");
+    if (go) return nil;
+    return [NSString stringWithFormat:@"%s closed without starting the game (code %u).\nClose this app and open it again to go back to it.",
+            guest->program, end.code];
+}
+
 @implementation DaisyRootViewController
-- (BOOL)prefersPointerLocked { return pe2_ios_wants_mouse_lock(); }
+- (BOOL)prefersPointerLocked { return front ? front->wantsMouseLock() : pe2_ios_wants_mouse_lock(); }
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.blackColor;
@@ -133,24 +187,28 @@ extern BOOL pe2_ios_wants_mouse_lock(void);
 /* A thumb on a stick near an edge plays the game: iOS takes a second swipe there for its own gestures. */
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
 
+static NSSet<UIPress *> *keysTo(NSSet<UIPress *> *presses, BOOL down) {
+    return front ? front->presses(presses, down) : pe2_ios_handle_presses(presses, down);
+}
 /* Key presses go to the first responder. The launcher is it until the game starts (daisy_launch). */
 - (BOOL)canBecomeFirstResponder { return YES; }
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
-    presses = pe2_ios_handle_presses(presses, YES);
+    presses = keysTo(presses, YES);
     if (presses.count) [super pressesBegan:presses withEvent:event];
 }
 - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
-    presses = pe2_ios_handle_presses(presses, NO);
+    presses = keysTo(presses, NO);
     if (presses.count) [super pressesEnded:presses withEvent:event];
 }
 - (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
-    presses = pe2_ios_handle_presses(presses, NO);
+    presses = keysTo(presses, NO);
     if (presses.count) [super pressesCancelled:presses withEvent:event];
 }
 @end
 
 typedef struct {
     void (^completion)(NSString *summary);
+    CFTypeRef host;                                     // the view controller its windows are on
 } GuestLaunchCtx;
 
 static void *guestThreadMain(void *arg) {
@@ -158,6 +216,7 @@ static void *guestThreadMain(void *arg) {
     @autoreleasepool {
         GuestLaunchCtx *ctx = (GuestLaunchCtx *)arg;
         void (^completion)(NSString *) = ctx->completion;
+        UIViewController *host = CFBridgingRelease(ctx->host);
         free(ctx);
 
         char winErr[160] = {0};
@@ -180,6 +239,11 @@ static void *guestThreadMain(void *arg) {
         daisy_mod_start(root);
 #endif
         setenv("PE2_ROOT", root.fileSystemRepresentation, 1);
+        if (!next.exe && [NSFileManager.defaultManager fileExistsAtPath:launcherPath()]) {
+            NSString *problem = runLauncher(root, host);
+            if (problem) { if (completion) completion(problem); return NULL; }
+            dispatch_sync(dispatch_get_main_queue(), ^{ pe2_ios_attach_windows(host.view); });
+        }
         static BOOL runtimeInitialized = NO;
         if (!runtimeInitialized) {
             char *argv[] = {(char *)pe2_program_exe, NULL};
@@ -196,21 +260,20 @@ static void *guestThreadMain(void *arg) {
         for (char *t; ac < 64 && (t = strsep(&rest, ",")); ) if (*t) av[ac++] = t;
         pe2_set_cmdline(exeWin, ac, av);
         free(copy);
+        if (next.exe) {                                 // as the launcher started it, and again after a relaunch
+            pe2_set_cwd_win(next.cwd);
+            pe2_set_command(next.cmdline);
+            pe2_set_environment(next.env);
+        }
 
 #ifndef DAISY_GUEST_STEAM_API
         if (pe2_ios_steam_appid) pe2_ios_steam_begin();
 #endif
 
-        NSString *summary = nil;
-        g_exit_armed = 1;
-        if (setjmp(g_exit_jmp) == 0) {
-            pe2_run(pe2_program_exe);
-            summary = [NSString stringWithFormat:@"%@ exited normally.", appDisplayName()];
-        } else {
-            summary = [NSString stringWithFormat:@"%@ exited (code %u at %#x).",
-                       appDisplayName(), g_exit_code, g_exit_caller];
-        }
-        g_exit_armed = 0;
+        DaisyEnd end;
+        daisy_run_program(pe2_program_exe, &end);
+        NSString *summary = end.returned ? [NSString stringWithFormat:@"%@ exited normally.", appDisplayName()]
+            : [NSString stringWithFormat:@"%@ exited (code %u at %#x).", appDisplayName(), end.code, end.caller];
 
 #ifndef DAISY_GUEST_STEAM_API
         NSString *steamProblem = pe2_ios_steam_appid ? pe2_ios_steam_problem() : nil;
@@ -266,17 +329,18 @@ static void *guestThreadMain(void *arg) {
 
 - (void)launchGuest {
     self.rootVC.statusLabel.text = [NSString stringWithFormat:@"Starting %@…", appDisplayName()];
-    pe2_ios_attach_windows(self.rootVC.view);
+    if (next.exe || ![NSFileManager.defaultManager fileExistsAtPath:launcherPath()]) pe2_ios_attach_windows(self.rootVC.view);   // else the launcher's come first
 
     __weak typeof(self) weakSelf = self;
     GuestLaunchCtx *ctx = calloc(1, sizeof(*ctx));
+    ctx->host = CFBridgingRetain(self.rootVC);
     ctx->completion = ^(NSString *summary) {
         NSLog(@"[DAISY iOS] %@", summary ?: @"Stopped.");
         dispatch_async(dispatch_get_main_queue(), ^{
             pe2_ios_remove_windows();
             weakSelf.running = NO;
             weakSelf.rootVC.statusLabel.text = summary ?: @"Stopped.";
-            weakSelf.rootVC.relaunchButton.hidden = NO;
+            weakSelf.rootVC.relaunchButton.hidden = launcherEnded && !next.exe;
         });
     };
 
@@ -288,6 +352,7 @@ static void *guestThreadMain(void *arg) {
     if (pthread_create(&th, &attr, guestThreadMain, ctx) == 0) {
         pthread_detach(th);
     } else {
+        CFRelease(ctx->host);
         free(ctx);
         self.running = NO;
         self.rootVC.statusLabel.text = @"Could not create guest thread.";

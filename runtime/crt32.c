@@ -1357,7 +1357,7 @@ CRT(_beginthreadex) { return K32("CreateThread", a[0], a[1], a[2], a[3], a[4], a
 CRT(_beginthread) { uint32_t h = K32("CreateThread", 0, a[1], a[0], a[2], 0, 0); return h ? h : (uint32_t)-1; }
 CRT(_endthreadex) { K32("ExitThread", a[0]); return 0; }
 CRT(_endthread) { K32("ExitThread", 0); return 0; }
-CRT(_getpid) { return (uint32_t)getpid(); }
+CRT(_getpid) { return K32("GetCurrentProcessId", 0); }
 CRT(system) { return a[0] ? (seterr(2), (uint32_t)-1) : 0; }
 CRT(_wsystem) { return a[0] ? (seterr(2), (uint32_t)-1) : 0; }
 CRT(_popen) { seterr(2); return 0; }
@@ -1373,7 +1373,7 @@ CRT(_getche) { return (uint32_t)getchar(); }
 CRT(_kbhit) { return 0; }
 CRT(_cputs) { fputs(S(0), stdout); return 0; }
 CRT(_cprintf) { FMTN(a[0], a + 1); fwrite(o.b, 1, o.n, stdout); DONE((int)o.n); }
-CRT(_getpid_) { return (uint32_t)getpid(); }
+CRT(_getpid_) { return K32("GetCurrentProcessId", 0); }
 
 /* ---------------------------------------------------------------- sorting, searching, random */
 static uint32_t g_cmp;

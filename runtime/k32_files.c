@@ -80,6 +80,10 @@ static uint32_t setcwd(const char *p) {
 }
 NATIVE(kernel32, SetCurrentDirectoryA, 1) { return setcwd(P(a[0])); }
 NATIVE(kernel32, SetCurrentDirectoryW, 1) { char *p = w2u(P(a[0])); uint32_t r = setcwd(p); free(p); return r; }
+const char *pe2_cwd(void) { return g_cwd; }
+void pe2_full_path(const char *in, char *out, size_t cap) {      /* as CreateProcess wants a folder or a file: no separator last */
+    norm_win(in, out, cap); size_t l = strlen(out); if (l > 3 && out[l - 1] == '\\') out[l - 1] = 0;
+}
 static uint32_t fullpath(const char *in, char *out, uint32_t cap, uint32_t filepart) {
     char full[1024]; norm_win(in, full, sizeof full);
     uint32_t n = strlen(full);

@@ -125,6 +125,73 @@ class ResourceTest(unittest.TestCase):
                 build_ios.extra_resources(wrong, None)
 
 
+class LauncherTest(unittest.TestCase):
+    """--launcher: a second program, with its own DLLs, in a library of its own"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.game = Path(tmp.name).resolve() / "game"
+        (self.game / "bin").mkdir(parents=True)
+        for name in ("Start.exe", "bin/Game.exe"):
+            shutil.copyfile(LOADER32, self.game / name)
+        for name in ("a.dll", "bin/a.dll", "bin/b.dll"):
+            subprocess.run([sys.executable, "-B", os.path.join(HERE, "tests/ios/tiny_dll.py"), "--32", self.game / name], check=True)
+
+    def test_each_program_has_the_dlls_beside_it(self):
+        index = build_ios.daisy_build.lib_index
+        self.assertEqual(index(str(self.game))["a.dll"], str(self.game / "a.dll"))
+        self.assertEqual(index(str(self.game), str(self.game / "bin"))["a.dll"], str(self.game / "bin/a.dll"))
+        self.assertEqual(index(str(self.game), str(self.game))["b.dll"], str(self.game / "bin/b.dll"))
+
+    def test_both_keep_their_own_address(self):
+        out = [build_ios.guest_modules(str(self.game), "/out", str(self.game / exe), dlls, ("maccatalyst", ""), "18.0", "", str(near))
+               for exe, dlls, near in (("Start.exe", ["a.dll"], self.game), ("bin/Game.exe", ["a.dll", "b.dll"], self.game / "bin"))]
+        (ljobs, lregs), (jobs, regs) = out
+        self.assertEqual(ljobs[0][2], jobs[0][2])
+        self.assertEqual([r[3] for r in lregs + regs], ["Start.exe", "a.dll", "bin/Game.exe", "bin/a.dll", "bin/b.dll"])
+
+    def test_which_programs_can_be_a_launcher(self):
+        game, exe = str(self.game), str(self.game / "bin/Game.exe")
+        self.assertEqual(build_ios.check_launcher(game, exe, "start.exe"), str(self.game / "Start.exe"))
+        with self.assertRaisesRegex(SystemExit, "same file"):
+            build_ios.check_launcher(game, exe, "bin/Game.exe")
+        shutil.copyfile(PROBE64, self.game / "Wide.exe")
+        with self.assertRaisesRegex(SystemExit, "64-bit"):
+            build_ios.check_launcher(game, exe, "Wide.exe")
+        b = bytearray(Path(LOADER32).read_bytes())
+        directory = int.from_bytes(b[0x3c:0x40], "little") + 24 + 96 + 8 * 14
+        b[directory:directory + 8] = (0x1000).to_bytes(4, "little") + (72).to_bytes(4, "little")
+        from pe2mac.rewrite import PE
+        at = PE(LOADER32).off(0x1000)       # its .NET header: no native start function
+        b[at:at + 72] = bytes(72)
+        (self.game / "Net.exe").write_bytes(b)
+        with self.assertRaisesRegex(SystemExit, ".NET"):
+            build_ios.check_launcher(game, exe, "Net.exe")
+
+    def test_only_a_build_with_a_launcher_embeds_a_library(self):
+        with tempfile.TemporaryDirectory() as out:
+            write = lambda name, **kw: Path(build_ios.write_xcodeproj(
+                out, name, "local.daisy.T", "18.0", "ipad", "", [], [], None, os.path.join(HERE, "runtime"),
+                os.path.join(HERE, "ios"), supported_platforms="maccatalyst", **kw), "project.pbxproj").read_text()
+            plain, rights = write("Plain"), Path(out, "Mac.entitlements").read_text()
+            self.assertNotIn("PBXCopyFilesBuildPhase", plain)
+            self.assertNotIn("disable-library-validation", rights)
+            both = write("Both", embedded=[os.path.join(out, "launcher", build_ios.LAUNCHER_LIB)])
+            self.assertIn("dstSubfolderSpec = 10;", both)
+            self.assertIn("CodeSignOnCopy", both)
+            self.assertIn("disable-library-validation", Path(out, "Mac.entitlements").read_text())
+
+    def test_the_launcher_has_the_runtime_and_not_the_app(self):
+        names = [os.path.basename(p) for p, _ in build_ios.launcher_sources()]
+        self.assertEqual(len(names), len(set(names)))
+        for n in ("loader.c", "k32_core.c", "glue.c", "GuestLauncher.m", "GuestRun.m", "user32_uikit.m"):
+            self.assertIn(n, names)
+        for n in ("AppHost.m", "Diagnostics.m", "PerfMonitor.m", "steam_ios.m"):
+            self.assertNotIn(n, names)
+        self.assertNotIn("GuestLauncher.m", [os.path.basename(p) for p, _ in build_ios.host32(False)])
+
+
 class JobsTest(unittest.TestCase):
     def test_build_jobs(self):
         self.assertEqual(build_ios.build_jobs(1), 1)

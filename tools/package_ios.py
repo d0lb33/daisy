@@ -78,6 +78,10 @@ def main():
 
         uuid = arm64_uuid(exe)
         require(uuid == arm64_uuid(dsym), "dSYM UUID does not match executable")
+        # a launcher in front of the game is a library of its own (tools/build_ios.py --launcher)
+        libs = [(lib, app.parent / (lib.name + ".dSYM")) for lib in sorted((app / "Frameworks").glob("*.dylib"))]
+        for lib, its in libs:
+            require(arm64_uuid(lib) == arm64_uuid(its), f"dSYM UUID does not match {lib.name}")
     prefix = f"Payload/{app.name}/"
     print(plist["CFBundleIdentifier"], plist["UIDeviceFamily"], plist["MinimumOSVersion"])
     with tempfile.TemporaryDirectory(dir=ipa.parent) as tmp:
@@ -114,6 +118,9 @@ def main():
                 shutil.copytree(dsym, symbols / dsym.name)
                 shutil.copy2(exe, symbols / exe.name)
                 (symbols / "UUID.txt").write_text(uuid + "\n")
+                for lib, its in libs:
+                    shutil.copytree(its, symbols / its.name)
+                    shutil.copy2(lib, symbols / lib.name)
             os.link(part, ipa)
         except BaseException:
             checksum.unlink()

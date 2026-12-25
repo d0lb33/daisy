@@ -13,6 +13,7 @@
 #include "x86cpu.h"
 #include <TargetConditionals.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
@@ -56,7 +57,8 @@ static void set_win_err(char *err, size_t cap, const char *msg) {
 }
 
 static int find_own_image(uint64_t *out_lo, uint64_t *out_hi) {
-    const struct mach_header_64 *h = (const struct mach_header_64 *)&_mh_execute_header;
+    extern const struct mach_header_64 __dso_handle;     /* the program, or GuestLauncher.dylib */
+    const struct mach_header_64 *h = &__dso_handle;
     intptr_t slide = 0;
     for (uint32_t i = 0; i < _dyld_image_count(); i++)
         if (_dyld_get_image_header(i) == (const struct mach_header *)h) { slide = _dyld_get_image_vmaddr_slide(i); break; }
@@ -166,6 +168,13 @@ int pe2_arm64_init_window(char *err, size_t errcap) {
     return 0;
 }
 #endif
+
+/* An ended program's memory goes back to the system (launch.h). Its addresses stay taken and read as zero, the first page
+   too: a Windows function that was still waiting when the program ended may look at them once more. */
+void pe2_drop_window(void) {
+    if (pe2_mem && mmap(pe2_mem, PE2_HOSTALIAS, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0) == MAP_FAILED)
+        fprintf(stderr, "pe2: the ended program's memory could not be given back: %s\n", strerror(errno));
+}
 
 /* Embedded hosts may supply or initialize the guest window explicitly before calling pe2_init. */
 #ifndef DAISY_EXTERNAL_GUEST_WINDOW

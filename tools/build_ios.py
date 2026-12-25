@@ -92,7 +92,11 @@ RUNTIME_SKIP = {
     "main.c", "plughost.c", "steam32.c", "user32.m", "gl32.m",
     "gui32.m", "gui32_font.m", "gui32_more.m", "gui32_wapi.m", "w32glue.m",
 }
-IOS32_SKIP = {"AppHost64.m"}
+IOS32_SKIP = {"AppHost64.m", "GuestLauncher.m"}
+# ios/ files that a launcher has a copy of its own of (ios/GuestHost.h), and names for their classes that differ from the app's
+LAUNCHER_IOS = ("GuestLauncher.m", "GuestRun.m", "gdi_uikit.m", "movies_uikit.m", "user32_uikit.m")
+LAUNCHER_CLASSES = ("DaisyGuestCanvas", "DaisyGuestPanel", "DaisyGdiPresenter")
+LAUNCHER_LIB = "GuestLauncher.dylib"
 W64_SKIP = {"seh.s", "steam64.m"}
 # DLLs of a game folder that are not translated: the runtime has its own. Steam has no client on iOS, and
 # w64/steam_none.c answers for it.
@@ -436,7 +440,7 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
                     sources, resources, guest_lib, runtime_dir, ios_dir,
                     extra_frameworks=None, extra_header_paths=None, preproc_defs=None,
                     other_ldflags=None, supported_platforms="iphoneos", sdk_guest_libs=None,
-                    sdkroot="iphoneos", build_number=1, app_version="1.0"):
+                    sdkroot="iphoneos", build_number=1, app_version="1.0", embedded=()):
     proj_dir = os.path.join(outdir, f"{app_name}.xcodeproj")
     os.makedirs(proj_dir, exist_ok=True)
 
@@ -498,6 +502,11 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
     add_file("usr/lib/libz.tbd", "sourcecode.text-based-dylib-definition",
              fw_ref_ids, fw_bf_ids, source_tree="SDKROOT")
 
+    emb_phase, emb_bf_ids = _uid("phase:embed"), []
+    for lib in embedded:            # copied to Frameworks and signed with the app
+        add_file(os.path.relpath(lib, outdir), "compiled.mach-o.dylib", fw_ref_ids, emb_bf_ids,
+                 extra_settings="ATTRIBUTES = (CodeSignOnCopy, ); ")
+
     rt_rel = os.path.relpath(runtime_dir, outdir)
     rt_a64_rel = os.path.relpath(os.path.join(runtime_dir, "arm64"), outdir)
     ios_rel = os.path.relpath(ios_dir, outdir)
@@ -554,7 +563,9 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
         })
         sdkroot = "iphoneos"
         with open(os.path.join(outdir, "Mac.entitlements"), "wb") as f:
-            plistlib.dump(CATALYST_ENTITLEMENTS, f)
+            # A library signed for this Mac only has no team, and the hardened runtime then loads none of the app's own either
+            own = {"com.apple.security.cs.disable-library-validation": True} if embedded else {}
+            plistlib.dump(CATALYST_ENTITLEMENTS | own, f)
     if "iphonesimulator" in supported_platforms:
         common_target["ARCHS[sdk=iphonesimulator*]"] = "arm64"
         common_target["EXCLUDED_ARCHS[sdk=iphonesimulator*]"] = "x86_64"
@@ -578,6 +589,14 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
         sett = f" settings = {{{extra}}};" if extra else ""
         out.append(f"\t\t{bid} /* {name} */ = {{isa = PBXBuildFile; fileRef = {fid} /* {name} */;{sett} }};")
     out.append("/* End PBXBuildFile section */")
+
+    if emb_bf_ids:
+        out.append("/* Begin PBXCopyFilesBuildPhase section */")
+        out.append(f"\t\t{emb_phase} /* Embed Libraries */ = {{\n\t\t\tisa = PBXCopyFilesBuildPhase;\n\t\t\tbuildActionMask = 2147483647;\n"
+                   f"\t\t\tdstPath = \"\";\n\t\t\tdstSubfolderSpec = 10;\n\t\t\tfiles = (\n"
+                   + "".join(f"\t\t\t\t{x},\n" for x in emb_bf_ids)
+                   + "\t\t\t);\n\t\t\tname = \"Embed Libraries\";\n\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t};")
+        out.append("/* End PBXCopyFilesBuildPhase section */")
 
     out.append("/* Begin PBXFileReference section */")
     out.append(f"\t\t{app_prod_id} /* {app_name}.app */ = {{isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = {_pbx_str(app_name + '.app')}; sourceTree = BUILT_PRODUCTS_DIR; }};")
@@ -608,7 +627,8 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
         f"\t\t{target_id} /* {app_name} */ = {{\n"
         f"\t\t\tisa = PBXNativeTarget;\n"
         f"\t\t\tbuildConfigurationList = {tgt_cfg_list};\n"
-        f"\t\t\tbuildPhases = (\n\t\t\t\t{src_phase},\n\t\t\t\t{fw_phase},\n\t\t\t\t{res_phase},\n\t\t\t);\n"
+        f"\t\t\tbuildPhases = (\n\t\t\t\t{src_phase},\n\t\t\t\t{fw_phase},\n\t\t\t\t{res_phase},\n"
+        + (f"\t\t\t\t{emb_phase},\n" if emb_bf_ids else "") + f"\t\t\t);\n"
         f"\t\t\tbuildRules = ();\n\t\t\tdependencies = ();\n"
         f"\t\t\tname = {_pbx_str(app_name)};\n"
         f"\t\t\tproductName = {_pbx_str(app_name)};\n"
@@ -1136,6 +1156,68 @@ def host32(guest_api):
     return sources
 
 
+def launcher_sources():
+    """(path, flags) of what a launcher has a copy of its own of: the runtime and its window layer."""
+    names = {os.path.join(HERE, "ios", f) for f in LAUNCHER_IOS}
+    host = [(p, flags) for p, flags in host32(True) if os.path.basename(os.path.dirname(p)) != "ios" or p in names]
+    return host + [(p, "-O2") for p in sorted(names - {p for p, _ in host})]
+
+
+def _compile_launcher(job):
+    cmd, dev_dir = job
+    r = subprocess.run(cmd, capture_output=True, text=True, env=_ios_env(dev_dir))
+    return cmd[-3], r.returncode, r.stderr
+
+
+def launcher_library(ldir, guest_lib, sdk, min_ios, dev_dir):
+    """Link the launcher's translated code with a runtime of its own (ios/GuestHost.h). Returns the library.
+
+    It must not need anything of the app: in LiveContainer the app is a library itself, and dyld would not find it."""
+    objs, jobs = os.path.join(ldir, "runtime"), []
+    shutil.rmtree(objs, ignore_errors=True)
+    os.makedirs(objs)
+    manifest = os.path.join(ldir, "ios_manifest.c")
+    cc = _ios_cc(sdk, min_ios) + ["-g", *(f"-D{d}" for d in HOST_DEFINES + ["PE2_IOS_GDI=1", "DAISY_EXTERNAL_GUEST_WINDOW=1"]),
+                                  *(f"-D{c}=Launcher{c}" for c in LAUNCHER_CLASSES), "-fvisibility=hidden",
+                                  *(f"-I{os.path.join(HERE, d)}" for d in ("runtime/arm64", "runtime", "ios"))]
+    if sdk[0] == "maccatalyst":     # UIKit for Mac is beside the Mac's own frameworks
+        cc += ["-iframework", os.path.join(sdk[1], "System/iOSSupport/System/Library/Frameworks")]
+    for src, flags in [(manifest, "")] + launcher_sources():
+        arc = ["-fobjc-arc"] if src.endswith(".m") and "-fno-objc-arc" not in flags else []
+        obj = os.path.join(objs, os.path.basename(src) + ".o")
+        jobs.append((cc + arc + flags.split() + ["-fmodules", "-c", src, "-o", obj], dev_dir))
+    print(f"Compiling the launcher's runtime ({len(jobs)} files)…", flush=True)
+    with ProcessPoolExecutor(max_workers=max(1, min(len(jobs), os.cpu_count() or 4))) as ex:
+        bad = [f"{src}\n{err[:3000]}" for src, rc, err in ex.map(_compile_launcher, jobs) if rc]
+    if bad:
+        raise SystemExit("The launcher's runtime did not compile:\n" + "\n".join(bad[:3]))
+    lib = os.path.join(ldir, LAUNCHER_LIB)
+    r = subprocess.run(_ios_cc(sdk, min_ios) + [
+        "-dynamiclib", "-o", lib, "-install_name", f"@rpath/{LAUNCHER_LIB}", "-Wl,-exported_symbol,_daisy_launcher_guest",
+        "-Wl,-U,_pe2_layer_trace", "-Wl,-U,_pe2_present_surface", *[j[0][-1] for j in jobs], guest_lib, "-lz",
+        *(["-iframework", os.path.join(sdk[1], "System/iOSSupport/System/Library/Frameworks")] if sdk[0] == "maccatalyst" else []),
+        *[x for f in IOS_FRAMEWORKS for x in ("-framework", f)]], capture_output=True, text=True, env=_ios_env(dev_dir))
+    if r.returncode:
+        raise SystemExit("The launcher did not link:\n" + r.stderr[-6000:])
+    subprocess.run(["xcrun", "dsymutil", lib, "-o", lib + ".dSYM"], check=True, capture_output=True, env=_ios_env(dev_dir))
+    print(f"Linked the launcher: {lib}", flush=True)
+    return lib
+
+
+def check_launcher(gamedir, exe_path, name):
+    """The path of --launcher, once it is a program that can run before the game."""
+    from pe2mac.rewrite import PE, clr_native_entry
+    path = find_exe(gamedir, name)
+    if os.path.samefile(path, exe_path):
+        raise SystemExit("--launcher and the program are the same file")
+    if is_pe64(path):
+        raise SystemExit(f"--launcher {name} is a 64-bit program. Only a 32-bit launcher is supported")
+    pe = PE(path)
+    if len(pe.dirs) > 14 and pe.dirs[14][0] and clr_native_entry(pe) is None:
+        raise SystemExit(f"--launcher {name} is a .NET program, which cannot be translated. Leave out --launcher to start the game directly")
+    return path
+
+
 def extra_resources(shader_library, asset_catalog):
     """Xcode must copy shaders.metallib verbatim and compile an optional asset catalog."""
     resources = []
@@ -1235,6 +1317,10 @@ def main():
                    help="Touch pad output. PE32 also supports a DirectInput gamepad or WASD and mouse buttons")
     p.add_argument("--d3d8to9", metavar="DLL", help="Stage a supplied D3D8-to-9 bridge in the game copy (PE32 --auto)")
     p.add_argument("--auto", action="store_true", help="Automatically discover dependent DLLs")
+    p.add_argument("--launcher", metavar="EXE",
+                   help="PE32: a program of the game folder that runs first and starts the main one (docs/IOS.md, Launchers)")
+    p.add_argument("--launcher-dll", action="append", default=[], metavar="DLL", help="A DLL to lift for --launcher. Repeat it for each")
+    p.add_argument("--launcher-auto", action="store_true", help="Automatically discover the DLLs of --launcher")
     p.add_argument("--name", help="iOS app display / target name (default: stem of exe)")
     p.add_argument("--bundle-id", help="iOS bundle identifier (default: local.daisy.<name>)")
     p.add_argument("--team-id", default="", help="Optional Apple Developer Team ID for automatic signing")
@@ -1328,6 +1414,8 @@ def main():
             p.error("--sdk maccatalyst supports PE32 only. Use tools/daisy64.py for a 64-bit program on a Mac")
         if args.touch_input != "xinput" or args.touch_menu_escape:
             p.error("DirectInput and keyboard touch modes require a PE32 executable")
+        if args.launcher:
+            p.error("--launcher supports PE32 only. This game's own program is 64-bit")
         if args.steam in ("account", "game"):
             p.error(f"--steam {args.steam} supports PE32 only. A 64-bit iOS app has no Steam (w64/steam_none.c)")
         link_data(outdir, gamedir)
@@ -1347,6 +1435,10 @@ def main():
             build_product(args, outdir, app_name, gamedir, target, env)
         return
 
+    if args.launcher:
+        args.launcher = check_launcher(gamedir, exe_path, args.launcher)
+    elif args.launcher_dll or args.launcher_auto:
+        p.error("--launcher-dll and --launcher-auto go with --launcher")
     for target in modes:
         dest = os.path.join(outdir, target) if args.sdk == "both" else outdir
         os.makedirs(dest, exist_ok=True)
@@ -1378,9 +1470,53 @@ def run_xcode(outdir, name, gamedir, target, env, external_data, package=None, q
                     *sdk, "-destination", platform, "-derivedDataPath", derived, "ARCHS=arm64", *sign, "build"],
                    check=True, env=env)
     print(f"Built {app}", flush=True)
+    symbols = Path(outdir) / "launcher" / (LAUNCHER_LIB + ".dSYM")
+    if symbols.is_dir():
+        shutil.copytree(symbols, app.parent / symbols.name, dirs_exist_ok=True)
     if package:
         subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "tools", "package_ios.py"),
                         app, gamedir, package, "--symbols"], check=True, env=env)
+
+
+def guest_modules(gamedir, outdir, exe_path, dlls, sdk, min_ios, dev_dir, near=None):
+    """(jobs, regs) of one 32-bit program: it stays at its own address, and its DLLs go around it."""
+    jobs, regs, base = [], [], 0x01000000
+    exe_lo = exe_hi = 0
+    for idx, name in enumerate([os.path.basename(exe_path)] + dlls):
+        path = exe_path if idx == 0 else daisy_build.find(gamedir, name, near)
+        b = open(path, "rb").read(4096)
+        pe = struct.unpack_from("<I", b, 0x3c)[0]
+        size = struct.unpack_from("<I", b, pe + 24 + 56)[0]
+        if idx == 0:
+            mb = struct.unpack_from("<I", b, pe + 24 + 28)[0]
+            exe_lo, exe_hi = mb, mb + size
+        else:
+            if base < exe_hi and base + size > exe_lo:
+                base = (exe_hi + 0xffff) & ~0xffff
+            mb = base
+            base = (base + size + 0xffff) & ~0xffff
+        jobs.append((path, daisy_build.prefix(name), mb, os.path.join(outdir, daisy_build.prefix(name)), sdk, min_ios, dev_dir))
+        regs.append((os.path.basename(path), daisy_build.prefix(name), size, os.path.relpath(path, gamedir).replace(os.sep, "/")))
+    if base > 0x1e800000:
+        raise SystemExit("Modules exceed 32-bit guest address limit (0x1e800000).")
+    return jobs, regs
+
+
+def archive_guest(outdir, app_name, jobs, regs, optional, target, env):
+    """Archive the translated modules of one program. Returns (jobs, regs, archive) without optional ones that failed."""
+    bad = [j for j in jobs if not os.path.exists(j[3] + ".ios.o")]
+    if any(j[1] not in optional for j in bad):
+        raise SystemExit("Needed module failed to lift/compile: " + " ".join(os.path.basename(j[0]) for j in bad if j[1] not in optional))
+    jobs = [j for j in jobs if j not in bad]
+    bad_pfx = {j[1] for j in bad}
+    regs = [r for r in regs if r[1] not in bad_pfx]
+    guest_lib = os.path.join(outdir, f"lib{file_stem(app_name)}Guest.a")
+    if os.path.exists(guest_lib):
+        os.remove(guest_lib)
+    subprocess.run(["xcrun", "--sdk", xcrun_sdk(target), "libtool", "-static", "-o", guest_lib] + [j[3] + ".ios.o" for j in jobs],
+                   check=True, env=env)
+    print(f"Archived guest code: {guest_lib}")
+    return jobs, regs, guest_lib
 
 
 def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path):
@@ -1394,37 +1530,34 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
         warn(f"{', '.join(ignored)} only apply to 64-bit programs and will be ignored.")
 
     exe_basename = os.path.basename(exe_path)
+    near = os.path.dirname(exe_path) if args.launcher else None     # a launcher can have other copies of the same DLLs
     dlls = list(args.dlls)
     optional = set()
     if args.auto or dlls == ["--auto"]:
         vc = daisy_build.add_vc32(gamedir)
-        need, opt = daisy_build.auto_modules(gamedir, exe_basename)
+        need, opt = daisy_build.auto_modules(gamedir, exe_basename, near)
         need += [d for d in vc if d not in need and d not in opt]
         # Skip steam_api.dll lifting when handled by ios/steam_ios.m.
         dlls = [d for d in (need + opt) if d.lower() != "steam_api.dll"]
         optional = {daisy_build.prefix(d) for d in opt}
         print("modules:", " ".join(dlls) if dlls else "(exe only)")
     if args.steam:
-        dlls, answers = steam_choice(args.steam, dlls, "steam_api.dll" in daisy_build.lib_index(gamedir))
+        dlls, answers = steam_choice(args.steam, dlls, "steam_api.dll" in daisy_build.lib_index(gamedir, near))
         print(f"Steam: {answers}", flush=True)
 
-    jobs, regs, base = [], [], 0x01000000
-    exe_lo = exe_hi = 0
-    for idx, name in enumerate([exe_basename] + dlls):
-        path = exe_path if idx == 0 else daisy_build.find(gamedir, name)
-        b = open(path, "rb").read(4096)
-        pe = struct.unpack_from("<I", b, 0x3c)[0]
-        size = struct.unpack_from("<I", b, pe + 24 + 56)[0]
-        if idx == 0:
-            mb = struct.unpack_from("<I", b, pe + 24 + 28)[0]
-            exe_lo, exe_hi = mb, mb + size
-        else:
-            if base < exe_hi and base + size > exe_lo:
-                base = (exe_hi + 0xffff) & ~0xffff
-            mb = base
-            base = (base + size + 0xffff) & ~0xffff
-        jobs.append((path, daisy_build.prefix(name), mb, os.path.join(outdir, daisy_build.prefix(name)), sdk, args.min_ios, dev_dir))
-        regs.append((os.path.basename(path), daisy_build.prefix(name), size, os.path.relpath(path, gamedir).replace(os.sep, "/")))
+    jobs, regs = guest_modules(gamedir, outdir, exe_path, dlls, sdk, args.min_ios, dev_dir, near)
+    ldir, ljobs, lregs, loptional = os.path.join(outdir, "launcher"), [], [], set()
+    if args.launcher:
+        os.makedirs(ldir, exist_ok=True)
+        lnear, ldlls = os.path.dirname(args.launcher), list(args.launcher_dll)
+        if args.launcher_auto:
+            need, opt = daisy_build.auto_modules(gamedir, os.path.basename(args.launcher), lnear)
+            ldlls = [d for d in need + opt if d.lower() != "steam_api.dll" or args.steam == "game"]
+            loptional = {daisy_build.prefix(d) for d in opt}
+        print("launcher:", os.path.relpath(args.launcher, gamedir), "with", " ".join(ldlls) if ldlls else "no DLLs", flush=True)
+        ljobs, lregs = guest_modules(gamedir, ldir, args.launcher, ldlls, sdk, args.min_ios, dev_dir, lnear)
+    elif os.path.isdir(ldir):       # of an earlier build with these files; the app starts what it finds
+        shutil.rmtree(ldir)
 
     # Steam first: a missing licence should not wait for the translation
     steam_appid = args.steam_appid if args.steam_appid is not None else detect_steam_appid(gamedir)
@@ -1448,32 +1581,22 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
             subprocess.run([sys.executable, "-u", os.path.join(HERE, "tools", "steam_ios_helper.py"),
                             "--app-id", str(steam_appid), "--out-dir", helper_dir, "--prepare-wifi"], check=True)
 
-    if base > 0x1e800000:
-        raise SystemExit("Modules exceed 32-bit guest address limit (0x1e800000).")
+    lift_and_compile_all_32(jobs + ljobs)
 
-    lift_and_compile_all_32(jobs)
-
-    bad = [j for j in jobs if not os.path.exists(j[3] + ".ios.o")]
-    if any(j[1] not in optional for j in bad):
-        raise SystemExit("Needed module failed to lift/compile: " + " ".join(os.path.basename(j[0]) for j in bad if j[1] not in optional))
-    jobs = [j for j in jobs if j not in bad]
-    bad_pfx = {j[1] for j in bad}
-    regs = [r for r in regs if r[1] not in bad_pfx]
-
-    guest_lib = os.path.join(outdir, f"lib{file_stem(app_name)}Guest.a")
-    if os.path.exists(guest_lib):
-        os.remove(guest_lib)
-    subprocess.run(["xcrun", "--sdk", xcrun_sdk(target), "libtool", "-static", "-o", guest_lib] + [j[3] + ".ios.o" for j in jobs],
-                   check=True, env=env)
-    print(f"Archived guest code: {guest_lib}")
-
+    jobs, regs, guest_lib = archive_guest(outdir, app_name, jobs, regs, optional, target, env)
     movies_dir_name = os.path.basename(os.path.abspath(args.movies_dir)) if args.movies_dir else "Films"
     manifest_c = write_manifest(outdir, app_name, bundle_id, exe_basename, regs, jobs, steam_appid, movies_dir_name, args.args)
     write_info_plist(outdir, app_name, bundle_id, steam_appid, args.display_name, args.build_number, args.app_version,
                      touch_input=args.touch_input, menu_escape=args.touch_menu_escape,
                      catalyst=target == "maccatalyst")
 
-    resources = game_resources(args, gamedir, outdir, app_name, [r[3] for r in regs])
+    embedded = []
+    if args.launcher:
+        ljobs, lregs, launcher_a = archive_guest(ldir, app_name, ljobs, lregs, loptional, target, env)
+        write_manifest(ldir, app_name, bundle_id, os.path.basename(args.launcher), lregs, ljobs, 0, movies_dir_name)
+        embedded.append(launcher_library(ldir, launcher_a, sdk, args.min_ios, dev_dir))
+
+    resources = game_resources(args, gamedir, outdir, app_name, sorted({r[3] for r in regs + lregs}))
     library = args.shader_library
     if args.shader_recipes:
         library = os.path.join(outdir, "shaders.metallib")
@@ -1500,6 +1623,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
         outdir, app_name, bundle_id, args.min_ios, args.device_family, args.team_id,
         sources, resources, guest_lib, rt_dir, ios_dir,
         supported_platforms=target, sdkroot=target, build_number=args.build_number, app_version=args.app_version,
+        embedded=embedded,
     )
     print(f"Generated Xcode project: {proj_dir}")
     if not args.build and not args.ipa:

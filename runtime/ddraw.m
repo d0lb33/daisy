@@ -23,6 +23,7 @@ typedef NSView PE2View;
 #endif
 #include "pe2.h"
 #include "w32heap.h"
+#include "launch.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -286,7 +287,7 @@ static void touched(ddsurf *s) {
     if (!d->timer) {
         d->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
         dispatch_source_set_timer(d->timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 60, NSEC_PER_MSEC);
-        dispatch_source_set_event_handler(d->timer, ^{ if (d->dirty) show(d); });
+        dispatch_source_set_event_handler(d->timer, ^{ if (pe2_over) dispatch_source_cancel(d->timer); else if (d->dirty) show(d); });
         dispatch_resume(d->timer);
     }
 }

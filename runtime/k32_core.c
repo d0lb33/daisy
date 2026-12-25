@@ -356,15 +356,19 @@ static int try_take(uint32_t h, int consume) {
     case H_SEM: if (o->count <= 0) return 0; if (consume) o->count--; return 1;
     case H_MUTEX: if (o->owner && o->owner != me) return 0; if (consume) { o->owner = me; o->rec++; } return 1;
     case H_THREAD: return o->signaled;
-    case H_PROCESS:  /* only this process has handles, so it cannot have exited */
+    case H_PROCESS:  /* this process, or one that starts after it: neither can have exited */
     case H_CHANGE: return 0;
     default: return 1;
     }
 }
 static void prio_self(void);
+int pe2_child_wait(uint32_t n, const uint32_t *hs, uint32_t ms);      /* process.inc, and the next three */
+static int child_ended(uint32_t h);
+static uint32_t own_pid(void);
 static uint32_t wait_many(uint32_t n, const uint32_t *hs, int all, uint32_t ms) {
     static __thread pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
     if (n > 64) { set_last_error(87); return 0xffffffff; }           /* MAXIMUM_WAIT_OBJECTS */
+    if (pe2_child_wait(n, hs, ms)) return 0xffffffff;
     prio_self();
     waiter w; int listed = 0; uint32_t res = 0x102; double t0 = 0;
     struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
@@ -554,7 +558,7 @@ NATIVE(kernel32, GetCurrentThread, 0) { return 0xfffffffe; }
 NATIVE(kernel32, GetCurrentThreadId, 0) { return *teb32(TEB_TID); }
 NATIVE(kernel32, GetThreadId, 1) { if (a[0] == 0xfffffffeu) return *teb32(TEB_TID); wobj *o = h_get(a[0], H_THREAD); return o && o->teb ? ((uint32_t *)o->teb)[TEB_TID / 4] : 0; }
 NATIVE(kernel32, GetCurrentProcess, 0) { return 0xffffffff; }
-NATIVE(kernel32, GetCurrentProcessId, 0) { return (uint32_t)getpid(); }
+NATIVE(kernel32, GetCurrentProcessId, 0) { return own_pid(); }
 NATIVE(kernel32, Sleep, 1) { if (a[0] == 0) sched_yield(); else { double t0 = secs(); prio_self(); usleep(a[0] * 1000); t_idle += secs() - t0; } return 0; }
 /* APCs: a routine queued for this thread (ReadFileEx/WriteFileEx completions, QueueUserAPC on itself) runs when the
    thread next waits alertably, as on Windows. TrackMania Nations Forever reads its packs with ReadFileEx and waits in
@@ -589,7 +593,7 @@ NATIVE(kernel32, DuplicateHandle, 7) {
     uint32_t src = a[1];
     if (src == 0xffffffffu || h_type(src) == H_PROCESS) {
         if (!a[3]) { set_last_error(87); return 0; }
-        uint32_t copy = h_new(H_PROCESS, NULL);
+        uint32_t copy = h_new(H_PROCESS, src == 0xffffffffu ? NULL : h_get(src, H_PROCESS));
         if (!copy) { set_last_error(8); return 0; }
         *(uint32_t *)P(a[3]) = copy;
         if ((a[6] & 1) && src != 0xffffffffu) h_close(src);
@@ -624,27 +628,7 @@ void pe2_host_exit(uint32_t code, uint32_t caller);
 static inline void pe2_host_exit(uint32_t code, uint32_t caller) { (void)code; (void)caller; }
 #endif
 NATIVE(kernel32, ExitProcess, 1) { fflush(0); exit_said("ExitProcess", a[0], a[-1]); fflush(0); pe2_host_exit(a[0], a[-1]); _exit(a[0]); }
-NATIVE(kernel32, TerminateProcess, 2) { fflush(0); if (a[0] == 0xffffffff) { exit_said("TerminateProcess", a[1], a[-1]); fflush(0); pe2_host_exit(a[1], a[-1]); _exit(a[1]); } return 0; }
-NATIVE(kernel32, CreateProcessA, 10) { set_last_error(2); return 0; }
-NATIVE(kernel32, CreateProcessW, 10) { set_last_error(2); return 0; }
-/* OpenProcess returns a closeable handle, unlike GetCurrentProcess. No other
-   process is visible inside the guest. */
-NATIVE(kernel32, OpenProcess, 3) {
-    if (a[2] != (uint32_t)getpid()) { set_last_error(a[2] ? 5 : 87); return 0; }
-    uint32_t h = h_new(H_PROCESS, NULL);
-    if (!h) set_last_error(8);
-    return h;
-}
-NATIVE(kernel32, GetProcessId, 1) {
-    if (a[0] != 0xffffffffu && h_type(a[0]) != H_PROCESS) { set_last_error(6); return 0; }
-    return (uint32_t)getpid();
-}
-NATIVE(kernel32, GetExitCodeProcess, 2) {
-    if (!n_kernel32_GetProcessId(a)) return 0;
-    if (!a[1]) { set_last_error(87); return 0; }
-    *(uint32_t *)P(a[1]) = 259; /* STILL_ACTIVE */
-    return 1;
-}
+NATIVE(kernel32, TerminateProcess, 2) { fflush(0); if (a[0] == 0xffffffff) { exit_said("TerminateProcess", a[1], a[-1]); fflush(0); pe2_host_exit(a[1], a[-1]); _exit(a[1]); } return child_ended(a[0]); }
 NATIVE(kernel32, SetPriorityClass, 2) { return 1; }
 NATIVE(kernel32, GetPriorityClass, 1) { return 0x20; }
 NATIVE(kernel32, GetProcessAffinityMask, 3) { *(uint32_t *)P(a[1]) = 0xff; *(uint32_t *)P(a[2]) = 0xff; return 1; }
@@ -683,7 +667,7 @@ NATIVE(kernel32, GetVersionExA, 1) {
 NATIVE(kernel32, GetComputerNameA, 2) { strcpy(P(a[0]), "MAC"); *(uint32_t *)P(a[1]) = 3; return 1; }
 
 /* ---------------- environment / command line ---------------- */
-static const char *g_env[64] = {"ALLUSERSPROFILE=C:\\Documents and Settings\\All Users", "COMPUTERNAME=MAC",
+static const char *g_env[512] = {"ALLUSERSPROFILE=C:\\Documents and Settings\\All Users", "COMPUTERNAME=MAC",
     "NUMBER_OF_PROCESSORS=4", "OS=Windows_NT", "PATH=C:\\WINDOWS\\system32;C:\\WINDOWS", "PROCESSOR_ARCHITECTURE=x86",
     "SystemDrive=C:", "SystemRoot=C:\\WINDOWS", "TEMP=C:\\TEMP", "TMP=C:\\TEMP", "USERNAME=Player",
     "USERPROFILE=C:\\Documents and Settings\\Player", "windir=C:\\WINDOWS",
@@ -724,7 +708,7 @@ static void env_set(const char *k, const char *v) {
     int i = env_find(k);
     char *e = 0; if (v) { e = malloc(strlen(k) + strlen(v) + 2); sprintf(e, "%s=%s", k, v); }
     if (i >= 0) { if (e) g_env[i] = e; else { while (g_env[i]) { g_env[i] = g_env[i + 1]; i++; } } }
-    else if (e) { int n = 0; while (g_env[n]) n++; if (n < 63) { g_env[n] = e; g_env[n + 1] = 0; } }
+    else if (e) { int n = 0; while (g_env[n]) n++; if (n < (int)(sizeof g_env / sizeof *g_env) - 1) { g_env[n] = e; g_env[n + 1] = 0; } }
 }
 NATIVE(kernel32, SetEnvironmentVariableA, 2) { env_set(P(a[0]), a[1] ? P(a[1]) : 0); return 1; }
 NATIVE(kernel32, SetEnvironmentVariableW, 2) { char *k = w2u(P(a[0])), *v = a[1] ? w2u(P(a[1])) : 0; env_set(k, v); return 1; }
@@ -736,6 +720,7 @@ void pe2_set_cmdline(const char *exe_win, int argc, char **argv) {
     for (int i = 0; i < argc; i++) p += sprintf(p, strchr(argv[i], ' ') ? " \"%s\"" : " %s", argv[i]);
     g_cmdline = lo_strdup(c); g_cmdlinew = lo_alloc(n * 2 + 2, 1); u2w(c, g_cmdlinew, n + 1); free(c);
 }
+#include "process.inc"
 NATIVE(kernel32, GetCommandLineA, 0) { return A32(g_cmdline); }
 NATIVE(kernel32, GetCommandLineW, 0) { return A32(g_cmdlinew); }
 NATIVE(kernel32, GetStartupInfoA, 1) { memset(P(a[0]), 0, 68); *(uint32_t *)P(a[0]) = 68; return 0; }

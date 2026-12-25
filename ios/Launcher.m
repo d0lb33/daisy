@@ -702,4 +702,5 @@ void daisy_launch(UIViewController *host, NSURL *root, dispatch_block_t start) {
         start();
     };
     window = overWindow(game.windowScene, UIWindowLevelNormal + 1, c);
+    if (getenv("PE2_PLAY") && !daisy_external_data()) c.play();      // a test starts the game itself
 }

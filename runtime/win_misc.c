@@ -524,8 +524,25 @@ NATIVE(shell32, SHGetSpecialFolderPathW, 4) { const char *p = csidl_path(a[2]); 
 NATIVE(shell32, SHGetDesktopFolder, 1) { if (a[0]) *(uint32_t *)P(a[0]) = 0; return 0x80004001u; }
 NATIVE(shell32, SHGetSpecialFolderPathA, 4) { const char *p = csidl_path(a[2]); mkdirs_host(p); snprintf(P(a[1]), 260, "%s", p); return 1; }
 NATIVE(shell32, SHFileOperationW, 1) { return 0; }
-NATIVE(shell32, ShellExecuteExA, 1) { set_last_error(2); return 0; }
-NATIVE(shell32, ShellExecuteA, 6) { return 2; }
+int pe2_shell_start(const char *verb, const char *file, const char *args, const char *dir);     /* process.inc */
+uint32_t pe2_child_handle(void);
+/* SHELLEXECUTEINFO: size, mask, window, verb, file, parameters, directory, show, result, ... process (+56) */
+static uint32_t shell_ex(uint32_t *s, int wide) {
+    char *t[4]; for (int i = 0; i < 4; i++) t[i] = s[3 + i] ? wide ? w2u(P(s[3 + i])) : strdup(P(s[3 + i])) : 0;
+    int ok = pe2_shell_start(t[0], t[1], t[2], t[3]);
+    for (int i = 0; i < 4; i++) free(t[i]);
+    s[8] = ok ? 42 : 2;
+    if (s[1] & 0x40) s[14] = ok ? pe2_child_handle() : 0;   /* SEE_MASK_NOCLOSEPROCESS */
+    if (!ok) set_last_error(2);
+    return ok;
+}
+NATIVE(shell32, ShellExecuteExA, 1) { return shell_ex(P(a[0]), 0); }
+#ifdef PE2_IOS_GDI     /* on a Mac runtime/w32glue.m has it */
+NATIVE(shell32, ShellExecuteExW, 1) { return shell_ex(P(a[0]), 1); }
+#endif
+NATIVE(shell32, ShellExecuteA, 6) {
+    return a[2] && pe2_shell_start(a[1] ? P(a[1]) : 0, P(a[2]), a[3] ? P(a[3]) : 0, a[4] ? P(a[4]) : 0) ? 42 : 2;
+}
 /* Only components followed by a separator are directories. The last
    component can be a filename, even if it has no extension. */
 NATIVE(dbghelp, MakeSureDirectoryPathExists, 1) {

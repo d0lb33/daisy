@@ -247,6 +247,30 @@ icon. Keep covers out of Git.
 `tools/game_data.py zip <gamedir> <new.zip>` makes the zip separately. The IPA still contains the program's translated code
 and the zip contains the game, so both stay private.
 
+### Games that start through a launcher
+
+Some Windows games come with a small program that shows settings or news and then starts the game's own EXE. A 32-bit build can have both:
+
+```bash
+python3 tools/build_ios.py <game folder> <new folder> bin/Game.exe --auto \
+    --launcher Launcher.exe --launcher-auto --sdk iphoneos --build
+```
+
+The EXE is always the game. `--launcher` names the program that runs before it. List its DLLs with one `--launcher-dll` each, or let `--launcher-auto` find them. If a launcher and its game have different DLLs of the same name in their own folders, each gets the one beside it.
+
+The launcher runs first. When it asks Windows to start the game (`CreateProcess`, `ShellExecute`), the app notes the command line, the folder and the environment and returns handles as Windows does. When the launcher ends, the app stops what is left of it and starts the game with them. Files and registry values carry over, and nothing else does. **Relaunch** after the game starts the game again, without the launcher.
+
+One program runs at a time. The log says `unsupported` where a launcher expects more:
+
+- It waits for the game to end, or gives it input and output handles. The wait fails at once.
+- It reads or writes the game's memory, or starts a thread in it. That is refused.
+- It stays open. The game starts when it closes, and after 10 seconds the app offers to close it.
+- It starts any other program. That fails as if the file were not there, with the name in the log.
+
+A 64-bit launcher, a 64-bit game with a launcher, and a .NET launcher are not supported, and the build says so. The launcher gets no Steam support from the app. Its windows are drawn by the same code as a game's, which knows few of the standard Windows controls, so some launchers show little. Leave out `--launcher` to start the game directly.
+
+iOS does not let an app start a second process, and the runtime cannot be emptied for a second program. So the launcher has a copy of the runtime to itself, in `Frameworks/GuestLauncher.dylib`, and the game finds one that nothing has used. The two can have the same address. `ios/GuestHost.h` is where they meet, `runtime/process.inc` has the Windows side, and `tests/ios/launcher.sh catalyst` or a booted simulator's UDID plays it through with two small programs. On a Mac such an app has the entitlement `com.apple.security.cs.disable-library-validation`, because macOS otherwise refuses a library that is signed for that Mac only.
+
 ### Bundling Direct3D 9 shaders for PE32 on device and simulator
 
 The iOS host can load a precompiled Metal library. If a Mac conversion has already recorded Direct3D 9 recipes, compile those recipes for the iOS SDK and include the resulting library in the Xcode project. The Metal toolchain must be installed in Xcode. Use the same minimum OS version for both steps.

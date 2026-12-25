@@ -11,6 +11,9 @@
   rebuild_ios.py <outdir> record
         note which CPU headers the build was made with. The other commands do it when it is missing
 
+A build with --launcher has a second set of translated modules, in <outdir>/launcher. build links it again as well, module
+changes a DLL there too when both programs use the same file, and add is for the game's own.
+
 It works for 32-bit and 64-bit games. <outdir> is the folder with the .xcodeproj, so for a 32-bit build made with
 --sdk both, the folder of one SDK inside it. Keep what is in it: a 64-bit build needs src64, obj64_<sdk> and w64_thk, a
 32-bit one its m_* files, and both need the guest archive and Derived.
@@ -285,6 +288,7 @@ class Guest32:
 
     def __init__(self, out):
         self.out, text = out, (out / "ios_manifest.c").read_text()
+        self.data = (out.parent if out.name == "launcher" else out) / "data"
         # (name, prefix, size, path in the game folder), the program first
         self.regs = [(self.text(n), p, int(size, 16), self.text(rel)) for n, p, size, rel in
                      re.findall(r'^    \{("(?:[^"\\]|\\.)*"), &(\w+)_mod, (0x[0-9a-f]+), ("(?:[^"\\]|\\.)*")\},$', text, re.M)]
@@ -322,7 +326,7 @@ class Guest32:
         shutil.rmtree(tmp)
         self.base[pfx] = base
         self.regs = [reg if r[1] == pfx else r for r in self.regs] + ([] if any(r[1] == pfx for r in self.regs) else [reg])
-        files = [(str(path) if r[1] == pfx else os.path.join(self.out, "data", r[3]),) for r in self.regs]
+        files = [(str(path) if r[1] == pfx else os.path.join(self.data, r[3]),) for r in self.regs]
         build_ios.write_manifest(str(self.out), self.app, self.bundle_id, self.exe, self.regs, files, self.steam, self.movies)
         lib = self.out / f"lib{build_ios.file_stem(self.app)}Guest.a"
         fresh = lib.with_suffix(".new.a")
@@ -332,10 +336,15 @@ class Guest32:
         print(f"Archived the guest code: {lib}", flush=True)
 
 
+def programs32(out):
+    """The program of a 32-bit build, and the launcher that comes before it if the build has one."""
+    return [Guest32(d) for d in (out, out / "launcher") if (d / "ios_manifest.c").exists()]
+
+
 def record32(out):
     project(out)
     g = Guest32(out)
-    objs = [out / f"{r[1]}.ios.o" for r in g.regs]
+    objs = [p.out / f"{r[1]}.ios.o" for p in programs32(out) for r in p.regs]
     late = [o.name for o in objs if not o.exists()]
     if late:
         raise SystemExit(f"This build did not finish: {', '.join(late)} missing")
@@ -356,16 +365,23 @@ def size32(path):
 
 
 def module32(out, name, path, gamedir):
-    g = Guest32(out)
-    reg = next((r for r in g.regs if r[0].lower() == name.lower()), None)
-    if reg is None:
-        raise SystemExit(f"{name} is not in this build ({', '.join(r[0] for r in g.regs)}). To add it, use: add")
+    programs = programs32(out)
+    found = [(g, r) for g in programs for r in g.regs if r[0].lower() == name.lower()]
+    if not found:
+        raise SystemExit(f"{name} is not in this build ({', '.join(r[0] for g in programs for r in g.regs)}). To add it, use: add")
     if path.name.lower() != name.lower():
         raise SystemExit(f"{path} must be called {name}")
-    base, size = g.base[reg[1]], size32(path)
-    if base + size > min([b for b in g.base.values() if b > base], default=TOP32):
-        raise SystemExit(f"{name} grew past the next module: {FULL}")
-    g.install((reg[0], reg[1], size, reg[3]), base, path)
+    if len({r[3] for _, r in found}) > 1:       # the launcher and the game each have a copy
+        found = [(g, r) for g, r in found if gamedir / r[3] == path]
+        if not found:
+            raise SystemExit(f"The launcher and the game have a {name} each. Put the new one in the game folder, in place of the one it replaces")
+    size = size32(path)
+    for g, reg in found:
+        base = g.base[reg[1]]
+        if base + size > min([b for b in g.base.values() if b > base], default=TOP32):
+            raise SystemExit(f"{name} grew past the next module: {FULL}")
+    for g, reg in found:
+        g.install((reg[0], reg[1], size, reg[3]), g.base[reg[1]], path)
     list_files(out, gamedir)
 
 
@@ -458,6 +474,10 @@ def build(out, state, ipa, number, art=None):
         g = Guest32(out)
         sdk = g.sdk
         refresh(out, art, build_ios.host32(build_ios.uses_guest_api(g.steam, g.regs)))
+        for launcher in programs32(out)[1:]:
+            env, path = build_ios.xcode_env(sdk)
+            build_ios.launcher_library(str(launcher.out), str(launcher.out / f"lib{build_ios.file_stem(launcher.app)}Guest.a"),
+                                       (sdk, path), launcher.min_ios, env.get("DEVELOPER_DIR", ""))
     if ipa and sdk != "iphoneos":
         raise SystemExit(f"--ipa needs a build for iphoneos, and this one is for {sdk}")
     if number:

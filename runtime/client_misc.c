@@ -508,7 +508,7 @@ NATIVE(crypt32, CryptUnprotectData, 7) {
     out[0] = in[0]; out[1] = A32(b); if (a[1]) *(uint32_t *)P(a[1]) = 0; return 1;
 }
 NATIVE(psapi, EmptyWorkingSet, 1) { return 1; }
-NATIVE(psapi, EnumProcesses, 3) { *(uint32_t *)P(a[2]) = 4; *(uint32_t *)P(a[0]) = getpid(); return 1; }
+NATIVE(psapi, EnumProcesses, 3) { *(uint32_t *)P(a[2]) = 4; extern uint32_t pe2_pid_add; *(uint32_t *)P(a[0]) = getpid() + pe2_pid_add; return 1; }
 NATIVE(avifil32, AVIFileInit, 0) { return 0; }
 NATIVE(avifil32, AVIFileExit, 0) { return 0; }
 NATIVE(avifil32, AVIFileOpenA, 4) { return 0x80004005; }
