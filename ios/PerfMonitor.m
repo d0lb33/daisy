@@ -40,6 +40,7 @@ static BOOL metalHUD;
 static daisy_perf_stats stats;
 static _Atomic uint64_t framesShown;
 static _Atomic int away;
+static _Atomic int behind, wasBehind;       // a Mac shows another app in front, now or at some time in this window
 static _Atomic uint64_t presenting;                 // the thread that shows the frames
 static uintptr_t imageStart, imageSize;
 
@@ -121,6 +122,14 @@ void daisy_frame_detail(const daisy_frame_parts *parts) { detail = *parts; }
 static void *monitor(void *unused);
 static void start(void) {
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+#if TARGET_OS_MACCATALYST
+    [nc addObserverForName:@"NSApplicationDidResignActiveNotification" object:nil queue:nil usingBlock:^(NSNotification *n) { behind = wasBehind = 1; }];
+    [nc addObserverForName:@"NSApplicationDidBecomeActiveNotification" object:nil queue:nil usingBlock:^(NSNotification *n) { behind = 0; }];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id app = [NSClassFromString(@"NSApplication") valueForKey:@"sharedApplication"];
+        if (app && ![[app valueForKey:@"isActive"] boolValue]) behind = wasBehind = 1;
+    });
+#endif
     [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) { away = 1; }];
     [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
         os_unfair_lock_lock(&lock);
@@ -379,6 +388,13 @@ int daisy_next_lines(int lines, int most, double busy, double fps, uint32_t free
     if (!s->wait) s->wait = 6;
     return step[at + 1];
 }
+// A few long frames, as after a load, say nothing of the rate the others hold. Many of them do.
+double daisy_steady_fps(const double *took, uint32_t n) {
+    double sum = 0;
+    n -= n / 10;
+    for (uint32_t i = 0; i < n; i++) sum += took[i];
+    return sum > 0 ? n / sum : 0;
+}
 // The next rate for a program held to `rate`. Ten seconds below it bring it down to one that was reached; a quarter of a
 // minute with room for a higher one takes it up. A rise that had to be taken back soon is tried again later and later.
 int daisy_next_rate(int rate, int forty, double fps, double work, daisy_pace *s) {
@@ -553,10 +569,11 @@ static void report(mark *m, double now, uint32_t hitchesNow) {
     static daisy_steps steps;
     static daisy_pace paces;
     static int forty = 1;
-    if (!rateChosen && s.n >= 15) {
+    BOOL judged = !atomic_exchange(&wasBehind, behind);          // many programs slow themselves down behind another one
+    if (!rateChosen && judged && s.n >= 15) {
         double seen = part(screen, n, .5);
         if (rateNow == 40 && fps > 30 && seen > 0 && fabs(seen - .025) > .003) forty = 0;    // this screen shows it unevenly
-        int was = rateNow, next = daisy_next_rate(was, forty, fps, 1e3 * MAX(most, s.gpu) / s.n, &paces);
+        int was = rateNow, next = daisy_next_rate(was, forty, fps < 12 ? fps : daisy_steady_fps(times, s.n), 1e3 * MAX(most, s.gpu) / s.n, &paces);
         if (next == 40 && !forty) next = 30;
         if (next != was) { fprintf(stderr, "perf: frame rate: held at %d, was %d\n", next, was); rateNow = next; steps.calm = 0; }
     }

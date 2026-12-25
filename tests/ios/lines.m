@@ -34,6 +34,13 @@ int main(void) {
     want("room again", hold(30, 1, 99, 10, 3, &(daisy_pace){0}), 60);
     want("room for a little more", hold(30, 1, 99, 18, 50, &(daisy_pace){0}), 40);
     want("no room", hold(30, 1, 99, 27, 50, &(daisy_pace){0}), 30);
+    // the frames of two windows after a level loaded: 60 a second but for a few long ones. Then a program that is late in two of five.
+    double took[218];
+    for (int i = 0; i < 218; i++) took[i] = i < 202 ? .0167 : i < 217 ? .07 : .558;
+    want("a few long frames", (int)(daisy_steady_fps(took, 218) + .5), 60);
+    for (int i = 0; i < 218; i++) took[i] = i < 131 ? .0167 : .0333;
+    want("many long frames", hold(60, 1, daisy_steady_fps(took, 218), 20, 2, &(daisy_pace){0}), 40);
+    want("no frames", (int)daisy_steady_fps(took, 0), 0);
     // looks as if there were room, but there is not: tried less and less often
     daisy_pace p = {0};
     int rate = 60, turns = 0;

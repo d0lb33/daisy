@@ -39,6 +39,7 @@ int daisy_next_lines(int lines, int most, double busy, double fps, uint32_t free
 void daisy_set_rate(int rate);
 typedef struct { int calm, hold, wait, low, since; } daisy_pace;
 int daisy_next_rate(int rate, int forty, double fps, double work, daisy_pace *s);   // work: ms a frame of whatever is busiest; forty: the screen can show 40
+double daisy_steady_fps(const double *took, uint32_t n);          // seconds a frame, shortest first; the rate without the slowest tenth
 uint64_t daisy_frames(void);
 void daisy_perf_read(daisy_perf_stats *stats);
 void daisy_metal_hud(int on);                                    // Apple's own HUD on every layer the program draws to
