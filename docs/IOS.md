@@ -258,11 +258,11 @@ python3 tools/build_ios.py <game folder> <new folder> bin/Game.exe --auto \
 
 The EXE is always the game. `--launcher` names the program that runs before it. List its DLLs with one `--launcher-dll` each, or let `--launcher-auto` find the ones it imports or names. If a launcher and its game have different DLLs of the same name in their own folders, each gets the one beside it.
 
-The launcher runs first. When it asks Windows to start the game (`CreateProcess`, `ShellExecute`), the app notes the command line, the folder and the environment and returns handles as Windows does. When the launcher ends, the app stops what is left of it and starts the game with them. Options from `--args` follow the launcher's own on the command line. Files and registry values carry over, and nothing else does. **Relaunch** after the game starts the game again, without the launcher.
+The launcher runs first. When it asks Windows to start the game (`CreateProcess`, `ShellExecute`), the app notes the command line, the folder and the environment and returns handles as Windows does. When the launcher ends, the app stops what is left of it and starts the game with them. Options from `--args` follow the launcher's own on the command line. Files and registry values carry over. If the launcher waited for the game to end, the game also sees it as a running process with the process ID it had, as Windows would have it waiting; its memory is still refused. **Relaunch** after the game starts the game again, without the launcher.
 
 One program runs at a time. The log says `unsupported` where a launcher expects more:
 
-- It waits for the game to end, or gives it input and output handles. The wait fails at once.
+- It waits for the game to end, or gives it input and output handles. The wait fails at once; the launcher stays visible as a running process to the game while it runs.
 - It reads or writes the game's memory, or starts a thread in it. That is refused.
 - It stays open. The game starts when it closes, and after 10 seconds the app offers to close it.
 - It starts any other program. That fails as if the file were not there, with the name in the log.

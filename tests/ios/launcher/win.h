@@ -6,6 +6,7 @@ typedef unsigned u32; typedef void *H;
 #define U(r) __declspec(dllimport) r __stdcall   /* user32 */
 #define G(r) __declspec(dllimport) r __stdcall   /* d3d9 */
 #define S(r) __declspec(dllimport) r __stdcall   /* dsound */
+#define P(r) __declspec(dllimport) r __stdcall   /* psapi */
 #define INFINITE 0xffffffff
 #define INVALID ((H)-1)
 #define GENERIC_READ 0x80000000
@@ -20,7 +21,9 @@ W(int) CloseHandle(H); W(H) CreateEventA(void *, int, int, const char *); W(H) G
 W(H) CreateThread(void *, u32, u32 (__stdcall *)(void *), void *, u32, u32 *); W(u32) WaitForSingleObject(H, u32);
 W(int) SetEnvironmentVariableA(const char *, const char *); W(u32) GetEnvironmentVariableA(const char *, char *, u32);
 W(H) GetCurrentProcess(void); W(u32) GetCurrentProcessId(void); W(u32) GetProcessId(H); W(int) GetExitCodeProcess(H, u32 *);
+W(H) OpenProcess(u32, int, u32);
 W(int) ReadProcessMemory(H, const void *, void *, u32, u32 *); W(int) WriteProcessMemory(H, void *, const void *, u32, u32 *);
+P(int) EnumProcesses(u32 *, u32, u32 *);
 W(char *) GetCommandLineA(void); W(u32) GetModuleFileNameA(H, char *, u32); W(u32) GetCurrentDirectoryA(u32, char *);
 W(int) lstrcmpA(const char *, const char *); W(int) lstrcmpiA(const char *, const char *); W(char *) lstrcpyA(char *, const char *); W(int) lstrlenA(const char *);
 A(int) RegCreateKeyExA(H, const char *, u32, char *, u32, u32, void *, H *, u32 *); A(int) RegOpenKeyExA(H, const char *, u32, u32, H *);

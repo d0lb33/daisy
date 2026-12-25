@@ -31,8 +31,8 @@ void __stdcall entry(void) {
     check(!run(0, "bin\\child.exe", 0, 0, "C:\\data\\nowhere", &q) && GetLastError() == 267, "a folder that is not there");
 
     f = CreateFileA("note.txt", GENERIC_WRITE, 0, 0, 2, 0, 0); check(f != INVALID && WriteFile(f, "from the launcher", 17, &n, 0), "writing a file"); CloseHandle(f);
-    H key; u32 v = 0x5ca1ab1e;
-    check(!RegCreateKeyExA(HKCU, "Software\\DaisyTest", 0, 0, 0, 0xf003f, 0, &key, 0) && !RegSetValueExA(key, "Passed", 0, 4, &v, 4), "a registry value"); RegCloseKey(key);
+    H key; u32 v = 0x5ca1ab1e, me = GetCurrentProcessId();
+    check(!RegCreateKeyExA(HKCU, "Software\\DaisyTest", 0, 0, 0, 0xf003f, 0, &key, 0) && !RegSetValueExA(key, "Passed", 0, 4, &v, 4) && !RegSetValueExA(key, "LauncherPid", 0, 4, &me, 4), "a registry value"); RegCloseKey(key);
     check(SetEnvironmentVariableA("DAISY_TEST", "a value"), "an environment variable");
     shown = window("launcher"); check(shown != 0, "a window"); check(!tone(shown), "a sound");
     CreateThread(0, 0, painter, 0, 0, &id); CreateThread(0, 0, reader, 0, 0, &id);

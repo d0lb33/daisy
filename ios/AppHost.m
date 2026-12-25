@@ -263,6 +263,8 @@ static void *guestThreadMain(void *arg) {
             pe2_set_cwd_win(next.cwd);
             pe2_set_command(next.cmdline, ac, av);
             pe2_set_environment(next.env);
+            pe2_set_launcher_pid(next.launcher_pid);
+            next.launcher_pid = 0;
         }
         free(copy);
 

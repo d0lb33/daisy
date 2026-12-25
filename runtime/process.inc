@@ -7,8 +7,15 @@
 #include "guest_launch.h"
 const char *pe2_can_start; uint32_t pe2_pid_add;
 static char child_process;                                  /* what an H_PROCESS handle of the other program holds; NULL is this one */
+static char launcher_process;
+static uint32_t g_launcher_pid, g_launcher_exit;
+static int g_launcher_alive;
 static struct { int made, suspended_said, cancelled, waited, polls; double at; wobj *thread; pe2_handoff h; } g_child;
 static uint32_t own_pid(void) { return (uint32_t)getpid() + pe2_pid_add; }
+
+void pe2_set_launcher_pid(uint32_t pid) { g_launcher_pid = pid; g_launcher_alive = pid != 0; g_launcher_exit = 0; }
+uint32_t pe2_launcher_pid(void) { return g_launcher_alive ? g_launcher_pid : 0; }
+static int is_launcher(uint32_t h) { return h_type(h) == H_PROCESS && h_get(h, H_PROCESS) == &launcher_process; }
 
 static int is_child(uint32_t h) {
     int t = h_type(h);
@@ -23,6 +30,10 @@ int pe2_child_wait(uint32_t n, const uint32_t *hs, uint32_t ms) {      /* 1 when
     return 0;
 }
 static int child_refused(uint32_t process, const char *what) {
+    if (is_launcher(process)) {
+        fprintf(stderr, "pe2: unsupported: %s on the program that started this one. Refused\n", what);
+        set_last_error(5); return 1;
+    }
     if (!is_child(process)) return 0;
     fprintf(stderr, "pe2: unsupported: %s on %s, which has not started. Refused\n", what, g_child.h.exe);
     set_last_error(5); return 1;                            /* ERROR_ACCESS_DENIED */
@@ -97,7 +108,7 @@ static uint32_t child_start(const char *app, const char *line, const char *dir, 
     pthread_mutex_lock(&g_wl);
     wobj *t = calloc(1, sizeof *t); t->exitcode = 259; t->suspended = (flags & 4) != 0;      /* CREATE_SUSPENDED */
     g_child.made = 1; g_child.cancelled = g_child.waited = g_child.polls = 0; g_child.thread = t; g_child.at = secs();
-    g_child.h = (pe2_handoff){exe, strdup(line ? line : app), strdup(dir ? full : pe2_cwd()), env ? env : env_joined()};
+    g_child.h = (pe2_handoff){.exe = exe, .cmdline = strdup(line ? line : app), .cwd = strdup(dir ? full : pe2_cwd()), .env = env ? env : env_joined()};
     pthread_mutex_unlock(&g_wl);
     fprintf(stderr, "pe2: %s starts when this program ends: %s (in %s)\n", exe, g_child.h.cmdline, g_child.h.cwd);
     return 0;
@@ -134,13 +145,14 @@ int pe2_handoff_ready(pe2_handoff *out) {
         if (!g_child.suspended_said++) fprintf(stderr, "pe2: %s was created suspended and never resumed, so it does not start\n", g_child.h.exe);
         return 0;
     }
-    if (out) *out = g_child.h;
+    if (out) { *out = g_child.h; out->launcher_pid = g_child.waited ? own_pid() : 0; }
     return 1;
 }
 double pe2_handoff_age(void) { return g_child.made && !g_child.cancelled && !g_child.thread->suspended ? secs() - g_child.at : -1; }
 
 /* the end of this process, or of the other one before it began */
-static int child_ended(uint32_t h) {
+static int child_ended(uint32_t h, uint32_t code) {
+    if (is_launcher(h)) { g_launcher_alive = 0; g_launcher_exit = code; return 1; }
     if (!is_child(h)) return 0;
     g_child.cancelled = 1; fprintf(stderr, "pe2: this program ended %s before it started\n", g_child.h.exe); return 1;
 }
@@ -148,21 +160,24 @@ static int child_ended(uint32_t h) {
    process is visible inside the guest but one it is to start. */
 NATIVE(kernel32, OpenProcess, 3) {
     int child = g_child.made && a[2] == (uint32_t)getpid() && a[2] != own_pid();
-    if (a[2] != own_pid() && !child) { set_last_error(a[2] ? 5 : 87); return 0; }
-    uint32_t h = h_new(H_PROCESS, child ? &child_process : NULL);
+    int launcher = g_launcher_alive && a[2] == g_launcher_pid && a[2] != own_pid();
+    if (a[2] != own_pid() && !child && !launcher) { set_last_error(a[2] ? 5 : 87); return 0; }
+    uint32_t h = h_new(H_PROCESS, child ? &child_process : launcher ? &launcher_process : NULL);
     if (!h) set_last_error(8);
     return h;
 }
 NATIVE(kernel32, GetProcessId, 1) {
     if (a[0] != 0xffffffffu && h_type(a[0]) != H_PROCESS) { set_last_error(6); return 0; }
-    return a[0] != 0xffffffffu && is_child(a[0]) ? (uint32_t)getpid() : own_pid();
+    if (a[0] != 0xffffffffu && is_child(a[0])) return (uint32_t)getpid();
+    if (a[0] != 0xffffffffu && is_launcher(a[0])) return g_launcher_pid;
+    return own_pid();
 }
 NATIVE(kernel32, GetExitCodeProcess, 2) {
     if (!n_kernel32_GetProcessId(a)) return 0;
     if (!a[1]) { set_last_error(87); return 0; }
     if (a[0] != 0xffffffffu && is_child(a[0]) && g_child.polls++ == 20)
         fprintf(stderr, "pe2: unsupported: this program keeps asking whether %s has ended, which starts only when this one has\n", g_child.h.exe);
-    *(uint32_t *)P(a[1]) = 259; /* STILL_ACTIVE */
+    *(uint32_t *)P(a[1]) = a[0] != 0xffffffffu && is_launcher(a[0]) && !g_launcher_alive ? g_launcher_exit : 259; /* STILL_ACTIVE */
     return 1;
 }
 /* another program's memory; this one's own is reached as Windows allows */

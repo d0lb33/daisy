@@ -363,7 +363,7 @@ static int try_take(uint32_t h, int consume) {
 }
 static void prio_self(void);
 int pe2_child_wait(uint32_t n, const uint32_t *hs, uint32_t ms);      /* process.inc, and the next three */
-static int child_ended(uint32_t h);
+static int child_ended(uint32_t h, uint32_t code);
 static uint32_t own_pid(void);
 static uint32_t wait_many(uint32_t n, const uint32_t *hs, int all, uint32_t ms) {
     static __thread pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
@@ -628,7 +628,7 @@ void pe2_host_exit(uint32_t code, uint32_t caller);
 static inline void pe2_host_exit(uint32_t code, uint32_t caller) { (void)code; (void)caller; }
 #endif
 NATIVE(kernel32, ExitProcess, 1) { fflush(0); exit_said("ExitProcess", a[0], a[-1]); fflush(0); pe2_host_exit(a[0], a[-1]); _exit(a[0]); }
-NATIVE(kernel32, TerminateProcess, 2) { fflush(0); if (a[0] == 0xffffffff) { exit_said("TerminateProcess", a[1], a[-1]); fflush(0); pe2_host_exit(a[1], a[-1]); _exit(a[1]); } return child_ended(a[0]); }
+NATIVE(kernel32, TerminateProcess, 2) { fflush(0); if (a[0] == 0xffffffff) { exit_said("TerminateProcess", a[1], a[-1]); fflush(0); pe2_host_exit(a[1], a[-1]); _exit(a[1]); } return child_ended(a[0], a[1]); }
 NATIVE(kernel32, SetPriorityClass, 2) { return 1; }
 NATIVE(kernel32, GetPriorityClass, 1) { return 0x20; }
 NATIVE(kernel32, GetProcessAffinityMask, 3) { *(uint32_t *)P(a[1]) = 0xff; *(uint32_t *)P(a[2]) = 0xff; return 1; }

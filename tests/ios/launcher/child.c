@@ -15,6 +15,19 @@ void __stdcall entry(void) {
     check(GetEnvironmentVariableA("DAISY_TEST", b, 300) == 7 && !lstrcmpA(b, "a value"), "its environment");
     H key; n = 4;
     check(!RegOpenKeyExA(HKCU, "Software\\DaisyTest", 0, 0x20019, &key) && !RegQueryValueExA(key, "Passed", 0, &type, &v, &n) && v == 0x5ca1ab1e, "the registry value");
+    u32 launcher = 0; n = 4;
+    check(!RegQueryValueExA(key, "LauncherPid", 0, &type, &launcher, &n) && launcher && launcher != GetCurrentProcessId(), "the launcher's process ID");
+    RegCloseKey(key);
+    H lp = OpenProcess(0x400, 0, launcher);
+    check(lp && GetProcessId(lp) == launcher, "opening the launcher process");
+    u32 code = 0;
+    check(GetExitCodeProcess(lp, &code) && code == 259, "the launcher still runs");
+    check(WaitForSingleObject(lp, 0) == 0x102, "the launcher has not ended");
+    check(!ReadProcessMemory(lp, (void *)0x400000, b, 16, &n) && !WriteProcessMemory(lp, (void *)0x400000, b, 16, &n), "the launcher's memory");
+    CloseHandle(lp);
+    u32 pids[8], bytes = 0;
+    check(EnumProcesses(pids, sizeof pids, &bytes) && bytes == 8 &&
+          ((pids[0] == GetCurrentProcessId() && pids[1] == launcher) || (pids[1] == GetCurrentProcessId() && pids[0] == launcher)), "the processes it can see");
     H f = CreateFileA("..\\note.txt", GENERIC_READ, 1, 0, 3, 0, 0);
     check(f != INVALID && ReadFile(f, b, 299, &n, 0) && n == 17, "the file"); b[n] = 0; check(!lstrcmpA(b, "from the launcher"), "what is in the file"); CloseHandle(f);
     H t = CreateThread(0, 0, worker, 0, 0, &id); check(!WaitForSingleObject(t, 5000) && ready == 42, "a thread of its own");

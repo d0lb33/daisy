@@ -1,5 +1,6 @@
 /* gdi32, dinput8, dsound, winmm, ole32/oleaut32, crypt32, psapi, avifil32 and advapi32 token calls for the client. */
 #include "pe2.h"
+#include "guest_launch.h"
 #include "input.h"
 #include "dinput_pad.h"
 #include <TargetConditionals.h>
@@ -508,7 +509,13 @@ NATIVE(crypt32, CryptUnprotectData, 7) {
     out[0] = in[0]; out[1] = A32(b); if (a[1]) *(uint32_t *)P(a[1]) = 0; return 1;
 }
 NATIVE(psapi, EmptyWorkingSet, 1) { return 1; }
-NATIVE(psapi, EnumProcesses, 3) { *(uint32_t *)P(a[2]) = 4; extern uint32_t pe2_pid_add; *(uint32_t *)P(a[0]) = getpid() + pe2_pid_add; return 1; }
+NATIVE(psapi, EnumProcesses, 3) {
+    extern uint32_t pe2_pid_add;
+    uint32_t ids[2] = {(uint32_t)getpid() + pe2_pid_add, pe2_launcher_pid()}, n = ids[1] && ids[1] != ids[0] ? 2 : 1;
+    if (a[2]) *(uint32_t *)P(a[2]) = 4 * n;
+    if (a[0]) { uint32_t *out = P(a[0]); for (uint32_t i = 0; i < n && i * 4 < a[1]; i++) out[i] = ids[i]; }
+    return 1;
+}
 NATIVE(avifil32, AVIFileInit, 0) { return 0; }
 NATIVE(avifil32, AVIFileExit, 0) { return 0; }
 NATIVE(avifil32, AVIFileOpenA, 4) { return 0x80004005; }
