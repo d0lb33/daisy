@@ -2,6 +2,7 @@
 """Describe and zip a staged game folder for an iOS app built with --external-data.
 
   game_data.py zip <gamedir> <new.zip>      every file the app will ask for, checked after writing
+                                            --plain: large files as they are, not in compressed blocks
   game_data.py unzip <game.zip> <newdir>    the game folder again, from such a zip
   game_data.py check <GameFiles.plist> <gamedir>
 
@@ -125,7 +126,8 @@ def packed(root, files, tmp):
         raise SystemExit("Packing failed")
 
 
-def write_zip(gamedir, dest):
+def write_zip(gamedir, dest, blocks=True):
+    """blocks: files above 1 MB go into compressed blocks. Else they are stored as they are. The app can play from either."""
     root, dest = Path(gamedir).resolve(), Path(dest).resolve()
     if os.path.lexists(dest):
         raise SystemExit(f"{dest} already exists")
@@ -143,13 +145,13 @@ def write_zip(gamedir, dest):
             for rel in files:
                 if sizes[rel] <= STREAM_ABOVE:
                     z.write(root / rel, rel, zipfile.ZIP_DEFLATED, 9)
-            for rel, blocks in packed(root, big, tmp):
-                if blocks:
+            for rel, small in packed(root, big, tmp) if blocks else ((rel, None) for rel in big):
+                if small:
                     st = (root / rel).stat()
-                    os.utime(blocks, (st.st_atime, st.st_mtime))
-                    sizes[rel + BLOCKS] = blocks.stat().st_size
+                    os.utime(small, (st.st_atime, st.st_mtime))
+                    sizes[rel + BLOCKS] = small.stat().st_size
                     del sizes[rel]
-                z.write(blocks or root / rel, rel + BLOCKS if blocks else rel, zipfile.ZIP_STORED)
+                z.write(small or root / rel, rel + BLOCKS if small else rel, zipfile.ZIP_STORED)
         with zipfile.ZipFile(part) as z:
             if sizes != {i.filename: i.file_size for i in z.infolist() if not i.is_dir()} or z.testzip() is not None:
                 raise SystemExit("The zip failed verification")
@@ -176,6 +178,7 @@ def main():
     z = sub.add_parser("zip")
     z.add_argument("gamedir")
     z.add_argument("zip")
+    z.add_argument("--plain", action="store_true")
     u = sub.add_parser("unzip")
     u.add_argument("zip")
     u.add_argument("newdir")
@@ -184,7 +187,7 @@ def main():
     c.add_argument("gamedir")
     a = p.parse_args()
     if a.cmd == "zip":
-        n, size = write_zip(a.gamedir, a.zip)
+        n, size = write_zip(a.gamedir, a.zip, not a.plain)
         print(f"{a.zip}: {n} files, {size} bytes")
     elif a.cmd == "unzip":
         unzip(a.zip, a.newdir)

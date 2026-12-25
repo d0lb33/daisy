@@ -112,7 +112,7 @@ SIMULATOR_BASE64 = 0x10000000000
 # What a Mac Catalyst app may do: the Mac's sandbox, the files the player picks, and a network connection a game opens.
 CATALYST_ENTITLEMENTS = {
     "com.apple.security.app-sandbox": True,
-    "com.apple.security.files.user-selected.read-only": True,
+    "com.apple.security.files.user-selected.read-write": True,   # the picker asks for both, and with read-only the choice is dropped without a word
     "com.apple.security.files.bookmarks.app-scope": True,      # the game zip the player chose, at the next launch
     "com.apple.security.network.client": True,
 }
@@ -319,6 +319,11 @@ def write_manifest(outdir, app_name, bundle_id, exe_name, regs, jobs, steam_appi
         for n in names:
             if n in t:
                 rows.add((b, n, t[n]))
+            elif b == "libcef" and n in {"cef_initialize", "cef_shutdown", "cef_do_message_loop_work",
+                                         "cef_register_scheme", "cef_browser_create_sync"}:
+                # Old CEF exports are caller-clean. When the browser was left out,
+                # let its caller handle an unavailable browser (false/null).
+                rows.add((b, n, 0))
             elif daisy_build.crt_family(b):
                 rows.add((b, n, 0))
     with open(manifest_path, "w") as f:
@@ -1202,7 +1207,7 @@ def game_resources(args, gamedir, outdir, app_name, code):
                                            [c.replace(os.sep, "/") for c in code])
     print(f"Game files stay out of the app: {count} files, {size} bytes listed in {manifest}", flush=True)
     if args.game_zip and not args.game_zip.exists():   # --sdk both comes here twice for PE32
-        game_data.write_zip(gamedir, args.game_zip)
+        game_data.write_zip(gamedir, args.game_zip, not args.plain_zip)
         print(f"Game zip for the app's first launch: {args.game_zip}", flush=True)
     return [(manifest, False)]
 
@@ -1250,6 +1255,8 @@ def main():
     p.add_argument("--external-data", action="store_true",
                    help="Leave the game files out of the app; it imports them once from a zip or folder")
     p.add_argument("--game-zip", type=Path, help="Also write the zip that an --external-data app imports")
+    p.add_argument("--plain-zip", action="store_true",
+                   help="Store large files in --game-zip as they are, not in compressed blocks. Quicker to write, and larger")
     p.add_argument("--movies-dir", help="Optional folder of pre-transcoded MP4 cutscenes to bundle")
     p.add_argument("--min-ios", default="18.0", help="Minimum iOS / iPadOS deployment target (default: 18.0)")
     p.add_argument("--device-family", choices=["ipad", "universal"], default="ipad")
@@ -1274,6 +1281,8 @@ def main():
         p.error("--app-version must have one to three numeric components")
     if args.build_number < 1:
         p.error("--build-number must be positive")
+    if args.plain_zip and not args.game_zip:
+        p.error("--plain-zip goes with --game-zip")
     if args.game_zip:
         if not args.external_data:
             p.error("--game-zip goes with --external-data")

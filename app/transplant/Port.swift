@@ -1,6 +1,7 @@
 // A game in the app: what tools/port_setup.py found in its folder, the person's choices, and the build that is running.
 import AppKit
 import Observation
+import UniformTypeIdentifiers
 
 struct GameFile: Codable, Hashable, Identifiable {
     var name: String, path: String, bytes: Int64, on: Bool
@@ -30,15 +31,18 @@ struct Scan: Codable {
 /// port.json. tools/port_setup.py checks it and writes the .args files from it.
 struct Settings: Codable, Equatable {
     var folder: String, exe: String, title: String, bits: Int, files: [String]
-    var steam: String, steamAppID: Int, launch: String, touch: String, menuEscape: Bool, externalData: Bool
+    var steam: String, steamAppID: Int, launch: String, touch: String, menuEscape: Bool
+    var gameFiles: String   // blocks, plain, none or inside
     enum CodingKeys: String, CodingKey {
         case folder, exe, title, bits, files, steam, steamAppID = "steam_app_id", launch, touch
-        case menuEscape = "menu_escape", externalData = "external_data"
+        case menuEscape = "menu_escape", gameFiles = "game_files"
     }
 }
 
 struct Finished: Codable {
     var app: String, ipa: String, zip: String, steam: String, added: [String]
+    var zipBytes: Int64, gameFiles: String
+    enum CodingKeys: String, CodingKey { case app, ipa, zip, steam, added, zipBytes = "zip_bytes", gameFiles = "game_files" }
 }
 
 struct Failure: LocalizedError { var errorDescription: String? }
@@ -105,6 +109,7 @@ enum Tool {
     let place: URL
     private var running: Process?
     private var stopped = false
+    private var removed = false
     private var saving: Task<Void, Never>?
 
     nonisolated static func == (a: Port, b: Port) -> Bool { a === b }
@@ -113,29 +118,43 @@ enum Tool {
     init(scan: Scan) {
         self.scan = scan
         place = URL(fileURLWithPath: scan.port)
-        settings = Port.first(scan)
+        let old = Port.kept(place)
+        settings = old?.folder == scan.folder && old?.exe == scan.exe ? old! : Port.first(scan)
         target = scan.bits == 64 ? "iphone" : "mac"
         saveSoon()
     }
 
     init?(saved: URL) {
-        let json = JSONDecoder()
-        guard let a = try? Data(contentsOf: saved.appending(path: "scan.json")), let scan = try? json.decode(Scan.self, from: a),
-              let b = try? Data(contentsOf: saved.appending(path: "port.json")), let kept = try? json.decode(Settings.self, from: b)
+        guard let a = try? Data(contentsOf: saved.appending(path: "scan.json")), let scan = try? JSONDecoder().decode(Scan.self, from: a),
+              let kept = Port.kept(saved)
         else { return nil }
         self.scan = scan; settings = kept; place = saved
         target = scan.bits == 64 ? "iphone" : "mac"
+    }
+
+    /// The settings in a port folder. They stay there when a game leaves the list.
+    static func kept(_ place: URL) -> Settings? {
+        guard let b = try? Data(contentsOf: place.appending(path: "port.json")),
+              var values = try? JSONSerialization.jsonObject(with: b) as? [String: Any]
+        else { return nil }
+        if values["game_files"] == nil { values["game_files"] = values["external_data"] as? Bool == false ? "inside" : "blocks" }   // saved before there was a choice
+        guard let c = try? JSONSerialization.data(withJSONObject: values) else { return nil }
+        return try? JSONDecoder().decode(Settings.self, from: c)
     }
 
     static func first(_ s: Scan) -> Settings {
         Settings(folder: s.folder, exe: s.exe, title: s.title, bits: s.bits,
                  files: (s.groups.flatMap(\.files) + s.steam.files).filter { $0.on && $0.id != "steam_api.dll" }.map(\.name),
                  steam: s.suggested.steam, steamAppID: s.steam.appID, launch: s.suggested.launch, touch: s.suggested.touch,
-                 menuEscape: s.suggested.menuEscape, externalData: true)
+                 menuEscape: s.suggested.menuEscape, gameFiles: "blocks")
     }
 
     var building: Bool { if case .building = phase { true } else { false } }
     func isOn(_ f: GameFile) -> Bool { settings.files.contains { $0.lowercased() == f.id } }
+    /// The files being translated that ask for this one when they start, unless Transplant answers for it.
+    func askers(_ f: GameFile) -> [String] {
+        f.own ? [] : f.askedBy.filter { a in a == (settings.exe as NSString).lastPathComponent.lowercased() || settings.files.contains { $0.lowercased() == a } }
+    }
     func set(_ f: GameFile, _ on: Bool) {
         settings.files.removeAll { $0.lowercased() == f.id }
         if on { settings.files.append(f.name) }
@@ -153,10 +172,12 @@ enum Tool {
     }
 
     func save() async -> Bool {
+        if removed { return false }
         var sent = settings
         if sent.steam != "game" { sent.files.removeAll { n in scan.steam.files.contains { $0.id == n.lowercased() } } }
         do {
             _ = try await Tool.run(["save", place.path], input: JSONEncoder().encode(sent))
+            if removed { return false }
             try JSONEncoder().encode(scan).write(to: place.appending(path: "scan.json"), options: .atomic)
             problem = ""
             return true
@@ -180,7 +201,7 @@ enum Tool {
                 new.files = now.filter { f in before.contains(f.id) ? isOn(f) : f.on && f.id != "steam_api.dll" }.map(\.name)
                 new.steam = found.steam.choices[old.steam] == "" ? old.steam : "none"
                 new.steamAppID = old.steamAppID; new.launch = old.launch; new.touch = old.touch
-                new.menuEscape = old.menuEscape; new.externalData = old.externalData
+                new.menuEscape = old.menuEscape; new.gameFiles = old.gameFiles
             }
             new.title = old.title
             scan = found; settings = new
@@ -220,6 +241,42 @@ enum Tool {
     }
 
     func stop() { stopped = true; running?.terminate() }
+
+    var exporting = false
+    /// Settings, logs and a summary in one zip, for someone who can help. No game files.
+    func export() async {
+        let p = NSSavePanel()
+        let day = Date.now.formatted(.iso8601.year().month().day())
+        p.nameFieldStringValue = settings.title.replacing("/", with: "-").replacing(":", with: "-") + " report " + day + ".zip"
+        p.allowedContentTypes = [.zip]
+        p.message = "Settings and logs, without game files"; p.prompt = "Export"
+        guard p.runModal() == .OK, let url = p.url else { return }
+        if await export(to: url) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    }
+    func export(to url: URL) async -> Bool {
+        exporting = true
+        defer { exporting = false }
+        if !building { saving?.cancel(); guard await save() else { return false } }
+        do {
+            _ = try await Tool.run(["export", place.path, url.path, "--replace"])   // the panel asked about an existing file
+            return true
+        } catch { problem = "The export failed: \(error.localizedDescription)"; return false }
+    }
+
+    /// Whether the port folder can go: never while the game itself is inside it.
+    var hasBuild: Bool { FileManager.default.fileExists(atPath: place.path) && !(settings.folder + "/").hasPrefix(place.path + "/") }
+
+    /// Off the list. Its settings and builds stay, or go to the Trash together. The game folder, zips and IPAs are never touched.
+    func remove(trash: Bool) async throws {
+        removed = true
+        saving?.cancel()
+        await saving?.value
+        do {
+            let list = place.appending(path: "scan.json")   // what puts a game on the list. Adding the game makes it again
+            if trash && hasBuild { try FileManager.default.trashItem(at: place, resultingItemURL: nil) }
+            else if FileManager.default.fileExists(atPath: list.path) { try FileManager.default.removeItem(at: list) }
+        } catch { removed = false; throw error }
+    }
 }
 
 @MainActor @Observable final class Library {
@@ -250,6 +307,15 @@ enum Tool {
             let port = Port(scan: found)
             ports.append(port); selected = port
         } catch { problem = error.localizedDescription }
+    }
+
+    func remove(_ port: Port, trash: Bool) async {
+        guard !port.building, let i = ports.firstIndex(of: port) else { return }
+        do {
+            try await port.remove(trash: trash)
+            ports.removeAll { $0 == port }
+            if selected == port || selected == nil { selected = ports.isEmpty ? nil : ports[min(i, ports.count - 1)] }
+        } catch { problem = "\(port.settings.title) could not be removed: \(error.localizedDescription)" }
     }
 
     func choose() {

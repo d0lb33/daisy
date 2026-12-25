@@ -30,6 +30,12 @@ import AppKit
         }
         NSApp.windows.first { $0.isVisible }?.setContentSize(NSSize(width: 920, height: 1500))
         await shot("4-whole")
+        func scrolls(_ v: NSView) -> [NSScrollView] { (v as? NSScrollView).map { [$0] } ?? v.subviews.flatMap(scrolls) }
+        let form = NSApp.windows.compactMap(\.contentView).flatMap(scrolls).max { $0.frame.width < $1.frame.width }
+        if let form, let page = form.documentView { page.scroll(NSPoint(x: 0, y: page.isFlipped ? page.bounds.height : 0)) }
+        port.settings.gameFiles = env["SNAPSHOT_FILES"] ?? "blocks"
+        await shot("4-end")
+        form?.documentView?.scroll(.zero)
         port.settings.steam = "account"; await shot("5-account")
         port.settings.steam = "game"; await shot("6-own-files")
         if let g = port.scan.groups.first(where: { $0.id == "tools" }) { port.set(g, true) }
@@ -44,6 +50,19 @@ import AppKit
             await building.value
             await shot("9-finished")
             print("phase \(port.phase)")
+        }
+        if let zip = env["SNAPSHOT_EXPORT"] { print("exported: \(await port.export(to: URL(fileURLWithPath: zip))) \(port.problem)") }
+        if env["SNAPSHOT_REMOVE"] != nil {
+            let disk = FileManager.default, place = port.place.path
+            func state(_ what: String) { print("\(what): listed \(library.ports.count), settings \(disk.fileExists(atPath: place + "/port.json")), on list \(disk.fileExists(atPath: place + "/scan.json")), game \(disk.fileExists(atPath: game + "/loader-test.exe"))") }
+            port.settings.launch = "-kept"
+            _ = await port.save(); state("before")
+            await library.remove(port, trash: false); state("removed")
+            await library.add(URL(fileURLWithPath: game)); try? await Task.sleep(for: .seconds(1)); state("added again")
+            guard let again = library.selected else { print("FAILED"); exit(1) }
+            print("launch options: \(again.settings.launch)")
+            again.settings.launch = "-late"   // a save that is waiting must not bring the folder back
+            await library.remove(again, trash: true); try? await Task.sleep(for: .seconds(1)); state("trashed")
         }
         try? await Task.sleep(for: .seconds(1))
         exit(0)

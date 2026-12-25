@@ -8,11 +8,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import build as daisy_build  # noqa: E402
 import build_ios  # noqa: E402
+import game_data  # noqa: E402
 import port_setup  # noqa: E402
 
 try:
@@ -30,7 +32,7 @@ def tiny(path, *needs):
 def settings(folder, **changes):
     return {"folder": str(folder), "exe": "loader-test.exe", "title": "Probe: One", "bits": 32, "files": ["b.dll", "a.dll"],
             "steam": "none", "steam_app_id": 0, "launch": "", "touch": "xinput", "menu_escape": False,
-            "external_data": True, **changes}
+            "game_files": "blocks", **changes}
 
 
 class Case(unittest.TestCase):
@@ -63,7 +65,7 @@ class ScanTest(Case):
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.groups(found), {
             "game": {"engine.dll": True, "d3d9.dll": True}, "sound": {"mssmp3.asi": True},
-            "browser": {"libcef.dll": False}, "tools": {"crashhandler.dll": False}})
+            "browser": {"libcef.dll": True}, "tools": {"crashhandler.dll": True}})
         own = {f["name"]: f["own"] for g in found["groups"] for f in g["files"]}
         self.assertTrue(own["d3d9.dll"])        # runtime/ answers for it before a translated one
         self.assertFalse(own["engine.dll"])
@@ -167,6 +169,37 @@ class BuildTest(Case):
         path, make = port_setup.game_zip(dest, port, self.game)
         self.assertEqual((path.name, make), ("ProbeOne-files-2.zip", True))
 
+    def test_each_kind_of_zip_is_kept(self):
+        dest = port_setup.save(self.tmp / "title" / "work" / "app", settings(self.game))
+        mark, zips = port_setup.fingerprint(self.game), self.tmp / "title" / "zips"
+        zips.mkdir()
+        (zips / "a.zip").touch()
+        (dest / "zip.json").write_text(json.dumps({"blocks": {"zip": str(zips / "a.zip"), "game": mark}}))
+        self.assertEqual(port_setup.game_zip(dest, settings(self.game), self.game), (zips / "a.zip", False))
+        self.assertEqual(port_setup.game_zip(dest, settings(self.game, game_files="plain"), self.game), (zips / "ProbeOne-plain-files.zip", True))
+
+    def test_settings_from_before_the_choice_of_zip(self):
+        for old, new in ((True, "blocks"), (False, "inside")):
+            port = settings(self.game, external_data=old)
+            del port["game_files"]
+            dest = port_setup.save(self.tmp / "old", port)
+            self.assertEqual(json.loads((dest / "port.json").read_text())["game_files"], new)
+            self.assertEqual("--external-data" in (dest / "options.args").read_text().split(), old)
+        with self.assertRaises(port_setup.Problem):
+            port_setup.save(self.tmp / "old", settings(self.game, game_files="rar"))
+
+    def test_plain_zip_opens_anywhere(self):
+        (self.game / "big.pak").write_bytes(b"0123456789abcdef" * 100_000)
+        plain, small = self.tmp / "plain.zip", self.tmp / "small.zip"
+        game_data.write_zip(self.game, plain, blocks=False)
+        game_data.write_zip(self.game, small)
+        with zipfile.ZipFile(plain) as z:
+            self.assertEqual(z.getinfo("big.pak").compress_type, zipfile.ZIP_STORED)   # so the app can play from it
+            self.assertEqual({n: z.read(n) for n in z.namelist()}, {p.name: p.read_bytes() for p in self.game.iterdir()})
+        with zipfile.ZipFile(small) as z:
+            self.assertIn("big.pak" + game_data.BLOCKS, z.namelist())
+        self.assertLess(small.stat().st_size, plain.stat().st_size)
+
     def test_ipa_numbers_go_up(self):
         dest = self.tmp / "title" / "work" / "app"
         (self.tmp / "title" / "ipas").mkdir(parents=True)
@@ -176,6 +209,62 @@ class BuildTest(Case):
     def test_explains_a_failure(self):
         said = port_setup.explain(["LIFT FAILED x", "Needed module failed to lift/compile: libcef.dll", "warning: later"])
         self.assertTrue(said.startswith("Could not translate libcef.dll. Switch it off"))
+
+
+@unittest.skipUnless(capstone, "needs capstone")
+class ExportTest(Case):
+    def setUp(self):
+        super().setUp()
+        self.dest = port_setup.save(self.tmp / "title" / "work" / "app", settings(self.game, files=[]))
+        self.out = self.tmp / "report.zip"
+
+    def read(self):
+        with zipfile.ZipFile(self.out) as z:
+            return {n.split("/", 1)[1]: z.read(n).decode() for n in z.namelist()}
+
+    def test_has_settings_and_logs_but_no_game_and_no_names(self):
+        home = str(Path.home())
+        log = f"$ build {home}/Games/x\n/Users/somebody/y\nme.too+1@example.com 76561198000000001 [U:1:22]\nerror: no room\n"
+        (self.dest / "mac.log").write_text(log)
+        (self.dest / "mac" / "helper").mkdir(parents=True)
+        (self.dest / "mac" / "helper" / "SteamProfile.plist").write_text("sign-in")
+        before, stored = self.snapshot(), {p: p.read_bytes() for p in self.dest.rglob("*") if p.is_file()}
+        port_setup.export(self.dest, self.out)
+        self.assertEqual((self.snapshot(), {p: p.read_bytes() for p in self.dest.rglob("*") if p.is_file()}), (before, stored))
+        got = self.read()
+        self.assertEqual(set(got), {"SUMMARY.txt", "builds/mac.log", "settings/modules.args", "settings/options.args",
+                                    "settings/port.json", "settings/translated-files.txt"})
+        self.assertEqual(got["builds/mac.log"], "$ build ~/Games/x\n/Users/USER/y\nEMAIL STEAM-ID [STEAM-ID]\nerror: no room\n")
+        self.assertIn("did not finish: no room", got["SUMMARY.txt"])
+        self.assertIn("  loader-test.exe\n".strip(), got["settings/translated-files.txt"])
+        for text in got.values():
+            self.assertNotIn(home, text)
+
+    def test_says_when_settings_changed_after_the_build(self):
+        (self.dest / "iphone.log").write_text("Steam: x\nBuilt a.app\n")
+        used = settings(self.game, files=[], launch="-old")
+        (self.dest / "built-iphone.json").write_text(json.dumps({"started": "then", "result": "finished", "transplant": "abc", "settings": used}))
+        port_setup.export(self.dest, self.out)
+        said = self.read()["SUMMARY.txt"]
+        self.assertIn("iPhone and iPad build, then: finished", said)
+        self.assertIn("-old", said)
+        self.assertIn("changed after this build", said)
+
+    def test_where_it_may_go(self):
+        for place in (self.game / "report.zip", self.tmp / "report.txt"):
+            with self.assertRaises(port_setup.Problem):
+                port_setup.export(self.dest, place)
+        self.out.write_text("mine")
+        with self.assertRaisesRegex(port_setup.Problem, "already exists"):
+            port_setup.export(self.dest, self.out)
+        port_setup.export(self.dest, self.out, replace=True)
+        self.assertIn("SUMMARY.txt", self.read())
+
+    def test_a_long_log_keeps_its_end(self):
+        (self.dest / "mac.log").write_text("start\n" + "x" * port_setup.LOG_LIMIT + "\nlast words\n")
+        port_setup.export(self.dest, self.out)
+        text = self.read()["builds/mac.log"]
+        self.assertTrue(text.startswith("(the first ") and text.endswith("last words\n"))
 
 
 class SteamOptionTest(Case):

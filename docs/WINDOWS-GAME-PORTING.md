@@ -335,7 +335,10 @@ Store data, profiles, generated files and DerivedData separately for each title.
 
 - The game folder is only read. If the game lacks Microsoft's C++ libraries, the app adds them to a copy and says so.
 - Settings are in `private/games/<title>/work/app`: `modules.args`, `options.args` and `port.json`. You can use the `.args` files in a terminal. A change in the app writes them again. The zip and the IPAs go to `zips/` and `ipas/` of the same title, and nothing there is replaced.
-- Files are in groups. A web browser and server, editor and crash tools start switched off. A file that is off and that another file asks for says so. When Transplant has its own version of a library and uses that first, the file says that too.
+- Files are in groups. Every file starts switched on, because a game can need any of them to start. The app warns when a file is off and another one needs it. Settings tested in `games/` leave out the browser and tool files they were tested without. When Transplant has its own version of a library and uses that first, the file says that too.
+- **How the app gets the game** decides where the game's files come from: a compressed zip in the [DAISYZ format](IOS.md#compression), a plain zip, no new zip, or all of them inside the app. A zip is made once and used again until the game folder changes.
+- **Export** saves one zip with the settings now and those the last build used, the build logs, the Mac app's own logs and crash reports, the hashes of the translated files and a summary. It has no game files, saves or Steam sign-in. It takes out your name, home folder, email and Steam IDs where it recognizes them, so read it before you share it. `tools/port_setup.py export <port folder> <new.zip>` does the same.
+- Removing a game takes it off the list. Its settings and builds stay, or go to the Trash if you choose that. The game folder, zips and IPAs are never touched.
 - The number of compile jobs depends on the memory that is free. `DAISY_JOBS` sets it by hand.
 - 64-bit games build for iPhone and iPad only. The d3d8to9 bridge, shader recipes and Unity shaders still need the commands in this guide.
 

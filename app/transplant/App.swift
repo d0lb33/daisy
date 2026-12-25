@@ -39,6 +39,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
 struct Main: View {
     @Bindable var library: Library
     @State private var over = false
+    @State private var removing: Port?
 
     var body: some View {
         NavigationSplitView {
@@ -48,11 +49,21 @@ struct Main: View {
                     if port.building { ProgressView(value: port.fraction).controlSize(.small) }
                 }
                 .tag(port)
+                .contextMenu {
+                    Button("Export Settings and Logs…") { Task { await port.export() } }.disabled(port.exporting)
+                    Button("Remove…") { removing = port }.disabled(port.building)
+                }
             }
+            .onDeleteCommand { if let port = library.selected, !port.building { removing = port } }
             .navigationSplitViewColumnWidth(min: 170, ideal: 200)
             .safeAreaInset(edge: .bottom) {
-                Button { library.choose() } label: { Label("Add game", systemImage: "plus").frame(maxWidth: .infinity) }
-                    .controlSize(.large).padding(12).disabled(library.adding != nil)
+                HStack {
+                    Button { library.choose() } label: { Label("Add game", systemImage: "plus").frame(maxWidth: .infinity) }
+                        .disabled(library.adding != nil)
+                    Button { removing = library.selected } label: { Label("Remove game", systemImage: "minus").labelStyle(.iconOnly).frame(height: 16) }
+                        .disabled(library.selected?.building ?? true).help("Remove the selected game from the list")
+                }
+                .controlSize(.large).padding(12)
             }
         } detail: {
             if let name = library.adding {
@@ -76,7 +87,16 @@ struct Main: View {
             return true
         } isTargeted: { over = $0 }
         .overlay { if over { RoundedRectangle(cornerRadius: 10).strokeBorder(.tint, lineWidth: 3).padding(4).allowsHitTesting(false) } }
-        .alert("Could not add the game", isPresented: Binding { library.problem != nil } set: { if !$0 { library.problem = nil } }) {
+        .confirmationDialog("Remove \(removing?.settings.title ?? "")?", isPresented: Binding { removing != nil } set: { if !$0 { removing = nil } }, presenting: removing) { port in
+            Button("Remove from list") { Task { await library.remove(port, trash: false) } }
+            if port.hasBuild {
+                Button("Remove and move builds to Trash", role: .destructive) { Task { await library.remove(port, trash: true) } }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { port in
+            Text("The game's folder, zips and IPAs stay where they are.\(port.hasBuild ? " Its settings and builds, with any Mac app made here, stay too unless you move them to the Trash." : "")")
+        }
+        .alert("Something went wrong", isPresented: Binding { library.problem != nil } set: { if !$0 { library.problem = nil } }) {
             Button("OK") {}
         } message: { Text(library.problem ?? "") }
     }
@@ -130,10 +150,13 @@ struct PortView: View {
                     }
                     Toggle("Menu button sends Escape", isOn: $port.settings.menuEscape)
                 }
-                Toggle(isOn: $port.settings.externalData) {
-                    Text("Keep the game files outside the app")
-                    Text("The app asks for a zip of them once. Later builds are small and quick to install.")
-                }
+            }
+            Section("How the app gets the game") {
+                let size = port.scan.bytes.formatted(.byteCount(style: .file))
+                Choice(picked: $port.settings.gameFiles, id: "blocks", title: "Compressed zip (DAISYZ)", detail: "The smallest. The app can play from it without unpacking the large files. Takes the longest to make.")
+                Choice(picked: $port.settings.gameFiles, id: "plain", title: "Plain zip", detail: "Up to \(size). Quicker to make, and any zip program can open it. The app can play from it too.")
+                Choice(picked: $port.settings.gameFiles, id: "none", title: "No zip", detail: "For when you have one already. The app also takes the game's folder.")
+                Choice(picked: $port.settings.gameFiles, id: "inside", title: "Inside the app", detail: "Nothing to add later, but the app holds all \(size), and so does every new build.")
             }
         }
         .formStyle(.grouped)
@@ -161,6 +184,10 @@ struct GroupRow: View {
                     VStack(alignment: .leading) {
                         Text(group.title)
                         Text(group.detail).font(.callout).foregroundStyle(.secondary)
+                        ForEach(group.files.filter { !port.isOn($0) && !port.askers($0).isEmpty }) { f in
+                            Label("\(f.name) is off, but \(port.askers(f).prefix(3).formatted()) needs it to start", systemImage: "exclamationmark.triangle")
+                                .font(.callout).foregroundStyle(.orange)
+                        }
                     }
                     Spacer()
                     Text(on == group.files.count ? "\(on)" : "\(on) of \(group.files.count)").monospacedDigit().foregroundStyle(.secondary)
@@ -182,13 +209,14 @@ struct FileRow: View {
     var note: String {
         if file.own { return "Transplant's own version is used first" }
         if port.isOn(file) { return "" }
-        let askers = file.askedBy.filter { a in a == (port.settings.exe as NSString).lastPathComponent.lowercased() || port.settings.files.contains { $0.lowercased() == a } }
+        let askers = port.askers(file)
         return askers.isEmpty ? "" : "\(askers.prefix(3).formatted()) asks for this when it starts"
     }
 }
 
 struct SteamSection: View {
     @Bindable var port: Port
+    @State private var open = false
     var body: some View {
         Section("Steam") {
             choice("none", "No Steam", "Transplant answers for Steam, without an account. Some games stop at their menu this way.")
@@ -197,30 +225,47 @@ struct SteamSection: View {
                 TextField("Steam App ID", value: $port.settings.steamAppID, format: .number.grouping(.never)).padding(.leading, 26)
             }
             choice("game", "The game's own Steam files", "Uses the steam_api.dll in the game folder as it is. Valve's original expects the Steam program, which an iPhone does not have.")
-            if port.settings.steam == "game" {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(port.scan.steam.files) { f in
-                        if f.id == "steam_api.dll" {
-                            Label("\(f.path) will be translated", systemImage: "checkmark").foregroundStyle(.secondary)
-                        } else {
-                            Toggle(isOn: Binding { port.isOn(f) } set: { port.set(f, $0) }) {
-                                Text(f.path)
-                                Text("Part of the Steam program, not of a game. Left out unless you switch it on")
-                            }.toggleStyle(.checkbox)
-                        }
+            Label { Text(used) } icon: { Image(systemName: "arrow.turn.down.right") }.foregroundStyle(.secondary)
+            if port.settings.steam == "game", !extra.isEmpty {
+                DisclosureGroup(isExpanded: $open) {
+                    ForEach(extra) { f in
+                        Toggle(f.path, isOn: Binding { port.isOn(f) } set: { port.set(f, $0) }).toggleStyle(.checkbox)
+                    }
+                } label: {
+                    VStack(alignment: .leading) {
+                        Text("Steam program files: \(on == 0 ? "none" : "\(on)") of \(extra.count) on")
+                        Text("Parts of the Steam program that are also in this folder. The choice above works the same with these off.")
+                            .font(.callout).foregroundStyle(.secondary)
                     }
                 }
-                .padding(.leading, 26)
             }
         }
     }
 
+    var extra: [GameFile] { port.scan.steam.files.filter { $0.id != "steam_api.dll" } }
+    var on: Int { extra.filter(port.isOn).count }
+    /// Whose Steam code goes into the app, in one line.
+    var used: String {
+        let own = port.scan.steam.files.first { $0.id == "steam_api.dll" }?.path
+        if port.settings.steam == "game", let own { return "This build uses the game's \(own). None of Transplant's Steam code goes in." }
+        return (port.settings.steam == "account" ? "This build uses Transplant's Steam code." : "This build uses Transplant's stand-in for Steam.")
+            + (own.map { " The game's \($0) is not used." } ?? "")
+    }
+
     func choice(_ id: String, _ title: String, _ detail: String) -> some View {
-        let why = port.scan.steam.choices[id] ?? ""
-        return Button { port.settings.steam = id } label: {
+        Choice(picked: $port.settings.steam, id: id, title: title, detail: detail, why: port.scan.steam.choices[id] ?? "")
+    }
+}
+
+/// One of a few options with an explanation. why: the reason it cannot be picked here.
+struct Choice: View {
+    @Binding var picked: String
+    var id: String, title: String, detail: String, why = ""
+    var body: some View {
+        Button { picked = id } label: {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Image(systemName: port.settings.steam == id ? "largecircle.fill.circle" : "circle")
-                    .foregroundStyle(port.settings.steam == id ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                Image(systemName: picked == id ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(picked == id ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                     Text(why.isEmpty ? detail : why).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -231,7 +276,7 @@ struct SteamSection: View {
         }
         .buttonStyle(.plain)
         .disabled(!why.isEmpty)
-        .accessibilityAddTraits(port.settings.steam == id ? .isSelected : [])
+        .accessibilityAddTraits(picked == id ? .isSelected : [])
     }
 }
 
@@ -264,6 +309,8 @@ struct BuildBar: View {
                     .pickerStyle(.segmented).fixedSize().disabled(port.building)
                     Spacer()
                     Button("Settings files") { NSWorkspace.shared.selectFile(port.place.path + "/modules.args", inFileViewerRootedAtPath: port.place.path) }
+                    Button("Export") { Task { await port.export() } }.disabled(port.exporting)
+                        .help("Save this game's settings and logs as a zip, to send to someone who can help")
                     Button(showLog ? "Hide log" : "Show log") { showLog.toggle() }
                     if port.building {
                         Button("Stop") { port.stop() }
@@ -277,7 +324,7 @@ struct BuildBar: View {
             .padding(.horizontal, 20)
         }
         .padding(.bottom, 14)
-        .background(.bar)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     @ViewBuilder var status: some View {
@@ -293,6 +340,8 @@ struct BuildBar: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Label(f.app.isEmpty ? "\((f.ipa as NSString).lastPathComponent) is ready to sign and install" : "The Mac app is ready", systemImage: "checkmark.circle")
                     if !f.steam.isEmpty { Text("Steam: \(f.steam)").font(.callout).foregroundStyle(.secondary) }
+                    if f.zipBytes > 0 { Text("Game zip: \(f.zipBytes.formatted(.byteCount(style: .file))), from \(port.scan.bytes.formatted(.byteCount(style: .file))) of files").font(.callout).foregroundStyle(.secondary) }
+                    if f.gameFiles == "none" { Text("When it opens, give it a zip you made before or the game's folder").font(.callout).foregroundStyle(.secondary) }
                     if !f.added.isEmpty { Text("Added to a copy of the game: \(f.added.formatted())").font(.callout).foregroundStyle(.secondary) }
                 }
                 Spacer()

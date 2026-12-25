@@ -4,12 +4,16 @@
   port_setup.py scan <game folder> [--exe <program>]    one JSON object: programs, files to translate, Steam, advice
   port_setup.py save <port folder> < settings.json      port.json, modules.args and options.args
   port_setup.py build <port folder> --for mac|iphone    runs build_ios.py with those files
+  port_setup.py export <port folder> <new.zip>          settings, logs and a summary, to send to someone who can help
 
 The game folder is only read. The .args files are the ones tools/build_ios.py takes, so a port can move between the app
 and a terminal. Lines that start with "@P " (stage, fraction, words) and "@DONE " (JSON) are for the app."""
 import argparse
 import fcntl
+import getpass
 import glob
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -17,11 +21,13 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
 import threading
 import time
+import zipfile
 
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE / "tools"))
@@ -31,16 +37,18 @@ import build_ios  # noqa: E402
 PORT = "port.json"
 STEAM = ("none", "account", "game")
 STEAM_API = "steam_api.dll"
+GAME_FILES = ("blocks", "plain", "none", "inside")   # a compressed zip, a plain one, no new zip, or all in the app
 STEAM_FILES = {STEAM_API, "steamclient.dll", "steam.dll", "tier0_s.dll", "vstdlib_s.dll"}   # the last two are the client's
-# What play does not need, by name. They start switched off. The person sees each group and can switch it on.
+# Files whose name says what they are for, so they can be switched off together. Every file starts switched on: a game can
+# need any of them to start, as Left 4 Dead does its web browser.
 TOOLS = re.compile(r"^(adminserver|serverplugin.*|matchmaking_ds.*|bugreporter.*|crashhandler.*|crashrpt.*|trackernet|trackerui|"
                    r"filesystemopendialog|filesystem_steam|unitlib|rdmwin32|haptics|libmysql|parsifal|unicows)\.dll$")
 BROWSER = re.compile(r"^(libcef|chrome_elf|icudt\w*|awesomium|libegl|libglesv2|widevinecdm\w*)\.dll$")
-GROUPS = (   # id, title, what it is for, on to begin with
-    ("game", "Game files", "The program's libraries", True),
-    ("sound", "Sound add-ons", "Play MP3 and speech files", True),
-    ("browser", "In-game web browser", "News pages and overlays. Large, and rarely needed to play", False),
-    ("tools", "Server, editor and crash tools", "Not needed for normal play", False),
+GROUPS = (   # id, title, what it is for
+    ("game", "Game files", "The program's libraries"),
+    ("sound", "Sound add-ons", "Play MP3 and speech files"),
+    ("browser", "In-game web browser", "News pages and overlays. Some games do not start without it"),
+    ("tools", "Server, editor and crash tools", "For running a server, making levels and reporting crashes"),
 )
 SOURCE_ARGS = ["-noip", "-nomaster", "-processheap"]   # off the network and one heap: how Portal 2 was tested
 
@@ -174,8 +182,9 @@ def files32(folder, exe, listed):
                 "asked_by": asked.get(name, []), "own": name in own}
     steam = [row(n, n == STEAM_API) for n in found if n in STEAM_FILES]
     groups = []
-    for gid, name, detail, on in GROUPS:
-        rows = [row(n, on or (listed is not None and n in listed)) for n in found if group_of(n) == gid and n not in STEAM_FILES]
+    for gid, name, detail in GROUPS:
+        # tested settings say which of the last two groups the game plays without
+        rows = [row(n, listed is None or gid in ("game", "sound") or n in listed) for n in found if group_of(n) == gid and n not in STEAM_FILES]
         if rows:
             groups.append({"id": gid, "title": name, "detail": detail, "files": rows})
     return groups, steam, "d3d8.dll" in asked
@@ -284,7 +293,7 @@ def options(port):
             out += ["--steam-appid", str(port["steam_app_id"])]
         if port["menu_escape"]:
             out.append("--touch-menu-escape")
-    if port["external_data"]:
+    if port["game_files"] != "inside":
         out.append("--external-data")
     args = launch_args(port["launch"])
     if args:
@@ -295,14 +304,17 @@ def options(port):
 def checked(port):
     """The settings with every value of the kind the build needs, or a Problem."""
     want = {"folder": str, "exe": str, "title": str, "bits": int, "files": list, "steam": str, "steam_app_id": int,
-            "launch": str, "touch": str, "menu_escape": bool, "external_data": bool}
+            "launch": str, "touch": str, "menu_escape": bool, "game_files": str}
+    if "game_files" not in port and "external_data" in port:   # saved before there was a choice of zip
+        port["game_files"] = "blocks" if port.pop("external_data") else "inside"
     for key, kind in want.items():
         if not isinstance(port.get(key), kind):
             raise Problem(f"The settings have no usable {key}")
     port["title"] = port["title"].strip()
     if not port["title"] or not port["title"].isprintable() or port["title"].startswith("-"):
         raise Problem("Give the game a name")
-    if port["steam"] not in STEAM or port["touch"] not in ("xinput", "dinput", "keyboard") or port["bits"] not in (32, 64):
+    if port["steam"] not in STEAM or port["touch"] not in ("xinput", "dinput", "keyboard") or \
+            port["game_files"] not in GAME_FILES or port["bits"] not in (32, 64):
         raise Problem("The settings have an unknown choice")
     if port["steam"] == "account" and port["steam_app_id"] <= 0:
         raise Problem("Enter the game's Steam App ID to use your Steam account")
@@ -399,18 +411,22 @@ def fingerprint(folder):
     return [count, size, newest]
 
 
-def game_zip(dest, port, folder):
-    """(zip, True if the build must write it). Kept from build to build while the game folder stays the same."""
-    home = dest.parent.parent if dest.parent.name == "work" else dest
-    marks = dest / "zip.json"
-    mark = fingerprint(folder)
+def zips_made(dest):
+    """zip.json: for each kind of zip, the last one made and the fingerprint of the game it holds."""
     try:
-        last = json.loads(marks.read_text())
-        if last["game"] == mark and Path(last["zip"]).is_file():
-            return Path(last["zip"]), False
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    name, n = app_name(port["title"]), 1
+        made = json.loads((dest / "zip.json").read_text())
+        return {"blocks": made} if "zip" in made else made
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def game_zip(dest, port, folder):
+    """(zip, True if the build must write it). Kept from build to build while the game folder and the kind of zip stay the same."""
+    home = dest.parent.parent if dest.parent.name == "work" else dest
+    last = zips_made(dest).get(port["game_files"], {})
+    if last.get("game") == fingerprint(folder) and Path(last["zip"]).is_file():
+        return Path(last["zip"]), False
+    name, n = app_name(port["title"]) + ("-plain" if port["game_files"] == "plain" else ""), 1
     while True:
         path = home / "zips" / (f"{name}-files.zip" if n == 1 else f"{name}-files-{n}.zip")
         if not os.path.lexists(path):
@@ -447,7 +463,7 @@ class Progress:
             threading.Thread(target=self.count, daemon=True).start()
         elif text.startswith("Archived guest code"):
             self.stop.set()
-            say("app", 0.82, "Checking the game files" if self.zipping else "Building the app")
+            say("app", 0.82, {"blocks": "Compressing the game files", "plain": "Writing the game zip"}.get(self.zipping, "Building the app"))
         elif text.startswith("Generated Xcode project"):
             self.stop.set()
             say("app", 0.88, "Building the app")
@@ -516,10 +532,11 @@ def build(dest, target):
     name = app_name(port["title"])
     ipa = zipped = None
     make = False
-    if port["external_data"]:
+    kind = port["game_files"]
+    if kind in ("blocks", "plain"):
         zipped, make = game_zip(dest, port, folder)
         if make:
-            command += ["--game-zip", str(zipped)]
+            command += ["--game-zip", str(zipped)] + (["--plain-zip"] if kind == "plain" else [])
     if target == "mac":
         # its own bundle ID, so its files and saves are apart from other builds
         command += ["--sdk", "maccatalyst", "--bundle-id", f"local.daisy.{name}Mac", "--build"]
@@ -532,7 +549,11 @@ def build(dest, target):
     print(f"Compile jobs: {jobs}, for the memory that is free now", flush=True)
     mark = fingerprint(folder)
     tail = []
-    progress = Progress(out, len(modules), make)
+    progress = Progress(out, len(modules), kind if make else "")
+    record = {"for": target, "started": now(), "transplant": transplant_version(), "settings": port, "modules": modules,
+              "options": (dest / "options.args").read_text().splitlines(), "added": added, "jobs": jobs, "result": "stopped before the end"}
+    note = dest / f"built-{target}.json"      # what this build used. The settings may change after it
+    note.write_text(json.dumps(record, indent=1, ensure_ascii=False))
     child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                              env=env, start_new_session=True)
 
@@ -554,17 +575,202 @@ def build(dest, target):
             tail = (tail + [text])[-200:]
             progress.line(text)
     progress.stop.set()
-    if child.wait():
+    failed = child.wait()
+    record.update(ended=now(), result="failed: " + explain(tail) if failed else "finished")
+    note.write_text(json.dumps(record, indent=1, ensure_ascii=False))
+    if failed:
         raise Problem(explain(tail))
     if make:
-        (dest / "zip.json").write_text(json.dumps({"zip": str(zipped), "game": mark}))
+        (dest / "zip.json").write_text(json.dumps({**zips_made(dest), kind: {"zip": str(zipped), "game": mark}}))
     app = out / "Derived" / "Build" / "Products" / "Release-maccatalyst" / f"{name}.app"
     done = {"for": target, "app": str(app) if target == "mac" else "", "ipa": str(ipa or ""), "zip": str(zipped or ""),
+            "zip_bytes": zipped.stat().st_size if zipped else 0, "game_files": kind,
             "steam": next((t[7:] for t in tail_of(dest / f"{target}.log") if t.startswith("Steam: ")), ""), "added": added}
     if not Path(done["app"] or done["ipa"]).exists():
         raise Problem("The build finished without making the app")
     say("done", 1.0, "Done")
     print("@DONE " + json.dumps(done), flush=True)
+
+
+def now():
+    return time.strftime("%Y-%m-%d %H:%M:%S %z")
+
+
+# ---- exporting -----------------------------------------------------------------------------------------------------
+
+LOG_LIMIT = 8 << 20   # the end of a longer log: that is where it went wrong
+
+
+def answer(*command):
+    try:
+        r = subprocess.run(command, capture_output=True, text=True, timeout=20)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def transplant_version():
+    commit = answer("git", "-C", str(HERE), "log", "-1", "--format=%h %cs")
+    changed = answer("git", "-C", str(HERE), "status", "--porcelain", "--untracked-files=no")
+    return (commit or "unknown") + (" with local changes" if changed else "")
+
+
+def private_words():
+    """(pattern, what stands in its place) for what a log says about this Mac's owner."""
+    out = [(re.escape(str(Path.home())), "~"), (r"/Users/(?!Shared\b)[^/\s\"':]+", "/Users/USER"),
+           (r"\b7656119\d{10}\b", "STEAM-ID"), (r"\[U:1:\d+\]", "[STEAM-ID]"), (r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}", "EMAIL"),
+           (r'("(?:crashReporterKey|bootSessionUUID|sleepWakeUUID)"\s*:\s*")[^"]*', r"\1REMOVED")]
+    names = {getpass.getuser(), socket.gethostname(), socket.gethostname().split(".")[0], answer("scutil", "--get", "ComputerName"), answer("id", "-F")}
+    out += [(rf"(?<![\w-]){re.escape(n)}(?![\w-])", "NAME") for n in sorted(names, key=len, reverse=True) if len(n) > 3]
+    return [(re.compile(p, re.I), to) for p, to in out]
+
+
+def cleaned(text, words):
+    for pattern, to in words:
+        text = pattern.sub(to, text)
+    return text
+
+
+def end_of(path):
+    with open(path, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        f.seek(max(0, size - LOG_LIMIT))
+        text = f.read().decode("utf-8", "replace")
+    return text if size <= LOG_LIMIT else f"(the first {size - LOG_LIMIT} bytes are left out)\n" + text
+
+
+def translated_files(folder, modules):
+    """Name, size and SHA-256 of each file that is translated: which version of the game this is, without any of it."""
+    index = daisy_build.lib_index(str(folder))
+    rows = []
+    for name in modules:
+        path = index.get(os.path.basename(name).lower())
+        if path:
+            with open(path, "rb") as f:
+                rows.append(f"{hashlib.file_digest(f, 'sha256').hexdigest()}  {os.path.getsize(path):>10}  {os.path.relpath(path, folder)}")
+        else:
+            rows.append(f"{'not in the game folder':64}  {'':>10}  {name}")
+    return "\n".join(rows) + "\n"
+
+
+def describe(port):
+    steam = {"none": "No Steam: Transplant's stand-in", "account": f"My Steam account, App ID {port['steam_app_id']}: Transplant's Steam support",
+             "game": "The game's own steam_api.dll"}[port["steam"]]
+    files = {"blocks": "Compressed zip (DAISYZ)", "plain": "Plain zip", "none": "No zip", "inside": "Inside the app"}[port["game_files"]]
+    rows = [("Program", port["exe"]), ("Kind", f"{port['bits']}-bit"), ("Steam", steam), ("Game files", files),
+            ("Launch options", port["launch"] or "none"), ("Touch controls", port["touch"]), ("Menu sends Escape", "yes" if port["menu_escape"] else "no")]
+    return [f"  {k + ':':20}{v}" for k, v in rows]
+
+
+def left_out(dest, port):
+    """Files the scan found that are not translated, and which translated ones ask for them."""
+    try:
+        scan = json.loads((dest / "scan.json").read_text())
+        rows = [f for g in scan["groups"] for f in g["files"]] + scan["steam"]["files"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    on = {f.lower() for f in port["files"]} | {os.path.basename(port["exe"]).lower()} | ({STEAM_API} if port["steam"] == "game" else set())
+    out = []
+    for f in rows:
+        if f["name"].lower() not in on:
+            asked = [a for a in f["asked_by"] if a in on]
+            out.append(f"  {f['name']}" + (f", which {', '.join(asked[:4])} asks for" if asked else ""))
+    return out
+
+
+def game_logs(name):
+    """(name in the zip, path) of what the Mac app wrote while it ran, and a note for each place that could not be read."""
+    found, notes = [], []
+    logs = Path.home() / "Library/Containers" / f"local.daisy.{name}Mac" / "Data/Documents/DAISY Logs"
+    try:
+        found += [(f"game/{p.name}", p) for p in sorted(logs.iterdir()) if p.suffix == ".log" and p.is_file()]
+    except FileNotFoundError:
+        notes.append("The Mac app has not run yet, so it has no log.")
+    except OSError as e:
+        notes.append(f"The Mac app's log could not be read: {e.strerror}. Allow Transplant to read data from other apps if macOS asks.")
+    try:
+        reports = [p for p in (Path.home() / "Library/Logs/DiagnosticReports").glob("*.ips") if re.fullmatch(re.escape(name) + r"-\d{4}-.*\.ips", p.name)]
+        found += [(f"crashes/{p.name}", p) for p in sorted(reports, key=lambda p: p.stat().st_mtime)[-5:]]
+    except OSError as e:
+        notes.append(f"macOS crash reports could not be read: {e.strerror}.")
+    return found, notes
+
+
+def export(dest, out, replace=False):
+    """A zip for someone who helps with a problem. It has no game files, saves or Steam sign-in, and nothing in it is changed on disk."""
+    dest, out = Path(dest).expanduser().resolve(), Path(out).expanduser().resolve()
+    try:
+        port = checked(json.loads((dest / PORT).read_text()))
+    except (OSError, ValueError) as e:
+        raise Problem(f"The port's settings cannot be read: {e}")
+    if out.suffix.lower() != ".zip" or out.is_relative_to(Path(port["folder"]).resolve()):
+        raise Problem("Save the export as a .zip outside the game folder")
+    if os.path.lexists(out) and not replace:
+        raise Problem(f"{out.name} already exists")
+    name, words = app_name(port["title"]), private_words()
+    texts, notes = {}, []
+
+    def add(arc, path):
+        try:
+            texts[arc] = end_of(path)
+        except OSError as e:
+            notes.append(f"{arc} could not be read: {e.strerror}.")
+    for f in ("modules.args", "options.args", PORT, "scan.json"):
+        if (dest / f).is_file():
+            add(f"settings/{f}", dest / f)
+    builds = []
+    for target, words_for in (("mac", "Mac"), ("iphone", "iPhone and iPad")):
+        log, note = dest / f"{target}.log", dest / f"built-{target}.json"
+        if not log.is_file():
+            continue
+        add(f"builds/{target}.log", log)
+        lines = tail_of(log)
+        steam = next((t for t in lines if t.startswith("Steam: ")), "")
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(log.stat().st_mtime))
+        if note.is_file():
+            add(f"builds/{note.name}", note)
+            made = json.loads(note.read_text())
+            builds += [f"{words_for} build, {made['started']}: {made['result']}", f"  {'Transplant:':20}{made['transplant']}", *describe(made["settings"])]
+            if made["settings"] != port:
+                builds.append("  The settings were changed after this build.")
+        else:
+            done = any(t.startswith("Built ") for t in lines)
+            builds += [f"{words_for} build, {when}: {'finished' if done else 'did not finish: ' + explain(lines)}",
+                       "  Made before builds kept a record of their settings, so the settings now may not be the ones it used."]
+        builds += [f"  {steam}", ""] if steam else [""]
+    logs, more = game_logs(name)
+    for arc, path in logs:
+        add(arc, path)
+    notes += more
+    try:
+        folder = game_folder(port["folder"])
+        texts["settings/translated-files.txt"] = translated_files(folder, (dest / "modules.args").read_text().splitlines()) if port["bits"] == 32 else ""
+    except (Problem, OSError) as e:
+        notes.append(f"The game folder could not be read: {e}")
+    if not texts.get("settings/translated-files.txt"):
+        texts.pop("settings/translated-files.txt", None)
+    off = left_out(dest, port) if port["bits"] == 32 else []
+    memory = answer("sysctl", "-n", "hw.memsize")
+    system = [f"  {'Transplant:':20}{transplant_version()}",
+              f"  {'macOS:':20}{answer('sw_vers', '-productVersion')} ({answer('sw_vers', '-buildVersion')})",
+              f"  {'Mac:':20}{answer('sysctl', '-n', 'machdep.cpu.brand_string')}, {int(memory or 0) >> 30} GB",
+              f"  {'Xcode:':20}{answer('xcodebuild', '-version').replace(chr(10), ', ')}"]
+    summary = [port["title"], f"Exported {now()}", "", "Settings now", *describe(port), "", *(builds or ["Not built yet", ""]),
+               "Files that are not translated" if off else "Every file that was found is translated", *off, "", "This Mac", *system, "",
+               *(["Not included", *(f"  {n}" for n in notes), ""] if notes else []),
+               "An iPhone or iPad keeps its own log. In the Files app it is under On My iPhone, the game, DAISY Logs.",
+               "There are no game files, saves or Steam sign-in in this zip. Your name, home folder, email and Steam IDs were taken out where",
+               "they were recognized. Read it before you share it."]
+    texts = {"SUMMARY.txt": "\n".join(summary) + "\n", **texts}
+    out.parent.mkdir(parents=True, exist_ok=True)
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as z:
+        for arc, text in texts.items():
+            z.writestr(f"{name}-report/{arc}", cleaned(text, words))
+    part = out.with_name(out.name + ".part")
+    part.write_bytes(data.getvalue())
+    os.replace(part, out)
+    return out
 
 
 def tail_of(path):
@@ -582,6 +788,10 @@ def main():
     s = sub.add_parser("build")
     s.add_argument("port")
     s.add_argument("--for", dest="target", choices=["mac", "iphone"], required=True)
+    s = sub.add_parser("export")
+    s.add_argument("port")
+    s.add_argument("zip")
+    s.add_argument("--replace", action="store_true", help="write over an earlier export")
     args = p.parse_args()
     if args.cmd == "scan":
         found = scan(args.folder, args.exe)
@@ -589,6 +799,8 @@ def main():
         print(json.dumps(found, ensure_ascii=False))
     elif args.cmd == "save":
         print(save(args.port, json.load(sys.stdin)))
+    elif args.cmd == "export":
+        print(export(args.port, args.zip, args.replace))
     else:
         build(args.port, args.target)
 
