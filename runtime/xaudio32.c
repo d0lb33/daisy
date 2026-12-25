@@ -1,10 +1,10 @@
 /* XAudio2 (2.0-2.7 through CoCreateInstance, 2.8 and 2.9 through XAudio2Create) and X3DAudio for 32-bit programs, on
- * Core Audio: a software mixer like the 64-bit one (w64/game.m). Source voices play PCM (8, 16, 24, 32-bit or float)
+ * Core Audio: a software mixer like the 64-bit one (w64/game.m). Source voices play PCM (8, 16, 24, 32-bit or float) and ADPCM
  * at any rate and frequency ratio, with volume, channel volumes and output matrices, into submix voices (by stage)
  * and the mastering voice, which Core Audio plays as 48 kHz stereo float. The program's voice and engine callbacks
  * run on the mixer thread, which has a Windows thread block of its own, as they do on Windows.
  * Filters are accepted and not applied. Of reverb and echo only the dry part of their mix is heard, so a voice that
- * other voices send to for the wet part alone is silent, and does not play them twice; ADPCM and xWMA voices play silence and say so.
+ * other voices send to for the wet part alone is silent, and does not play them twice; xWMA voices play silence and say so.
  */
 #include "pe2.h"
 #include <AudioToolbox/AudioToolbox.h>
@@ -31,6 +31,7 @@ typedef struct xa {
 struct voice {
     uint32_t obj; int kind, dead; xa *x; uint32_t ch, rate, stage, flags, tag, bits, al, cb; float ratio, vol, chv[16];
     int play, nd; voice *dst[8]; float *mat[8]; xbuf q[64]; int qn; double pos; uint64_t played; float mix[QN * 8]; int warned;
+    uint32_t spb; int16_t *dec; int64_t decat[2];        /* ADPCM: frames in a block, two decoded blocks, and which they are */
     uint32_t out; int nfx; effect fx[4];                 /* out: channels after the effects */
 };
 
@@ -85,7 +86,37 @@ static void gcall(xa *x, uint32_t obj, int slot, uint32_t a1, uint32_t a2, int n
     pthread_mutex_unlock(&x->m); pe2_callback(fn, args, (uint32_t)n); pthread_mutex_lock(&x->m);
 }
 
+/* ADPCM (Microsoft's): a block has two samples as they are and then 4 bits for each, against a guess from the last two */
+static uint32_t frames(const voice *v, uint32_t bytes) {
+    if (!v->al) return 0; if (v->tag != 2) return bytes / v->al;
+    uint32_t rest = bytes % v->al, head = 7 * v->ch;
+    uint32_t n = rest >= head ? (rest - head) * 2 / v->ch + 2 : 0;
+    return bytes / v->al * v->spb + (n < v->spb ? n : v->spb);
+}
+static const int16_t *block(voice *v, const xbuf *b, uint32_t k) {
+    static const int one[7] = {256, 512, 0, 192, 240, 460, 392}, two[7] = {0, -256, 0, 64, 0, -208, -232};
+    static const int step[16] = {230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230};
+    uint32_t ch = v->ch, size = v->spb * ch; if (!v->dec && !(v->dec = malloc(2 * size * sizeof *v->dec))) return 0;
+    int16_t *o = v->dec + (k & 1) * size; if (v->decat[k & 1] == k) return o;
+    const uint8_t *p = b->d + (size_t)k * v->al, *q = p + 7 * ch; uint32_t have = b->len - k * v->al; if (have > v->al) have = v->al;
+    int c1[2], c2[2], d[2]; memset(o, 0, size * sizeof *o); v->decat[k & 1] = k;
+    for (uint32_t c = 0; c < ch; c++) {
+        int16_t w[3]; for (int j = 0; j < 3; j++) memcpy(&w[j], p + ch + 2 * (j * ch + c), 2);
+        c1[c] = one[p[c] % 7]; c2[c] = two[p[c] % 7]; d[c] = w[0]; o[ch + c] = w[1]; o[c] = w[2];
+    }
+    for (uint32_t i = 2 * ch; i < size && 7 * ch + (i - 2 * ch) / 2 < have; i++) {
+        uint32_t j = i - 2 * ch, c = i % ch; int n = j & 1 ? q[j / 2] & 15 : q[j / 2] >> 4;
+        int s = ((o[i - ch] * c1[c] + o[i - 2 * ch] * c2[c]) >> 8) + (n > 7 ? n - 16 : n) * d[c];
+        o[i] = (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s); d[c] = d[c] * step[n] >> 8; if (d[c] < 16) d[c] = 16;
+    }
+    return o;
+}
 static void fetch(voice *v, const xbuf *b, uint32_t i, float *o) {
+    if (v->tag == 2) {
+        const int16_t *s = block(v, b, i / v->spb);
+        for (uint32_t c = 0; c < v->ch; c++) o[c] = s ? s[i % v->spb * v->ch + c] / 32768.f : 0;
+        return;
+    }
     const uint8_t *p = b->d + (size_t)i * v->al;
     for (uint32_t c = 0; c < v->ch && c < 8; c++) switch (v->tag == 3 ? 33 : v->bits) {
         case 33: memcpy(&o[c], p + 4 * c, 4); break;
@@ -127,17 +158,17 @@ static void vsend(voice *v, float *in) {
 }
 static void srcmix(xa *x, voice *v) {
     if (!v->play) return;
-    gcall(x, v->cb, 0, QN * v->al, 0, 2);                                  /* OnVoiceProcessingPassStart */
+    gcall(x, v->cb, 0, v->tag == 2 ? (QN + v->spb - 1) / v->spb * v->al : QN * v->al, 0, 2);                                  /* OnVoiceProcessingPassStart */
     float out[QN * 8]; memset(out, 0, sizeof out); double step = (double)v->rate * v->ratio / RATE; int i = 0, any = 0;
-    if (v->tag != 1 && v->tag != 3 && !v->warned) { v->warned = 1; fprintf(stderr, "xaudio2: a voice in format %u plays silence (not supported yet)\n", v->tag); }
+    int known = v->tag >= 1 && v->tag <= 3; if (!known && !v->warned) { v->warned = 1; fprintf(stderr, "xaudio2: a voice in format %u plays silence (not supported yet)\n", v->tag); }
     while (i < QN && !v->dead && v->play && v->qn) {
         xbuf *b = &v->q[0];
-        if (!b->started) { b->started = 1; v->pos = b->pb; gcall(x, v->cb, 3, b->ctx, 0, 2); if (v->dead || !v->qn) break; b = &v->q[0]; }
-        uint32_t tot = v->al ? b->len / v->al : 0, end = b->pl ? b->pb + b->pl : tot; if (end > tot) end = tot;
+        if (!b->started) { b->started = 1; v->pos = b->pb; v->decat[0] = v->decat[1] = -1; gcall(x, v->cb, 3, b->ctx, 0, 2); if (v->dead || !v->qn) break; b = &v->q[0]; }
+        uint32_t tot = frames(v, b->len), end = b->pl ? b->pb + b->pl : tot; if (end > tot) end = tot;
         int loop = b->lc > 0; uint32_t le = b->ll ? b->lb + b->ll : end; if (le > tot) le = tot; uint32_t lim = loop ? le : end;
         while (i < QN && v->pos < lim) {
             float a[8] = {0}, z[8] = {0}; uint32_t k = (uint32_t)v->pos; float f = (float)(v->pos - k);
-            if (v->tag == 1 || v->tag == 3) { fetch(v, b, k, a); if (f > 0 && k + 1 < lim) fetch(v, b, k + 1, z); else memcpy(z, a, sizeof a); }
+            if (known) { fetch(v, b, k, a); if (f > 0 && k + 1 < lim) fetch(v, b, k + 1, z); else memcpy(z, a, sizeof a); }
             for (uint32_t c = 0; c < v->ch && c < 8; c++) out[i * v->ch + c] = a[c] + (z[c] - a[c]) * f;
             i++; any = 1; v->pos += step; v->played++;
         }
@@ -261,6 +292,8 @@ static uint64_t x_src(uint32_t *a) {
     uint32_t tag = f[0]; if (tag == 0xfffe) { uint32_t g; memcpy(&g, w + 24, 4); tag = g & 0xffff; }
     pthread_mutex_lock(&x->m); voice *v = newv(x, 0, f[1], rate);
     if (!v) { pthread_mutex_unlock(&x->m); return E_INVALIDARG; }
+    if (tag == 2 && (v->ch > 2 || f[6] <= 7 * v->ch)) tag = 0;            /* not one that Windows makes */
+    v->spb = tag == 2 ? (f[6] - 7 * v->ch) * 2 / v->ch + 2 : 0; v->decat[0] = v->decat[1] = -1;
     v->tag = tag; v->al = f[6]; v->bits = f[7]; v->flags = a[3]; v->cb = a[5]; setchain(v, a[7]); setdst(v, a[6]);
     v->obj = wrap(x->ver <= 3 ? vt_s23 : x->v27 ? vt_s27 : vt_s28, v); pthread_mutex_unlock(&x->m);
     *(uint32_t *)P(a[1]) = v->obj; return 0;
@@ -356,7 +389,7 @@ static uint64_t v_destroy(uint32_t *a) {
     for (int i = 0; i < x->nv; i++) if (x->v[i] == v) { x->v[i] = x->v[--x->nv]; break; }
     for (int i = 0; i < x->nv; i++) { voice *w = x->v[i]; for (int k = 0; k < w->nd; k++) if (w->dst[k] == v) { free(w->mat[k]); w->nd--; w->dst[k] = w->dst[w->nd]; w->mat[k] = w->mat[w->nd]; k--; } }
     if (x->master == v) x->master = 0;
-    for (int i = 0; i < v->nd; i++) free(v->mat[i]); v->nd = 0; v->qn = 0;
+    for (int i = 0; i < v->nd; i++) free(v->mat[i]); v->nd = 0; v->qn = 0; free(v->dec); v->dec = 0;
     pthread_mutex_unlock(&x->m);   /* the record stays allocated: a mixer pass may still hold it */
     return 0;
 }
