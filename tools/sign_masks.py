@@ -14,6 +14,7 @@ import os, re, subprocess, sys
 NEGATION = re.compile(rb'[\x00-\xff][\xf8-\xfb](?:[\xa0\xf8][\x2e\x6e]|\xe0\x6e)')
 WIDTH = {'2s': 32, '4s': 32, '2d': 64, '4h': 16, '8h': 16}
 FRACTION = {16: 10, 32: 23, 64: 52}
+MIXED = 'mixed'
 FNEG = re.compile(r'\s*fneg\.(2s|4s|2d|4h|8h)\s+v(\d+), v(\d+)\s*(?:;.*)?$')
 CONST = re.compile(r'\s*(movi|mvni)(?:\.(\w+))?\s+[vd](\d+), #(-?\w+)(?:, (lsl|msl) #(\d+))?')
 DEST = re.compile(r'\s*(?!st|cmp|fcmp|b\b|cb|tb)[a-z][\w.]*\s+(.*)')
@@ -31,7 +32,8 @@ def constant(line):
     v = v << n | ((1 << n) - 1 if kind == 'msl' else 0)
     if op == 'mvni': v = ~v
     v &= (1 << lane) - 1
-    return sum(v << k for k in range(0, 128, lane))
+    # a constant for half a register clears the other half
+    return sum(v << k for k in range(0, 64 if arr in (None, '2s', '8b', '4h') else 128, lane))
 
 
 def writes(line, reg):
@@ -43,16 +45,22 @@ def writes(line, reg):
     return any(re.match(r'\{?\s*[vqdshb]%s(?![\w])' % reg, o) for o in (ops if pair else ops[:1]))
 
 
-def nan_sign(bits, width):
-    """The sign bit of the constant's NaN lanes, or None if no lane is one."""
+def nan_sign(bits, width, size=128):
+    """The sign bit of the constant's NaN lanes, None if no lane is one, or MIXED if the lanes are not alike."""
     f = FRACTION[width]; signs = set()
-    for k in range(0, 128, width):
+    for k in range(0, size, width):
         v = bits >> k & (1 << width) - 1
         if v >> f & (1 << width - 1 - f) - 1 == (1 << width - 1 - f) - 1 and v & (1 << f) - 1: signs.add(v >> width - 1)
         else: signs.add(None)
-    if signs == {None}: return None
-    if len(signs) > 1: raise ValueError('a constant with unlike lanes')
-    return signs.pop()
+    return signs.pop() if len(signs) == 1 else MIXED
+
+
+def negated(bits, width, size, reg, name):
+    """Instructions that load the constant with every lane's sign changed, from beside them. They need no other register."""
+    bits = (bits ^ sum(1 << k + width - 1 for k in range(0, size, width))) & (1 << size) - 1
+    words = ', '.join(f'0x{bits >> k & 0xffffffffffffffff:x}' for k in range(0, size, 64))
+    return [f'\tb\t{name}_end', f'\t.p2align\t{4 if size == 128 else 3}', f'{name}:', f'\t.quad\t{words}', f'{name}_end:',
+            f"\tldr\t{'q' if size == 128 else 'd'}{reg}, {name}"]
 
 
 def reaching(lines, at, reg):
@@ -90,12 +98,17 @@ def fix(asm):
     for i, l in enumerate(lines):
         m = FNEG.match(l)
         if not m: continue
-        arr, d, s = m.groups(); w = WIDTH[arr]
+        arr, d, s = m.groups(); w = WIDTH[arr]; size = 128 if arr in ('4s', '2d', '8h') else 64
         held = reaching(lines, i, s)
-        signs = {nan_sign(c, w) if c is not None else None for c in held}
+        signs = {nan_sign(c, w, size) if c is not None else None for c in held}
         if signs == {None}: continue
         if len(signs) > 1: raise ValueError(f'line {i + 1}: {l.strip()} negates a NaN constant on one way there only')
-        whole = '16b' if arr in ('4s', '2d', '8h') else '8b'
+        if signs == {MIXED}:
+            if len(held) > 1: raise ValueError(f'line {i + 1}: {l.strip()} negates different constants with unlike lanes')
+            out[i] = '\n'.join(negated(held.pop(), w, size, d, f'Lsign_mask_{i}'))
+            count += 1
+            continue
+        whole = '16b' if size == 128 else '8b'
         clear = [f'\tshl.{arr}\tv{d}, v{{}}, #1', f'\tushr.{arr}\tv{d}, v{d}, #1']
         if signs == {1}: out[i] = '\n'.join(clear).format(s)
         else: out[i] = '\n'.join([f'\tmvn.{whole}\tv{d}, v{s}', *clear, f'\tmvn.{whole}\tv{d}, v{d}']).format(d)
