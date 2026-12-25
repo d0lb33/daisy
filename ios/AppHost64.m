@@ -22,6 +22,7 @@
 #include <string.h>
 #include "w64/w64.h"
 #import "seed_data.h"
+#import "LaunchOptions.h"
 #import "Launcher.h"
 
 extern const w64_mod *const app_mods[];
@@ -34,6 +35,7 @@ extern int w64_ios_wants_lock(void);
 __attribute__((weak)) const char *daisy64_ios_app_name = NULL;
 __attribute__((weak)) const char *daisy64_ios_sub = NULL;
 __attribute__((weak)) const char *daisy64_ios_args = NULL;
+const char *daisy_built_options(void) { return daisy64_ios_args ?: ""; }
 __attribute__((weak)) int w64_offline = 0;
 
 static UIView *g_host_view = nil;
@@ -148,7 +150,6 @@ static void *guest64ThreadMain(void *arg) {
 #endif
         setenv("W64_ROOT", dataDir.fileSystemRepresentation, 1);
         if (daisy64_ios_sub && daisy64_ios_sub[0]) setenv("W64_SUB", daisy64_ios_sub, 0);
-        if (daisy64_ios_args && daisy64_ios_args[0]) setenv("W64_ARGS", daisy64_ios_args, 0);
 
         char *av[64];
         int ac = 0;
@@ -157,7 +158,7 @@ static void *guest64ThreadMain(void *arg) {
         char *copy = (extra && *extra) ? strdup(extra) : NULL;
         if (copy) {
             for (char *t = strtok(copy, ","); t && ac < 63; t = strtok(NULL, ",")) av[ac++] = t;
-        }
+        } else ac += daisy_start_options(av + ac, 63 - ac);
         av[ac] = NULL;
 
         int last = 0;

@@ -20,3 +20,5 @@ typedef struct { double x, y; } Point;
 int daisy_tap(void *window, Point p, int right) { (void)window; (void)p; right_taps += right; return ++passed_taps; }
 int daisy_second(int on) { if (!on) { seconds--; return 0; } seconds += game_finger; return game_finger; }
 int daisy_scroll(void *window, Point p, double by) { (void)window; (void)p; scrolled += by; return 1; }
+const char *built_options;                      /* what the app was built with (ios/LaunchOptions.h) */
+const char *daisy_built_options(void) { return built_options; }

@@ -37,9 +37,9 @@ sim() { xcrun simctl "$1" "$where" "${@:2}"; }
 if [ "$sdk" = maccatalyst ]; then data="$HOME/Library/Containers/$id/Data"
 else sim install "$app"; data=$(sim get_app_container "$id" data); trap 'sim uninstall "$id" || true; [ -n "${KEEP:-}" ] || rm -r "$d"' EXIT; fi
 log="$data/Documents/DAISY Logs/Current.log"
-start() { pid=
-    if [ "$sdk" = maccatalyst ]; then PE2_PLAY=1 "$app/Contents/MacOS/LauncherTest" >/dev/null 2>&1 & pid=$!
-    else SIMCTL_CHILD_PE2_PLAY=1 sim launch "$id" >/dev/null; fi; }
+start() { pid=    # with what an app gets in place of a saved setting
+    if [ "$sdk" = maccatalyst ]; then PE2_PLAY=1 "$app/Contents/MacOS/LauncherTest" "$@" >/dev/null 2>&1 & pid=$!
+    else SIMCTL_CHILD_PE2_PLAY=1 sim launch "$id" "$@" >/dev/null; fi; }
 stop() { if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; else sim terminate "$id" 2>/dev/null || true; fi; }
 play() {    # mode, what the log says at the end
     rm -f "$log"; find "$data" \( -name result.txt -o -name mode.txt \) -delete 2>/dev/null || true
@@ -58,4 +58,10 @@ for i in $(seq "${RUNS:-3}"); do for one in "" 1; do       # 1: in the game's me
     grep -qF 'cannot start "gone.exe"' "$log"
     play thread "exited (code 123"; play none "closed without starting the game (code 5)"
 done; done
+# the options written in the launcher's settings replace those of the build, after the ones the launcher gives
+rm -f "$log"; find "$data" -name mode.txt -delete 2>/dev/null || true
+start -DaisyLaunchOptions '+map "a, b"  -x'
+for _ in $(seq 150); do grep -q "exited (code" "$log" 2>/dev/null && break; sleep .1; done; stop
+grep -qF 'child: command line: "bin\child.exe" -one "two words" 3 +map "a, b" -x' "$log" && grep -qF 'DAISY launch options, changed in the app: +map "a, b" -x' "$log" ||
+    { echo "FAILED: its own launch options"; cut -c1-200 "$log"; exit 1; }
 echo "launcher: passed on $where"

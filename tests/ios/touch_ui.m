@@ -338,8 +338,51 @@ static void checkPad(DaisyTouchPad *hud) {
     assert(![NSUserDefaults.standardUserDefaults objectForKey:@"DaisyPadLayout"]);
 }
 
+extern const char *built_options;
+// The launch options in the sheet over the launcher: kept as typed, given to the program one by one, and put back.
+static void launchOptions(void) {
+    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+    [prefs removeObjectForKey:daisyOptionsKey];
+    DaisyTouchPad *pad = [[DaisyTouchPad alloc] initWithFrame:CGRectMake(0,0,951,669)];
+    pad.hidden = YES;
+    NSUInteger without = [pad settings].groups.count;             // no program: nothing to set
+    built_options = "-noip,,+name,two words";
+    DaisySettings *list = [pad settings];
+    assert(list.groups.count == without+1 && [list.groups[0][0] isEqual:@"Launch Options"]);
+    list.view.frame = CGRectMake(0,0,480,1100);
+    [list.view layoutIfNeeded];
+    UITextField *field = [pad valueForKey:@"_options"];
+    CGRect at = [field convertRect:field.bounds toView:list.tableView];
+    assert(at.size.height >= 44 && at.size.width > 300 && CGRectGetMaxX(at) < 480);
+    assert([field.text isEqual:@"-noip +name \"two words\""] && !list.reset.userInteractionEnabled);
+    field.text = @"  -novid  +map \"a, b\"  \"\" C:\\x\\y -q\"1 2\"3 ";
+    [pad optionsChanged];
+    assert(list.reset.userInteractionEnabled && [daisy_own_options() isEqual:field.text]);
+    char *av[8];
+    const char *want[] = {"-novid", "+map", "a, b", "C:\\x\\y", "-q1 23"};
+    assert(daisy_start_options(av, 8) == 5);
+    for (int i=0; i<5; i++) assert(!strcmp(av[i], want[i]));
+    assert(daisy_start_options(av, 2) == 2);
+    list.restore();
+    assert(!daisy_own_options() && [field.text isEqual:@"-noip +name \"two words\""] && !list.reset.userInteractionEnabled);
+    assert(daisy_start_options(av, 8) == 3 && !strcmp(av[2], "two words"));
+    field.text = @"";                                             // none at all is a choice too
+    [pad optionsChanged];
+    assert(daisy_own_options() && daisy_start_options(av, 8) == 0);
+    field.text = @"-noip  +name \"two words\"";                   // the same as the build: a later build's are used
+    [pad optionsChanged];
+    assert(!daisy_own_options());
+    field.text = [@"" stringByPaddingToLength:daisyOptionsLongest-1 withString:@"a" startingAtIndex:0];
+    assert([pad textField:field shouldChangeCharactersInRange:NSMakeRange(0,0) replacementString:@"b"]);
+    assert(![pad textField:field shouldChangeCharactersInRange:NSMakeRange(0,0) replacementString:@"bc"]);
+    pad.hidden = NO;
+    assert([pad settings].groups.count == without && ![[pad settings].groups[0][0] isEqual:@"Launch Options"]);
+    built_options = NULL;
+}
+
 int main(void) {
     @autoreleasepool {
+        launchOptions();
         for (NSString *key in NSUserDefaults.standardUserDefaults.dictionaryRepresentation)      // what an earlier run left
             if ([key hasPrefix:@"DaisyPad"] || [key hasPrefix:@"DaisyRest"] || [key hasPrefix:@"DaisyPerf"] || [key hasPrefix:@"DaisyMetal"] || [key hasPrefix:@"DaisyFrame"])
                 [NSUserDefaults.standardUserDefaults removeObjectForKey:key];

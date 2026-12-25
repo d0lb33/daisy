@@ -347,6 +347,12 @@ tools/perf_report.py Current.log --symbols MyGame-Unsigned.ipa.symbols
 
 A new renderer joins by taking its drawables from `daisy_next_drawable`, showing them with `daisy_show` and calling `daisy_gpu_ran` and `daisy_frame_shown` (`ios/PerfMonitor.h`). `tests/ios/test_perf.py` runs the monitor and the report on a program whose slow frames have known causes.
 
+### Launch options
+
+The gear on the launch screen has the program's launch options in one line. It starts with those of the build (`--args`). A change is kept on the device and used the next time you press Play, in PE32 and PE32+ apps. Spaces separate options, and quotes keep one with spaces together. **Reset** goes back to the build's own. A game that starts through a launcher gets them after the launcher's. The log says which were used: `DAISY launch options, changed in the app: -novid`. An app that was updated keeps the changed line until Reset. During play the settings sheet does not show it, because a program reads its options once.
+
+The Steam choice, the translated files and the shaders are part of the build and need a new one. The code is in `ios/LaunchOptions.h` and `ios/TouchController.m`.
+
 ### Asset mods
 
 New projects include **Settings → Manage Mods** for PE32 and PE32+. If the Files picker is unavailable, [put a mod ZIP in the game’s Documents/Mods folder](IOS-MODS.md#import-without-a-files-picker) and tap its name in Manage Mods. See [package layouts, launch recovery and compatibility](IOS-MODS.md). Regenerate older projects once to include the runtime and settings. The game ZIP stays separate.

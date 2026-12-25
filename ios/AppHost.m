@@ -20,6 +20,7 @@
 #include "../runtime/Background.h"
 #import "daisy_ios.h"
 #import "seed_data.h"
+#import "LaunchOptions.h"
 #import "Launcher.h"
 #import "GuestHost.h"
 #include <dlfcn.h>
@@ -30,6 +31,7 @@
 extern void pe2_set_cwd_win(const char *path);
 extern void pe2_set_cmdline(const char *exe_win, int argc, char **argv);
 __attribute__((weak)) const char *pe2_ios_args = NULL;     /* ios_manifest.c has the build's own */
+const char *daisy_built_options(void) { return pe2_ios_args ?: ""; }
 extern const char *pe2_module_rel(const char *name);
 
 NSString *const DaisyIOSStatusNotification = @"DaisyIOSStatusNotification";
@@ -261,9 +263,9 @@ static void *guestThreadMain(void *arg) {
 
         char exeWin[512];
         snprintf(exeWin, sizeof exeWin, "%s\\%s", pe2_gamedir_win, pe2_module_rel(pe2_program_exe));
-        const char *options = getenv("PE2_ARGS") ?: pe2_ios_args;
-        char *copy = options ? strdup(options) : NULL, *rest = copy, *av[64];
-        int ac = 0;
+        const char *test = getenv("PE2_ARGS");
+        char *rest = test ? strdup(test) : NULL, *av[64];
+        int ac = test ? 0 : daisy_start_options(av, 64);
         for (char *t; ac < 64 && (t = strsep(&rest, ",")); ) if (*t) av[ac++] = t;
         pe2_set_cmdline(exeWin, ac, av);
         if (next.exe) {                                 // as the launcher started it, and again after a relaunch
@@ -273,7 +275,6 @@ static void *guestThreadMain(void *arg) {
             pe2_set_launcher_pid(next.launcher_pid);
             next.launcher_pid = 0;
         }
-        free(copy);
 
 #ifndef DAISY_GUEST_STEAM_API
         if (pe2_ios_steam_appid) pe2_ios_steam_begin();

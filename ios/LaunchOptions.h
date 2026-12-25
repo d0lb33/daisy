@@ -1,0 +1,55 @@
+#pragma once
+// The options a program starts with: those of the build, or the line the player wrote in the launcher's settings.
+#import <Foundation/Foundation.h>
+
+static NSString *const daisyOptionsKey = @"DaisyLaunchOptions";
+enum { daisyOptionsLongest = 1000 };      // in characters; the 64-bit runtime keeps the whole command line in 4 KB
+
+const char *daisy_built_options(void);    // separated by commas (build_ios.py --args); NULL where there is no program
+
+// Spaces separate options and quotes keep one together, as in a Windows shortcut. Everything else stays, a backslash too.
+static inline NSArray<NSString *> *daisy_split_options(NSString *line) {
+    NSMutableArray *all = [NSMutableArray array];
+    NSMutableString *one = nil;
+    BOOL quoted = NO;
+    for (NSUInteger i = 0; i < line.length; i++) {
+        unichar c = [line characterAtIndex:i];
+        if (!quoted && [NSCharacterSet.whitespaceAndNewlineCharacterSet characterIsMember:c]) {
+            if (one.length) [all addObject:one];
+            one = nil;
+            continue;
+        }
+        if (!one) one = [NSMutableString string];
+        if (c == '"') quoted = !quoted; else [one appendString:[line substringWithRange:NSMakeRange(i, 1)]];
+    }
+    if (one.length) [all addObject:one];
+    return all;
+}
+static inline NSArray<NSString *> *daisy_built_list(void) {
+    const char *built = daisy_built_options();
+    NSMutableArray *all = [NSMutableArray array];
+    for (NSString *one in [(built ? @(built) : nil) ?: @"" componentsSeparatedByString:@","]) if (one.length) [all addObject:one];
+    return all;
+}
+static inline NSString *daisy_options_line(NSArray<NSString *> *all) {
+    NSMutableArray *words = [NSMutableArray array];
+    for (NSString *one in all) [words addObject:[one containsString:@" "] ? [NSString stringWithFormat:@"\"%@\"", one] : one];
+    return [words componentsJoinedByString:@" "];
+}
+// The player's line, or nil while the build's options are used.
+static inline NSString *daisy_own_options(void) { return [NSUserDefaults.standardUserDefaults stringForKey:daisyOptionsKey]; }
+// A line that says the same as the build is not kept, so the options of a later build are used.
+static inline void daisy_keep_options(NSString *line) {
+    if (!line || [daisy_split_options(line) isEqual:daisy_built_list()]) [NSUserDefaults.standardUserDefaults removeObjectForKey:daisyOptionsKey];
+    else [NSUserDefaults.standardUserDefaults setObject:line forKey:daisyOptionsKey];
+}
+// Fills av with at most max options for a program that starts now, and says in the log which. They stay in memory.
+static inline int daisy_start_options(char **av, int max) {
+    NSString *own = daisy_own_options();
+    if (own.length > daisyOptionsLongest) own = [own substringToIndex:daisyOptionsLongest];
+    NSArray<NSString *> *all = own ? daisy_split_options(own) : daisy_built_list();
+    int n = 0;
+    for (NSString *one in all) if (n < max && one.UTF8String) av[n++] = strdup(one.UTF8String);
+    if (own || n) fprintf(stderr, "DAISY launch options%s: %s\n", own ? ", changed in the app" : "", n ? daisy_options_line(all).UTF8String : "none");
+    return n;
+}

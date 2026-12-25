@@ -2,6 +2,7 @@
 #import <UIKit/UIKit.h>
 #import <os/lock.h>
 #include <stdatomic.h>
+#import "LaunchOptions.h"
 #import "TouchController.h"
 #import "TouchState.h"
 #import "PerfMonitor.h"
@@ -397,6 +398,9 @@ static const int rateChoices[] = {0, 30, 40, 60};
 __attribute__((weak)) int pe2_clock_rest(int on) { (void)on; return 0; }
 __attribute__((weak)) int pe2_spin_rest(int on) { (void)on; return 0; }
 
+// The app has a program, with the options of its build (AppHost.m, AppHost64.m).
+__attribute__((weak)) const char *daisy_built_options(void) { return NULL; }
+
 // The numbers behind the frame rate, for any renderer, with the latest frames as a graph. It takes no touches.
 @interface DaisyStats : UIView
 - (void)show:(const daisy_perf_stats *)stats;
@@ -669,8 +673,8 @@ static const int modifierKeys[] = {0x11, 0x10, 0x12};
 #endif
 @interface DaisySettings : UITableViewController
 @property NSArray<NSArray *> *groups;
-@property UITableViewCell *share, *mods, *layout;
-@property(copy) void (^edit)(void);
+@property UITableViewCell *share, *mods, *layout, *reset;
+@property(copy) void (^edit)(void), (^restore)(void);
 @end
 @implementation DaisySettings
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return self.groups.count; }
@@ -681,6 +685,7 @@ static const int modifierKeys[] = {0x11, 0x10, 0x12};
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
     if (self.layout && [table cellForRowAtIndexPath:path] == self.layout) self.edit();
+    if (self.reset && [table cellForRowAtIndexPath:path] == self.reset) self.restore();
 #ifdef DAISY_MODS
     if ([table cellForRowAtIndexPath:path] == self.mods && daisy_mod_root())
         [self.navigationController pushViewController:daisy_mod_controller(daisy_mod_root()) animated:YES];
@@ -708,7 +713,7 @@ static int piece_of(PadPart part) { return part <= Cross ? part : part <= YKey ?
 typedef struct { CGFloat x, y, size; BOOL moved, hidden; } Place;
 static const CGFloat smallest = .6, largest = 1.6;
 
-@interface DaisyTouchPad : UIView <UIAdaptivePresentationControllerDelegate>
+@interface DaisyTouchPad : UIView <UIAdaptivePresentationControllerDelegate, UITextFieldDelegate>
 @end
 
 @implementation DaisyTouchPad {
@@ -721,6 +726,8 @@ static const CGFloat smallest = .6, largest = 1.6;
     double _touchedTime;
     BOOL _offered;                   // the keyboard opened by itself, for a text field
     UILabel *_status, *_percent, *_fps;
+    UITextField *_options;           // the launch options, in the sheet over the launcher
+    __weak UITableViewCell *_reset;
     DaisyStats *_details;
     UISwitch *_float, *_debug, *_counter, *_haptics, *_rest, *_spin, *_stats, *_metal;
     UISlider *_opacity;
@@ -833,10 +840,71 @@ static const CGFloat smallest = .6, largest = 1.6;
     return cell;
 }
 
+// Only the launcher shows these: a program reads its options once, when it starts.
+- (NSArray *)optionsFor:(DaisySettings *)list {
+    _options = [UITextField new];
+    _options.accessibilityLabel = @"Launch options";
+    _options.placeholder = @"None";
+    _options.text = daisy_own_options() ?: daisy_options_line(daisy_built_list());
+    _options.font = [UIFontMetrics.defaultMetrics scaledFontForFont:[UIFont monospacedSystemFontOfSize:15 weight:UIFontWeightRegular]];
+    _options.adjustsFontForContentSizeCategory = YES;
+    _options.clearButtonMode = UITextFieldViewModeWhileEditing;
+    _options.returnKeyType = UIReturnKeyDone;
+    _options.autocapitalizationType = UITextAutocapitalizationTypeNone;       // the game gets what was typed
+    _options.autocorrectionType = UITextAutocorrectionTypeNo;
+    _options.spellCheckingType = UITextSpellCheckingTypeNo;
+    _options.smartQuotesType = UITextSmartQuotesTypeNo;
+    _options.smartDashesType = UITextSmartDashesTypeNo;
+    _options.smartInsertDeleteType = UITextSmartInsertDeleteTypeNo;
+    _options.inlinePredictionType = UITextInlinePredictionTypeNo;
+    _options.delegate = self;
+    [_options addTarget:self action:@selector(optionsChanged) forControlEvents:UIControlEventEditingChanged];
+    _options.translatesAutoresizingMaskIntoConstraints = NO;
+    UITableViewCell *line = [UITableViewCell new];
+    line.selectionStyle = UITableViewCellSelectionStyleNone;
+    [line.contentView addSubview:_options];
+    UILayoutGuide *edge = line.contentView.layoutMarginsGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [_options.leadingAnchor constraintEqualToAnchor:edge.leadingAnchor], [_options.trailingAnchor constraintEqualToAnchor:edge.trailingAnchor],
+        [_options.topAnchor constraintEqualToAnchor:line.contentView.topAnchor], [_options.bottomAnchor constraintEqualToAnchor:line.contentView.bottomAnchor],
+        [_options.heightAnchor constraintGreaterThanOrEqualToConstant:44]]];
+    list.reset = _reset = [self row:@"Reset" with:nil];
+    list.reset.accessibilityTraits = UIAccessibilityTraitButton;
+    __weak typeof(self) weak = self;
+    list.restore = ^{ [weak resetOptions]; };
+    [self showReset];
+    NSString *built = daisy_options_line(daisy_built_list());
+    return @[@"Launch Options", @[line, list.reset], [NSString stringWithFormat:
+        @"Used the next time you press Play. Put quotes around an option with spaces. %@", built.length ?
+        [@"Reset goes back to the build’s own: " stringByAppendingString:built] : @"The build has none of its own."]];
+}
+- (void)showReset {
+    UITableViewCell *cell = _reset;
+    BOOL own = daisy_own_options() != nil;
+    UIListContentConfiguration *text = (UIListContentConfiguration *)cell.contentConfiguration;
+    text.textProperties.color = own ? UIColor.tintColor : UIColor.tertiaryLabelColor;
+    cell.contentConfiguration = text;
+    cell.userInteractionEnabled = own;
+    cell.selectionStyle = own ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+    cell.accessibilityTraits = UIAccessibilityTraitButton | (own ? 0 : UIAccessibilityTraitNotEnabled);
+}
+- (void)optionsChanged { daisy_keep_options(_options.text); [self showReset]; }
+- (void)resetOptions {
+    [_options resignFirstResponder];
+    daisy_keep_options(nil);
+    _options.text = daisy_options_line(daisy_built_list());
+    [self showReset];
+}
+- (BOOL)textFieldShouldReturn:(UITextField *)field { [field resignFirstResponder]; return NO; }
+- (BOOL)textField:(UITextField *)field shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString *)text {
+    return !text.length || field.text.length - range.length + text.length <= daisyOptionsLongest;
+}
+
 - (DaisySettings *)settings {
     DaisySettings *list = [[DaisySettings alloc] initWithStyle:UITableViewStyleInsetGrouped];
     list.title = @"Settings";
     NSMutableArray *groups = [NSMutableArray array];
+    if (self.hidden && daisy_built_options()) [groups addObject:[self optionsFor:list]];
     if (_pad) {
         NSMutableArray *rows = [NSMutableArray arrayWithArray:@[[self row:@"Show" with:_mode], [self row:@"Floating Sticks" with:_float],
             [self opacityRow], [self row:@"Haptics" with:_haptics]]];
