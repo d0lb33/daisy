@@ -315,7 +315,7 @@ def scan(folder, exe=None, launcher="", dest=None):
                     "missing": [{"product": "", "source": "", **n} for n in missing], "absent": [n["name"] for n in absent if n["name"] != "d3d8.dll"]},
         "steam": {"files": steam, "app_id": app_id or 0, "choices": steam_choices(bits, steam)},
         "suggested": {
-            "steam": choice if bits == 32 else "none", "launch": shlex.join(args),
+            "steam": choice, "launch": shlex.join(args),
             "touch": (tested.touch_input if tested else "") or "xinput",
             "menu_escape": tested.touch_menu_escape if tested else source,
             "launcher": likely[0] if likely else "",
@@ -327,7 +327,7 @@ def steam_choices(bits, steam):
     """The three choices, each with the reason it cannot be used here, or ''."""
     has = any(f["name"].lower() == STEAM_API for f in steam)
     wide = "Only for 32-bit games so far" if bits == 64 else ""
-    return {"none": "", "account": wide, "game": wide or ("" if has else "This game folder has no steam_api.dll")}
+    return {"none": "", "account": "", "game": wide or ("" if has else "This game folder has no steam_api.dll")}
 
 
 # ---- settings ------------------------------------------------------------------------------------------------------
@@ -369,10 +369,12 @@ def module_list(port, before=()):
 
 def options(port):
     out = ["--name", app_name(port["title"]), "--display-name", port["title"], "--device-family", "universal"]
+    if port["bits"] == 32 or port["steam"] != "none":
+        out += ["--steam", port["steam"]]
+    if port["steam"] == "account":
+        out += ["--steam-appid", str(port["steam_app_id"])]
     if port["bits"] == 32:
-        out += ["--steam", port["steam"], "--touch-input", port["touch"]]
-        if port["steam"] == "account":
-            out += ["--steam-appid", str(port["steam_app_id"])]
+        out += ["--touch-input", port["touch"]]
         if port["menu_escape"]:
             out.append("--touch-menu-escape")
         known = preset(port["exe"])                 # measured for the game, so it is not a question in the app

@@ -13,6 +13,7 @@
  * every Steam call fails at once and pe2_ios_steam_problem() says why, so the host can show it on screen.
  */
 #import "daisy_ios.h"
+#import "SteamProfile.h"
 #import <Security/Security.h>
 #include <stdlib.h>
 #include <string.h>
@@ -148,69 +149,6 @@ static void steamUnavailable(NSString *why) {
 
 static uint32_t currentAppID(void) { return pe2_ios_steam_appid; }
 
-static NSDictionary *keychainQuery(void) {
-    NSString *svc = NSBundle.mainBundle.bundleIdentifier ?: @"local.daisy.ios";
-    NSString *acct = [NSString stringWithFormat:@"DaisySteamProfile-%u", currentAppID()];
-    return @{
-        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecAttrService: svc,
-        (__bridge id)kSecAttrAccount: acct,
-    };
-}
-
-static NSDictionary *validateProfile(id doc) {
-    uint32_t aid = currentAppID();
-    if (!aid || ![doc isKindOfClass:NSDictionary.class]) return nil;
-    if (![doc[@"app_id"] isEqual:@(aid)] || ![doc[@"owned"] isEqual:@YES]) return nil;
-    if (![doc[@"low"] isKindOfClass:NSNumber.class] || ![doc[@"high"] isKindOfClass:NSNumber.class]) return nil;
-    if (![doc[@"high"] unsignedIntValue] ||
-        [doc[@"low"] unsignedLongLongValue] > UINT32_MAX ||
-        [doc[@"high"] unsignedLongLongValue] > UINT32_MAX) return nil;
-    return doc;
-}
-
-static NSDictionary *loadKeychainProfile(void) {
-    NSMutableDictionary *q = [keychainQuery() mutableCopy];
-    q[(__bridge id)kSecReturnData] = @YES;
-    CFTypeRef res = NULL;
-    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &res) != errSecSuccess) return nil;
-    NSData *data = CFBridgingRelease(res);
-    return validateProfile([NSPropertyListSerialization propertyListWithData:data
-                                                                     options:NSPropertyListImmutable
-                                                                      format:NULL error:nil]);
-}
-
-static NSDictionary *loadBundledProfile(void) {
-    NSURL *url = [NSBundle.mainBundle URLForResource:@"SteamProfile" withExtension:@"plist"];
-    NSData *data = url ? [NSData dataWithContentsOfURL:url] : nil;
-    if (!data) return nil;
-    return validateProfile([NSPropertyListSerialization propertyListWithData:data
-                                                                     options:NSPropertyListImmutable
-                                                                      format:NULL error:nil]);
-}
-
-static OSStatus saveKeychainProfile(NSDictionary *doc) {
-    NSDictionary *profile = @{
-        @"app_id": @(currentAppID()),
-        @"owned": @YES,
-        @"low": doc[@"low"],
-        @"high": doc[@"high"],
-    };
-    NSData *data = [NSPropertyListSerialization dataWithPropertyList:profile
-                                                              format:NSPropertyListBinaryFormat_v1_0
-                                                             options:0 error:nil];
-    if (!data) return errSecDecode;
-    NSMutableDictionary *item = [keychainQuery() mutableCopy];
-    item[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
-    item[(__bridge id)kSecValueData] = data;
-    OSStatus st = SecItemAdd((__bridge CFDictionaryRef)item, NULL);
-    if (st == errSecDuplicateItem) {
-        st = SecItemUpdate((__bridge CFDictionaryRef)keychainQuery(),
-                           (__bridge CFDictionaryRef)@{(__bridge id)kSecValueData: data});
-    }
-    return st;
-}
-
 static NSDictionary *offlineReply(NSString *op) {
     if ([op isEqualToString:@"restart"]) return @{@"restart": @NO};
     if ([op isEqualToString:@"init"]) return @{@"initialized": @YES, @"app_id": @(currentAppID())};
@@ -240,15 +178,8 @@ void pe2_ios_steam_begin(void) {
 
     if (!currentAppID()) return;
 
-    g_offline_profile = loadKeychainProfile();
-    if (!g_offline_profile) {
-        g_offline_profile = loadBundledProfile();
-        if (g_offline_profile) {
-            OSStatus st = saveKeychainProfile(g_offline_profile);
-            g_saved_offline = (st == errSecSuccess);
-            pe2_ios_report_status(@"Stored verified Mac Steam profile in Keychain for offline play.");
-        }
-    }
+    g_offline_profile = daisy_steam_profile(&g_saved_offline);
+    if (g_saved_offline) pe2_ios_report_status(@"Stored verified Mac Steam profile in Keychain for offline play.");
     if (g_offline_profile) {
         pe2_ios_report_status(@"Starting with verified offline Steam profile (Keychain).");
         return;
@@ -425,11 +356,17 @@ NATIVE(daisy_steam, GetSteamID, 1) {
     memcpy(P(dest), words, sizeof(words));
     if (g_wifi_connected && g_live_signin && !g_saved_offline && words[1] &&
         [doc[@"owned"] isEqual:@YES] && [doc[@"app_id"] isEqual:@(currentAppID())]) {
-        g_saved_offline = (saveKeychainProfile(doc) == errSecSuccess);
+        g_saved_offline = (daisy_steam_keep(doc) == errSecSuccess);
         if (g_saved_offline) pe2_ios_report_status(@"Saved verified offline Steam profile to Keychain.");
     }
     return dest;
 }
+/* GetAuthSessionTicket without a Steam client: no ticket, and a length of 0, as Steam answers when it has none. A game
+   sends the length on without a look at the result, so one left as it was made Left 4 Dead 2's own server refuse the
+   player ("Invalid Steam key length"). A server that asks Steam about its players still refuses them. */
+static uint64_t noTicket(uint32_t *a) { if (a[2]) *(uint32_t *)P(a[2]) = 0; return 0; }     /* k_HAuthTicketInvalid */
+NATIVE(daisy_steam, NoSessionTicket3, 3) { return noTicket(a); }      /* buffer, its size, length */
+NATIVE(daisy_steam, NoSessionTicket4, 4) { return noTicket(a); }      /* and the identity of the server, from SteamUser022 */
 NATIVE(daisy_steam, GetLaunchCommandLine, 2) {
     uint32_t dest = a[0], size = a[1];
     if (!dest || !size) return 0;
@@ -558,6 +495,10 @@ static uint32_t resolveInterfaceByName(const char *ver) {
         uint32_t nop = pe2_native_addr("daisy_steam.dll", "Nop0");
         for (unsigned i=0; i<count; ++i)
             if (vt[i] == nop && shape->words[i]) setProxySlot(obj,i,emptyName[shape->words[i]]);
+        if (!strncasecmp(ver, "SteamUser0", 10) && atoi(ver + 9) >= 12) {
+            unsigned ticket = shape->words[12] ? 12 : 13;        /* SteamUser015 put GetVoiceOptimalSampleRate before it */
+            setProxySlot(obj, ticket, shape->words[ticket] == 4 ? "NoSessionTicket4" : "NoSessionTicket3");
+        }
         if (!strcmp(ver,"SteamFriends017")) {
             setProxySlot(obj,0,"NoLocalName");
             setProxySlot(obj,7,"NoFriendName");

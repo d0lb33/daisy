@@ -1,4 +1,4 @@
-"""steam_sdk.py <kit folder>: makes the Steam bridge's tables (w64/steam_gen.h, w64/steam_structs.h, w64/steam_widths.h) on this Mac.
+"""steam_sdk.py <kit folder>: makes the Steam bridge's tables (w64/steam_gen.h, w64/steam_structs.h, w64/steam_widths.h, w64/steam_answers.h) on this Mac.
 
 DAISY does not include Valve's files. The interface tables the bridge is generated from are part of Valve's Proton
 (lsteamclient), which Valve publishes under its own Steamworks license, so they are downloaded here, from Valve's own
@@ -52,7 +52,7 @@ FILES = {
     'winISteamUtils.c': '3d780dc345a9bad9ed35c535b1877a0b78d917168c745efe8f69d71c7689db87',
     'winISteamVideo.c': 'b04c7fcfdf023e02488d53ce5c9acf1c3f7ec1a913f7a6c4871be14d8ed17265',
 }
-OUTS = ('steam_gen.h', 'steam_structs.h', 'steam_widths.h')
+OUTS = ('steam_gen.h', 'steam_structs.h', 'steam_widths.h', 'steam_answers.h')
 
 
 def main():
@@ -70,9 +70,9 @@ def main():
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode:
             print('FAILED: could not download the Steam tables from Valve (' + (r.stderr.strip().splitlines() or ['no network'])[-1] + ')'); return 1
-        for f, want in FILES.items():
+        for f, expected in FILES.items():
             got = hashlib.sha256(open(os.path.join(src, f), 'rb').read()).hexdigest()
-            if got != want: print(f'FAILED: {f} from Valve is not the expected file (checksum {got[:12]})'); return 1
+            if got != expected: print(f'FAILED: {f} from Valve is not the expected file (checksum {got[:12]})'); return 1
         r = subprocess.run([sys.executable, '-I', '-B', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gen_steam.py'), src, os.path.join(tmp, 'out')],
                            capture_output=True, text=True)
         if r.returncode: print('FAILED: making the bridge tables: ' + (r.stderr.strip().splitlines() or ['?'])[-1]); return 1

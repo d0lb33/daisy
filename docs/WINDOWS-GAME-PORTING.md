@@ -349,7 +349,7 @@ Store data, profiles, generated files and DerivedData separately for each title.
 - For a 32-bit Direct3D 9 game, the first build takes the shaders out of the game's files and puts them in the app ready to use. A game with thousands of them takes about a minute longer that once. The Mac app also records what a game loads while you play, for shaders the files do not show, and the next build has those too. They are kept in `shaders` in the port folder. [What it finds](IOS.md#bundling-direct3d-9-shaders-for-pe32-on-device-and-simulator).
 - 64-bit games build for iPhone and iPad only. The d3d8to9 bridge and Unity shaders still need the commands in this guide.
 
-**Steam** has three choices, for 32-bit games. They are `--steam none`, `account` and `game` of `tools/build_ios.py`.
+**Steam** has three choices. A 64-bit game has the first two. They are `--steam none`, `account` and `game` of `tools/build_ios.py`.
 
 | Choice | What answers the game's Steam calls |
 |---|---|

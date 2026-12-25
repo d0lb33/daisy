@@ -35,6 +35,7 @@ extern int w64_ios_wants_lock(void);
 __attribute__((weak)) const char *daisy64_ios_app_name = NULL;
 __attribute__((weak)) const char *daisy64_ios_sub = NULL;
 __attribute__((weak)) const char *daisy64_ios_args = NULL;
+__attribute__((weak)) const uint32_t pe2_ios_steam_appid = 0;     // a project made before 64-bit games had Steam
 const char *daisy_built_options(void) { return daisy64_ios_args ?: ""; }
 __attribute__((weak)) int w64_offline = 0;
 

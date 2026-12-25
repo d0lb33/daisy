@@ -14,7 +14,7 @@ for s in start:
             try: t = open(m, errors='replace').read()
             except OSError: continue
             inst = re.search(r'"installdir"\s+"([^"]+)"', t); aid = re.search(r'"appid"\s+"(\d+)"', t)
-            if not aid: continue
+            if not aid or aid.group(1) == '228980': continue      # the DirectX and Visual C++ installers that games share
             # in a library several games share the folder: the one whose install folder holds this program
             if inst and os.sep + 'common' + os.sep in s and (os.sep + inst.group(1).lower() + os.sep) not in (s.lower() + os.sep): continue
             print(aid.group(1)); sys.exit(0)

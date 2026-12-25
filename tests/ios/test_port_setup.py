@@ -89,8 +89,19 @@ class ScanTest(Case):
         shutil.copy(PROBE64, self.game)
         found = port_setup.scan(self.game, PROBE64.name)
         self.assertEqual((found["bits"], found["groups"]), (64, []))
-        self.assertTrue(found["steam"]["choices"]["account"] and found["steam"]["choices"]["game"])
-        self.assertEqual(found["steam"]["choices"]["none"], "")
+        self.assertTrue(found["steam"]["choices"]["game"])
+        self.assertEqual([found["steam"]["choices"][c] for c in ("none", "account")], ["", ""])
+        own = {"exe": PROBE64.name, "bits": 64, "files": []}
+        self.assertNotIn("--steam", port_setup.options(settings(self.game, **own)))
+        options = port_setup.options(settings(self.game, steam="account", steam_app_id=480, **own))
+        self.assertEqual(options[options.index("--steam"):][:4], ["--steam", "account", "--steam-appid", "480"])
+
+    def test_app_id_is_the_games(self):
+        steam = self.game / "steamapps"
+        steam.mkdir()
+        for app, name in ((228980, "Steamworks Shared"), (787860, "Some Game")):
+            (steam / f"appmanifest_{app}.acf").write_text(f'"AppState"\n{{\n"appid" "{app}"\n"installdir" "{name}"\n}}\n')
+            self.assertEqual(build_ios.detect_steam_appid(str(self.game)), 0 if app == 228980 else 787860)
 
     def test_no_program(self):
         (self.game / "loader-test.exe").unlink()

@@ -309,6 +309,14 @@ def detect_steam_appid(gamedir):
     return 0
 
 
+def confirm_owner(steam_appid, helper_dir):
+    """Steam on this Mac confirms that the signed-in account owns the game, and SteamProfile.plist says so to the app."""
+    r = subprocess.run([sys.executable, "-u", os.path.join(HERE, "tools", "steam_ios_helper.py"),
+                        "--app-id", str(steam_appid), "--out-dir", helper_dir, "--provision"])
+    if r.returncode:
+        raise SystemExit("Steam did not confirm that this account owns the game")
+
+
 def write_manifest(outdir, app_name, bundle_id, exe_name, regs, jobs, steam_appid, movies_dir_name, launch_args=""):
     manifest_path = os.path.join(outdir, "ios_manifest.c")
     try:
@@ -424,7 +432,7 @@ def write_info_plist(outdir, app_name, bundle_id, steam_appid, display_name=None
 
 HOST_DEFINES = ["DAISY_TOUCH_CONTROLLER=1", "DAISY_MODS=1", "DAISY_ZIP=1", "DAISY_IOS_DIAGNOSTICS=1"]
 # ios/ files of a 64-bit app and their flags. tools/rebuild_ios.py brings an older project up to this list.
-HOST64 = [("AppHost64.m", ""), ("TouchController.m", ""), ("Diagnostics.m", ""), ("Background.m", ""), ("PerfMonitor.m", "-O2"),
+HOST64 = [("AppHost64.m", ""), ("TouchController.m", ""), ("Diagnostics.m", ""), ("Background.m", ""), ("PerfMonitor.m", "-O2"), ("SteamProfile.m", ""),
           ("seed_data.m", ""), ("game_import.m", "-O2"), ("Mods.m", "-O2"), ("ModPackage.m", "-O2"),
           ("ModsUI.m", "-O2"), ("zip_stream.m", "-O2"), ("zip_blocks.c", "-O2"),
           ("GameSource.m", ""), ("Launcher.m", "")]
@@ -903,6 +911,17 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
 
     print("Detected 64-bit Windows executable (PE32+ / w64).")
     d3d11 = d3d11_resources(args.d3d11_shaders, args.sdk)   # before the long part
+    steam_appid, helper_dir = 0, os.path.join(outdir, "helper")
+    if args.steam == "account":
+        steam_appid = args.steam_appid or detect_steam_appid(gamedir)
+        if not steam_appid:
+            raise SystemExit("--steam account: no Steam AppID found for this game. Add --steam-appid")
+        if not os.path.isfile(os.path.join(HERE, "w64", "steam_answers.h")):   # made on this Mac from Valve's own download
+            subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "tools", "steam_sdk.py"), HERE], check=True)
+        print(f"Steam: Transplant's Steam support, with ownership checked on this Mac (AppID {steam_appid})", flush=True)
+        confirm_owner(steam_appid, helper_dir)
+    else:
+        print("Steam: Transplant's stand-in, with no Steam account", flush=True)
     exe_dir = os.path.dirname(exe_path)
     exe_base = os.path.basename(exe_path).lower()
 
@@ -1013,6 +1032,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         f.write(f'const char *daisy64_ios_sub = {c_str(sub_rel)};\n')
         f.write(f'const char *daisy64_ios_args = {c_str(args.args)};\n')
         f.write(f"int w64_offline = {1 if args.offline else 0};\n")
+        f.write(f"const unsigned pe2_ios_steam_appid = {steam_appid};\n")
 
     # Generate iOS Arm64 thunks for all w64 runtime files (except a64glue.c, seh.s, steam64.m).
     _, ios_sdk_path = xcode_env("iphoneos")
@@ -1087,6 +1107,8 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
     resources = game_resources(args, gamedir, outdir, app_name, [os.path.relpath(files[f], gamedir) for f in order])
     resources += extra_resources(None, args.asset_catalog) + launcher_art(args.launcher_art, outdir)
     resources += d3d11
+    if steam_appid:
+        resources.append((os.path.join(helper_dir, "SteamProfile.plist"), False))
 
     rt_dir = os.path.join(HERE, "runtime")
     ios_dir = os.path.join(HERE, "ios")
@@ -1374,9 +1396,9 @@ def main():
     p.add_argument("--team-id", default="", help="Optional Apple Developer Team ID for automatic signing")
     p.add_argument("--steam-appid", type=int, default=None, help="Steam AppID (0 to disable; auto-detected if omitted)")
     p.add_argument("--steam", choices=["none", "account", "game"],
-                   help="PE32: what answers the game's Steam calls. none: Transplant's stand-in. account: Transplant's "
-                        "Steam support, after checking ownership with Steam on this Mac. game: the game's own "
-                        "steam_api.dll, translated as it is (default: decided by --steam-appid and the module list)")
+                   help="What answers the game's Steam calls. none: Transplant's stand-in. account: Transplant's "
+                        "Steam support, after checking ownership with Steam on this Mac. game (PE32): the game's own "
+                        "steam_api.dll, translated as it is (default for PE32: decided by --steam-appid and the module list)")
     p.add_argument("--provision-steam", action="store_true", help="Verify ownership on Mac Steam and embed SteamProfile.plist")
     p.add_argument("--prepare-wifi", action="store_true", help="Generate TLS-pinned WiFiPairing.plist for live LAN verification")
     shader = p.add_mutually_exclusive_group()
@@ -1470,16 +1492,18 @@ def main():
             p.error("--runtime-dll supports PE32 only")
         if args.launcher:
             p.error("--launcher supports PE32 only. This game's own program is 64-bit")
-        if args.steam in ("account", "game"):
-            p.error(f"--steam {args.steam} supports PE32 only. A 64-bit iOS app has no Steam (w64/steam_none.c)")
+        if args.steam == "game":
+            p.error("--steam game supports PE32 only. Use --steam account or none")
+        if args.prepare_wifi:
+            p.error("--prepare-wifi supports PE32 only. Use --steam account")
         link_data(outdir, gamedir)
         env, _ = xcode_env("iphoneos")
         dev_dir = env.get("DEVELOPER_DIR", "")
         if args.shader_library or args.shader_recipes:
             raise SystemExit("--shader-library and --shader-recipes currently support PE32 only")
         ignored = [flag for flag, used in (
-            ("--provision-steam", args.provision_steam), ("--prepare-wifi", args.prepare_wifi),
-            ("--steam-appid", bool(args.steam_appid)), ("--movies-dir", bool(args.movies_dir)), ("--video", bool(args.video)),
+            ("--provision-steam", args.provision_steam and args.steam != "account"),
+            ("--steam-appid", bool(args.steam_appid) and args.steam != "account"), ("--movies-dir", bool(args.movies_dir)), ("--video", bool(args.video)),
         ) if used]
         if ignored:
             warn(f"{', '.join(ignored)} {'is' if len(ignored) == 1 else 'are'} not supported for 64-bit programs "
@@ -1640,10 +1664,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
                  "--provision-steam (Steam signed in on this Mac) or --prepare-wifi, or --steam-appid 0 if the game "
                  "runs without Steam.")
         if args.provision_steam:
-            r = subprocess.run([sys.executable, "-u", os.path.join(HERE, "tools", "steam_ios_helper.py"),
-                                "--app-id", str(steam_appid), "--out-dir", helper_dir, "--provision"])
-            if r.returncode:
-                raise SystemExit("Steam did not confirm that this account owns the game")
+            confirm_owner(steam_appid, helper_dir)
         if args.prepare_wifi:
             subprocess.run([sys.executable, "-u", os.path.join(HERE, "tools", "steam_ios_helper.py"),
                             "--app-id", str(steam_appid), "--out-dir", helper_dir, "--prepare-wifi"], check=True)
