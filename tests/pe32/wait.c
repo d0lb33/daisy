@@ -6,6 +6,9 @@ W(int) ReleaseSemaphore(H, int, int *); W(H) CreateMutexA(void *, int, const cha
 W(H) CreateThread(void *, u32, u32 (__stdcall *)(void *), void *, u32, u32 *); W(u32) ResumeThread(H);
 W(u32) WaitForSingleObject(H, u32); W(u32) WaitForMultipleObjects(u32, H *, int, u32); W(void) Sleep(u32); W(u32) GetTickCount(void);
 W(int) SetThreadPriority(H, int); W(int) GetThreadPriority(H); W(H) GetCurrentThread(void); W(long) InterlockedIncrement(volatile long *);
+W(H) GetCurrentProcess(void); W(u32) GetCurrentProcessId(void); W(H) OpenProcess(u32, int, u32);
+W(u32) GetProcessId(H); W(int) GetExitCodeProcess(H, u32 *); W(int) CloseHandle(H);
+W(int) DuplicateHandle(H, H, H, H *, u32, int, u32);
 
 enum { IDLE = 24, ROUNDS = 20000 };
 static H quit, ping, pong, sem, mtx, gate; static volatile long done, woken; static int shared, seen;
@@ -17,6 +20,12 @@ static u32 __stdcall prio(void *x) { seen = GetThreadPriority(GetCurrentThread()
 
 u32 __stdcall entry(void) {
     H t[IDLE], w[4], both[2]; u32 id;
+    H self = GetCurrentProcess(), process = OpenProcess(0x100400, 0, GetCurrentProcessId()), copy;
+    if (!process || process == self || GetProcessId(process) != GetCurrentProcessId()) return 13;
+    if (WaitForSingleObject(process, 0) != 0x102 || !GetExitCodeProcess(process, &id) || id != 259) return 14;
+    if (!DuplicateHandle(self, process, self, &copy, 0, 0, 2) || !CloseHandle(process)) return 15;
+    if (GetProcessId(process) || GetExitCodeProcess(process, &id) || OpenProcess(0x400, 0, 0)) return 16;
+    if (GetProcessId(copy) != GetProcessId(self) || !CloseHandle(copy)) return 17;
     quit = CreateEventA(0, 1, 0, 0); ping = CreateEventA(0, 0, 0, 0); pong = CreateEventA(0, 0, 0, 0); gate = CreateEventA(0, 1, 0, 0);
     sem = CreateSemaphoreA(0, 0, 8, 0); mtx = CreateMutexA(0, 0, 0);
     for (int i = 0; i < IDLE; i++) t[i] = CreateThread(0, 0, idler, CreateEventA(0, 0, 0, 0), 0, &id);

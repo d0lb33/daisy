@@ -632,7 +632,7 @@ static void dll_attach(module *m) {
     if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: entering %s DLL_PROCESS_ATTACH at %#x\n", m->name, m->base + m->entry_rva);
     uint32_t ok = (uint32_t)pe2_callback(m->base + m->entry_rva, args, 3);
     if (!ok) fprintf(stderr, "pe2: DllMain of %s returned FALSE\n", m->name);
-    m->attached = 1;
+    m->attached = ok != 0;
 }
 /* FreeLibrary: the last reference detaches the DLL */
 int pe2_free_library(uint32_t h) {

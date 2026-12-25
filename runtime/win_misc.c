@@ -93,9 +93,16 @@ NATIVE(advapi32, RegCreateKeyExA, 9) {
     return 0;
 }
 NATIVE(advapi32, RegCloseKey, 1) { if (!root_name(a[0])) { free(h_get(a[0], H_MAPPING)); h_close(a[0]); } return 0; }
+static regval *stored_value(const char *k, const char *name) {
+    for (uint32_t i = 0; i < g_nrv; i++)
+        if (!strcmp(g_rv[i].key, k) && !strcasecmp(g_rv[i].name, name ? name : "")) return &g_rv[i];
+    return 0;
+}
+/* Provider values are borrowed. Only entries in the store may be freed or moved. */
 static regval *val_find(const char *k, const char *name) {
+    regval *v = stored_value(k, name);
+    if (v) return v;
     char *n = lower_dup(name ? name : "");
-    for (uint32_t i = 0; i < g_nrv; i++) if (!strcmp(g_rv[i].key, k) && !strcmp(g_rv[i].name, n)) { free(n); return &g_rv[i]; }
     int sk = pe2_steam_regkey(k);
     if (sk) {   /* callers hold g_rl, so one slot is enough */
         static regval sv; static uint8_t sd[600]; uint32_t ty = 0, len = sizeof sd - 1;
@@ -121,14 +128,14 @@ NATIVE(advapi32, RegQueryValueExA, 6) {
 NATIVE(advapi32, RegSetValueExA, 6) {
     pthread_mutex_lock(&g_rl); reg_load();
     char *k = key_path(a[0], 0); if (!k) { pthread_mutex_unlock(&g_rl); return 6; }
-    regval *v = val_find(k, P(a[1]));
+    regval *v = stored_value(k, P(a[1]));
     if (!v && g_nrv < 4096) { v = &g_rv[g_nrv++]; v->key = k; v->name = lower_dup(a[1] ? (char *)P(a[1]) : ""); } else free(k);
     if (v) { free(v->data); v->type = a[3]; v->len = a[5]; v->data = malloc(a[5] + 1); memcpy(v->data, P(a[4]), a[5]); v->data[a[5]] = 0; reg_save(); }
     pthread_mutex_unlock(&g_rl); return 0;
 }
 static uint32_t val_delete(uint32_t h, const char *name) {
     pthread_mutex_lock(&g_rl); reg_load();
-    char *k = key_path(h, 0); regval *v = k ? val_find(k, name) : 0; free(k);
+    char *k = key_path(h, 0); regval *v = k ? stored_value(k, name) : 0; free(k);
     if (!v) { pthread_mutex_unlock(&g_rl); return 2; }
     free(v->key); free(v->name); free(v->data); *v = g_rv[--g_nrv]; reg_save();
     pthread_mutex_unlock(&g_rl); return 0;

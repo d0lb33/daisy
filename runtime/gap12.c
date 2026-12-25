@@ -238,7 +238,7 @@ NATIVE(shlwapi, PathFindExtensionA, 1) { if (!a[0]) return 0; const char *p = P(
 extern uint32_t pe2_exe_base;
 uint32_t pe2_k32_enummods(const uint32_t *a) {   /* (process, modules, bytes, bytes needed) */
     uint32_t pe2_module_bases(uint32_t *, uint32_t);
-    if (a[0]!=0xffffffffu) { set_last_error(6); return 0; }
+    if (a[0]!=0xffffffffu && h_type(a[0])!=H_PROCESS) { set_last_error(6); return 0; }
     if (!a[3] || (a[2] && !a[1])) { set_last_error(87); return 0; }
     uint32_t n=pe2_module_bases(a[1] ? P(a[1]) : NULL, a[2]/4);
     *(uint32_t *)P(a[3])=4*n;

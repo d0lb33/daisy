@@ -356,6 +356,7 @@ static int try_take(uint32_t h, int consume) {
     case H_SEM: if (o->count <= 0) return 0; if (consume) o->count--; return 1;
     case H_MUTEX: if (o->owner && o->owner != me) return 0; if (consume) { o->owner = me; o->rec++; } return 1;
     case H_THREAD: return o->signaled;
+    case H_PROCESS:  /* only this process has handles, so it cannot have exited */
     case H_CHANGE: return 0;
     default: return 1;
     }
@@ -586,6 +587,14 @@ NATIVE(kernel32, QueueUserAPC, 3) {   /* (fn, thread, data): this thread only; a
 NATIVE(kernel32, SwitchToThread, 0) { sched_yield(); return 1; }
 NATIVE(kernel32, DuplicateHandle, 7) {
     uint32_t src = a[1];
+    if (src == 0xffffffffu || h_type(src) == H_PROCESS) {
+        if (!a[3]) { set_last_error(87); return 0; }
+        uint32_t copy = h_new(H_PROCESS, NULL);
+        if (!copy) { set_last_error(8); return 0; }
+        *(uint32_t *)P(a[3]) = copy;
+        if ((a[6] & 1) && src != 0xffffffffu) h_close(src);
+        return 1;
+    }
     if (src == 0xfffffffe) { wobj *o = calloc(1, sizeof *o); o->teb = pe2_teb; o->ts = pe2_ts_self(); o->exitcode = 259; src = h_new(H_THREAD, o); }
     if (a[3]) *(uint32_t *)P(a[3]) = src;
     return 1;
@@ -618,8 +627,24 @@ NATIVE(kernel32, ExitProcess, 1) { fflush(0); exit_said("ExitProcess", a[0], a[-
 NATIVE(kernel32, TerminateProcess, 2) { fflush(0); if (a[0] == 0xffffffff) { exit_said("TerminateProcess", a[1], a[-1]); fflush(0); pe2_host_exit(a[1], a[-1]); _exit(a[1]); } return 0; }
 NATIVE(kernel32, CreateProcessA, 10) { set_last_error(2); return 0; }
 NATIVE(kernel32, CreateProcessW, 10) { set_last_error(2); return 0; }
-NATIVE(kernel32, OpenProcess, 3) { if (a[2] == (uint32_t)getpid()) return 0xffffffffu; set_last_error(5); return 0; }   /* this process: steam_api.dll checks "Steam" is alive this way */
-NATIVE(kernel32, GetExitCodeProcess, 2) { *(uint32_t *)P(a[1]) = 259; return 1; }
+/* OpenProcess returns a closeable handle, unlike GetCurrentProcess. No other
+   process is visible inside the guest. */
+NATIVE(kernel32, OpenProcess, 3) {
+    if (a[2] != (uint32_t)getpid()) { set_last_error(a[2] ? 5 : 87); return 0; }
+    uint32_t h = h_new(H_PROCESS, NULL);
+    if (!h) set_last_error(8);
+    return h;
+}
+NATIVE(kernel32, GetProcessId, 1) {
+    if (a[0] != 0xffffffffu && h_type(a[0]) != H_PROCESS) { set_last_error(6); return 0; }
+    return (uint32_t)getpid();
+}
+NATIVE(kernel32, GetExitCodeProcess, 2) {
+    if (!n_kernel32_GetProcessId(a)) return 0;
+    if (!a[1]) { set_last_error(87); return 0; }
+    *(uint32_t *)P(a[1]) = 259; /* STILL_ACTIVE */
+    return 1;
+}
 NATIVE(kernel32, SetPriorityClass, 2) { return 1; }
 NATIVE(kernel32, GetPriorityClass, 1) { return 0x20; }
 NATIVE(kernel32, GetProcessAffinityMask, 3) { *(uint32_t *)P(a[1]) = 0xff; *(uint32_t *)P(a[2]) = 0xff; return 1; }
@@ -738,7 +763,7 @@ static uint32_t modfilename(uint32_t h, char *out, uint32_t cap) {
 }
 /* Only the current process can be opened. Use the requested module's guest path. */
 NATIVE(psapi, GetModuleFileNameExA, 4) {
-    if (a[0] != 0xffffffffu) { set_last_error(6); return 0; }
+    if (!n_kernel32_GetProcessId(a)) return 0;
     if (!a[2] || !a[3]) { set_last_error(87); return 0; }
     uint32_t len=modfilename(a[1], P(a[2]), a[3]);
     if (getenv("PE2_TRACE_MODULES") && len) fprintf(stderr,"psapi: %#x %s\n",a[1],(char*)P(a[2]));

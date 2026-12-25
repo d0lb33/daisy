@@ -24,6 +24,13 @@ GetTickCount@0
 SetThreadPriority@8
 GetThreadPriority@4
 GetCurrentThread@0
+GetCurrentProcess@0
+GetCurrentProcessId@0
+OpenProcess@12
+GetProcessId@4
+GetExitCodeProcess@8
+DuplicateHandle@28
+CloseHandle@4
 InterlockedIncrement@4
 DEF
 "${LLVM_WIN:-/opt/homebrew/opt/llvm/bin}/llvm-dlltool" -m i386 -k -d "$d/k.def" -l "$d/k.lib"
