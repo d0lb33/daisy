@@ -95,9 +95,10 @@ def one(job):
     open(out + '.base', 'w').write(hex(base) + os.environ.get('DAISY_ORIGINAL_CODE_PTRS', ''))
     return r.stdout.strip()
 
-def auto_modules(gamedir, exe, near=None):
+def auto_modules(gamedir, exe, near=None, beside=True):
     """The program's own libraries: those its modules import, and those named in a module's bytes (loaded by name while
-    running). Returns (needed, optional): a library that is only named may fail to rewrite without stopping the build."""
+    running). Returns (needed, optional): a library that is only named may fail to rewrite without stopping the build.
+    beside: also those that only lie beside one of them, or fit a plug-in. A launcher next to a game would get all of it."""
     sys.path.insert(0, HERE); from pe2mac.rewrite import PE
     import struct
     # .mfx = a Clickteam Fusion extension, a DLL by another name (tools/clickteam.py takes them out of the program)
@@ -125,6 +126,7 @@ def auto_modules(gamedir, exe, near=None):
                 seen.add(d); opt.append(d); q.append(d)
     for d in packed:     # loaded by a path the program makes while running: named nowhere in its bytes
         if d in idx and d not in seen and d.endswith(('.dll', '.mfx')) and is32(idx[d]): seen.add(d); opt.append(d)
+    if not beside: return need, opt
     # a library beside one the program uses is converted too: engines build plug-in names while running
     # ("stdshader_" + the Direct3D level), so Alien Swarm never found stdshader_dx9.dll and drew nothing
     dirs = {os.path.dirname(idx[k]) for k in seen if k in idx}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What the Transplant desktop app (app/transplant) runs: look at a game folder, keep its settings, build it.
 
-  port_setup.py scan <game folder> [--exe <program>]    one JSON object: programs, files to translate, Steam, advice
+  port_setup.py scan <game folder> [--exe <program>] [--launcher <program>]    one JSON object: programs, files to translate, Steam, advice
   port_setup.py save <port folder> < settings.json      port.json, modules.args and options.args
   port_setup.py build <port folder> --for mac|iphone    runs build_ios.py with those files
   port_setup.py export <port folder> <new.zip>          settings, logs and a summary, to send to someone who can help
@@ -50,6 +50,7 @@ GROUPS = (   # id, title, what it is for
     ("browser", "In-game web browser", "News pages and overlays. Some games do not start without it"),
     ("tools", "Server, editor and crash tools", "For running a server, making levels and reporting crashes"),
 )
+LAUNCHER = re.compile(r"launch|^(start|play|run)(?![a-z])|^autorun", re.I)      # file names of programs that start a game
 SOURCE_ARGS = ["-noip", "-nomaster", "-processheap"]   # off the network and one heap: how Portal 2 was tested
 
 
@@ -158,13 +159,64 @@ def group_of(name):
     return "browser" if BROWSER.match(name) else "tools" if TOOLS.match(name) else "game"
 
 
-def files32(folder, exe, listed):
+def about_launchers(folder, rows):
+    """What each program can be in front of a game: `opens`, the programs it names, `launcher`, whether it looks like one, and
+    `problem`, why it cannot be one here."""
+    def names(texts, exe):
+        name = os.path.basename(exe).lower()
+        whole = [re.compile(rb"(?<![\w.-])" + re.escape(name.encode())),
+                 re.compile(rb"(?<![\w.-]\0)" + re.escape(name.encode("utf-16-le")))]
+        return any(w.search(t) for w in whole for t in texts)
+    for row in rows:
+        path = folder / row["exe"]
+        try:
+            texts = [path.read_bytes().lower()] if path.stat().st_size < (64 << 20) else []
+            texts += [f.read_bytes().lower() for ext in (".ini", ".cfg", ".xml", ".json", ".txt")
+                      for f in [path.with_suffix(ext)] if f.is_file() and f.stat().st_size < (1 << 20)]
+            row["problem"] = build_ios.launcher_problem(str(path))
+        except (OSError, ValueError, struct.error, IndexError, KeyError):
+            texts, row["problem"] = [], "a program that could not be read"
+        own = os.path.basename(row["exe"]).lower()      # rows start with the best guess for the game, and so does this
+        row["opens"] = [r["exe"] for r in rows if os.path.basename(r["exe"]).lower() != own and names(texts, r["exe"])]
+        row["launcher"] = bool(LAUNCHER.search(Path(row["exe"]).stem))
+
+
+def launcher_files(folder, launcher, game):
+    """The libraries of a launcher. One that only lies beside it and is the game's too (game: paths) starts off: a launcher in
+    the game's folder has all of the game around it, which would be translated twice."""
+    near = str((folder / launcher).parent)
+    index, base = daisy_build.lib_index(str(folder), near), os.path.basename(launcher).lower()
+    lists = [daisy_build.auto_modules(str(folder), base, near, beside) for beside in (False, True)]
+    named, every = ([n for n in need + optional if n != base] for need, optional in lists)
+    own, asked = answered_by_transplant(), {}
+    for name in [base, *every]:
+        for dep in imported(index[name]):
+            asked.setdefault(dep, []).append(name)
+    rows = []
+    for n in named + sorted(set(every) - set(named)):
+        path = Path(index[n]).relative_to(folder).as_posix()
+        rows.append({"name": os.path.basename(path), "path": path, "bytes": os.path.getsize(index[n]), "on": n in named or path not in game,
+                     "asked_by": asked.get(n, []), "own": n in own})
+    return rows
+
+
+def beside(port):
+    """Where a program's own DLLs are looked for first. Only a build with a launcher does that (tools/build_ios.py)."""
+    return str((Path(port["folder"]) / port["exe"]).parent) if launcher_of(port) else None
+
+
+def launcher_of(port):
+    """The program that runs before the game in a build, or ''."""
+    return "" if port.get("skip_launcher") else port.get("launcher", "")
+
+
+def files32(folder, exe, listed, near=None):
     """(groups, Steam files, whether it asks for Direct3D 8) of a 32-bit game. listed: the libraries of a tested preset, or None."""
-    index = daisy_build.lib_index(str(folder))
+    index = daisy_build.lib_index(str(folder), near)
     base = os.path.basename(exe).lower()
     if base not in index:
         raise Problem(f"{exe} is too deep inside the game folder")
-    need, optional = daisy_build.auto_modules(str(folder), base)
+    need, optional = daisy_build.auto_modules(str(folder), base, near)
     found = [n for n in need + optional if n != base]
     found += sorted(n for n, p in index.items() if n in STEAM_FILES and n not in found and is_pe32(p))
     if listed:
@@ -190,7 +242,7 @@ def files32(folder, exe, listed):
     return groups, steam, "d3d8.dll" in asked
 
 
-def scan(folder, exe=None):
+def scan(folder, exe=None, launcher=""):
     folder = game_folder(folder)
     rows = programs(folder)
     if exe is None:
@@ -199,6 +251,11 @@ def scan(folder, exe=None):
     exe = path.relative_to(folder).as_posix()
     if exe not in [r["exe"] for r in rows]:
         rows.append({"exe": exe, "why": "chosen by you"})
+    about_launchers(folder, rows)
+    if launcher:
+        launcher = Path(build_ios.find_exe(str(folder), launcher)).relative_to(folder).as_posix()
+        if launcher == exe:
+            raise Problem("The launcher and the game cannot be the same program")
     bits = 64 if build_ios.is_pe64(str(path)) else 32
     known = preset(exe)
     tested = preset_values(known[1]) if known else None
@@ -212,7 +269,8 @@ def scan(folder, exe=None):
                 size += os.lstat(os.path.join(root, n)).st_size
     notes = []
     if bits == 32:
-        groups, steam, direct3d8 = files32(folder, exe, tested.files if tested and tested.files else None)
+        groups, steam, direct3d8 = files32(folder, exe, tested.files if tested and tested.files else None,
+                                          str(path.parent) if launcher else None)
         if direct3d8:
             notes.append("This game uses Direct3D 8. It needs the d3d8to9 bridge, which this app cannot set up yet. "
                          "See docs/WINDOWS-GAME-PORTING.md")
@@ -221,6 +279,13 @@ def scan(folder, exe=None):
         notes.append("Transplant picks the files of a 64-bit game by itself. This app builds 64-bit games for iPhone and iPad only")
         if (path.parent / "UnityPlayer.dll").is_file():
             notes.append("A Unity game needs its shaders converted first, which this app cannot do yet. See games/README.md")
+    # one that names this game, or whose name says so and which can run here
+    likely = [r["exe"] for r in rows if r["exe"] != exe and r["launcher"] and not r["problem"] and bits == 32]
+    likely.sort(key=lambda e: exe not in next(r["opens"] for r in rows if r["exe"] == e))
+    for row in rows:
+        if row["launcher"] and row["exe"] != exe and (row["problem"] or bits == 64):
+            why = f"is {row['problem']}" if row["problem"] else "cannot run here. A launcher works with 32-bit games only so far"
+            notes.append(f"{row['exe']} looks like a launcher, but {why}. The game starts without it")
     rc, stop, err = intake("--packer-stop", folder, exe)
     if rc:
         stop = "The check for packed or protected programs failed" + (f": {err.splitlines()[-1]}" if err else "")
@@ -233,11 +298,14 @@ def scan(folder, exe=None):
         "folder": str(folder), "title": name, "bits": bits, "engine": "Source engine" if source else "",
         "bytes": size, "count": count, "exe": exe, "programs": rows, "groups": groups,
         "stop": stop, "notes": notes, "preset": known[0] if known else "",
+        "launcher": launcher, "launcher_files": launcher_files(
+            folder, launcher, {f["path"] for g in groups for f in g["files"]} | {f["path"] for f in steam}) if launcher and bits == 32 else [],
         "steam": {"files": steam, "app_id": app_id or 0, "choices": steam_choices(bits, steam)},
         "suggested": {
             "steam": choice if bits == 32 else "none", "launch": shlex.join(args),
             "touch": (tested.touch_input if tested else "") or "xinput",
             "menu_escape": tested.touch_menu_escape if tested else source,
+            "launcher": likely[0] if likely else "",
         },
     }
 
@@ -282,7 +350,8 @@ def module_list(port, before=()):
     order += [n for n in on if n not in order]
     if port["steam"] == "game":
         order.append(STEAM_API)
-    return [os.path.basename(port["exe"]), *order]
+    # with a launcher both can have the same name, in different folders
+    return [port["exe"] if launcher_of(port) else os.path.basename(port["exe"]), *order]
 
 
 def options(port):
@@ -293,10 +362,15 @@ def options(port):
             out += ["--steam-appid", str(port["steam_app_id"])]
         if port["menu_escape"]:
             out.append("--touch-menu-escape")
+        if launcher_of(port):
+            out += ["--launcher", launcher_of(port)]
+            for name in port.get("launcher_files", []):
+                if name.lower() != STEAM_API or port["steam"] == "game":
+                    out += ["--launcher-dll", name]
     if port["game_files"] != "inside":
         out.append("--external-data")
     args = launch_args(port["launch"])
-    if args:
+    if args and not launcher_of(port):      # a launcher gives the game its own
         out.append("--args=" + ",".join(args))
     return out
 
@@ -321,6 +395,21 @@ def checked(port):
     if not all(isinstance(f, str) and re.fullmatch(r"[^/\\\n\-@][^/\\\n]*", f) for f in port["files"]):
         raise Problem("A file to translate has an unusable name")
     launch_args(port["launch"])
+    # Left out by games without a launcher, and by those from before there was a choice
+    for key, kind in (("launcher", str), ("skip_launcher", bool), ("launcher_files", list)):
+        if not isinstance(port.get(key, kind()), kind):
+            raise Problem(f"The settings have no usable {key}")
+    launcher = port.get("launcher", "")
+    if launcher:
+        parts = launcher.split("/")
+        if not launcher.isprintable() or launcher.startswith("-") or "" in parts or ".." in parts:
+            raise Problem("The launcher has an unusable name")
+        if launcher.lower() == port["exe"].lower():
+            raise Problem("The launcher and the game cannot be the same program")
+        if port["bits"] == 64 and launcher_of(port):
+            raise Problem("A launcher works with 32-bit games only so far. Skip the launcher")
+    if not all(isinstance(f, str) and re.fullmatch(r"[^/\\\n\-@][^/\\\n]*", f) for f in port.get("launcher_files", [])):
+        raise Problem("A file of the launcher has an unusable name")
     return port
 
 
@@ -369,10 +458,11 @@ def say(stage, fraction, words):
     print(f"@P {stage} {fraction:.3f} {words}", flush=True)
 
 
-def runtime_libraries(port):
-    """Microsoft's C++ libraries that the files need and the game does not have."""
-    index = daisy_build.lib_index(port["folder"])
-    names = [os.path.basename(port["exe"]).lower(), *map(str.lower, port["files"])]
+def runtime_libraries(port, launcher=False):
+    """Microsoft's C++ libraries that the files need and the game does not have. launcher: those of the launcher's files."""
+    exe, files = (port["launcher"], port.get("launcher_files", [])) if launcher else (port["exe"], port["files"])
+    index = daisy_build.lib_index(port["folder"], str((Path(port["folder"]) / exe).parent) if launcher_of(port) else None)
+    names = [os.path.basename(exe).lower(), *map(str.lower, files)]
     asked = set().union(*(imported(index[n]) for n in names if n in index))
     return sorted(d for d in asked if d in daisy_build.VC32 and d not in index)
 
@@ -380,6 +470,7 @@ def runtime_libraries(port):
 def with_runtime(dest, port):
     """The folder to build from. A game that lacks Microsoft's C++ libraries gets them in a copy, never in its own folder."""
     lacks = runtime_libraries(port) if port["bits"] == 32 else []
+    lacks = sorted({*lacks, *(runtime_libraries(port, True) if launcher_of(port) else [])})
     if not lacks:
         return port["folder"], []
     os.environ.setdefault("DAISY_SYS32", "/Applications/DAISY.app/Contents/Resources/kit/sys32")
@@ -473,7 +564,7 @@ class Progress:
     def count(self):
         while not self.stop.wait(2):
             done = 0
-            for path in glob.glob(str(self.out / "m_*.a64" / "*.ios.o")):
+            for path in glob.glob(str(self.out / "m_*.a64" / "*.ios.o")) + glob.glob(str(self.out / "launcher" / "m_*.a64" / "*.ios.o")):
                 try:
                     done += os.stat(path).st_mtime >= self.began
                 except OSError:
@@ -509,9 +600,10 @@ def build(dest, target):
         raise Problem(f"The port's settings cannot be read: {e}")
     if target == "mac" and port["bits"] == 64:
         raise Problem("64-bit games build for iPhone and iPad only here. Use the DAISY app for the Mac")
-    rc, stop, _ = intake("--packer-stop", port["folder"], port["exe"])
-    if rc or stop:
-        raise Problem(stop or "The check for packed or protected programs failed")
+    for exe in filter(None, (port["exe"], launcher_of(port))):
+        rc, stop, _ = intake("--packer-stop", port["folder"], exe)
+        if rc or stop:
+            raise Problem(stop or "The check for packed or protected programs failed")
     lock = open(dest / "build.lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -529,6 +621,8 @@ def build(dest, target):
         modules = [m for m in modules if m not in steam] + [a for a in added if a not in have] + steam
     command = [sys.executable, "-I", "-B", "-u", str(HERE / "tools" / "build_ios.py"), folder, str(out), *modules,
                f"@{dest / 'options.args'}"]
+    extra = [a for a in added if launcher_of(port) and a not in map(str.lower, port.get("launcher_files", []))]
+    command += [x for a in extra for x in ("--launcher-dll", a)]
     name = app_name(port["title"])
     ipa = zipped = None
     make = False
@@ -549,7 +643,8 @@ def build(dest, target):
     print(f"Compile jobs: {jobs}, for the memory that is free now", flush=True)
     mark = fingerprint(folder)
     tail = []
-    progress = Progress(out, len(modules), kind if make else "")
+    count = len(modules) + (1 + len(port.get("launcher_files", [])) + len(extra) if launcher_of(port) else 0)
+    progress = Progress(out, count, kind if make else "")
     record = {"for": target, "started": now(), "transplant": transplant_version(), "settings": port, "modules": modules,
               "options": (dest / "options.args").read_text().splitlines(), "added": added, "jobs": jobs, "result": "stopped before the end"}
     note = dest / f"built-{target}.json"      # what this build used. The settings may change after it
@@ -639,9 +734,9 @@ def end_of(path):
     return text if size <= LOG_LIMIT else f"(the first {size - LOG_LIMIT} bytes are left out)\n" + text
 
 
-def translated_files(folder, modules):
+def translated_files(folder, modules, near=None):
     """Name, size and SHA-256 of each file that is translated: which version of the game this is, without any of it."""
-    index = daisy_build.lib_index(str(folder))
+    index = daisy_build.lib_index(str(folder), near)
     rows = []
     for name in modules:
         path = index.get(os.path.basename(name).lower())
@@ -659,6 +754,10 @@ def describe(port):
     files = {"blocks": "Compressed zip (DAISYZ)", "plain": "Plain zip", "none": "No zip", "inside": "Inside the app"}[port["game_files"]]
     rows = [("Program", port["exe"]), ("Kind", f"{port['bits']}-bit"), ("Steam", steam), ("Game files", files),
             ("Launch options", port["launch"] or "none"), ("Touch controls", port["touch"]), ("Menu sends Escape", "yes" if port["menu_escape"] else "no")]
+    if port.get("launcher"):
+        rows[:1] = [("Starts with", port["launcher"] + (", skipped" if port.get("skip_launcher") else "")), ("Then runs", port["exe"])]
+        if launcher_of(port):
+            rows = [(k, "from the launcher" if k == "Launch options" else v) for k, v in rows]
     return [f"  {k + ':':20}{v}" for k, v in rows]
 
 
@@ -675,6 +774,9 @@ def left_out(dest, port):
         if f["name"].lower() not in on:
             asked = [a for a in f["asked_by"] if a in on]
             out.append(f"  {f['name']}" + (f", which {', '.join(asked[:4])} asks for" if asked else ""))
+    if launcher_of(port) and scan.get("launcher") == port["launcher"]:
+        on = {f.lower() for f in port.get("launcher_files", [])}
+        out += [f"  {f['name']}, for the launcher" for f in scan.get("launcher_files", []) if f["name"].lower() not in on]
     return out
 
 
@@ -744,7 +846,10 @@ def export(dest, out, replace=False):
     notes += more
     try:
         folder = game_folder(port["folder"])
-        texts["settings/translated-files.txt"] = translated_files(folder, (dest / "modules.args").read_text().splitlines()) if port["bits"] == 32 else ""
+        texts["settings/translated-files.txt"] = translated_files(folder, (dest / "modules.args").read_text().splitlines(), beside(port)) if port["bits"] == 32 else ""
+        if launcher_of(port):
+            texts["settings/translated-files.txt"] += "\nFor the launcher\n" + translated_files(
+                folder, [port["launcher"], *port.get("launcher_files", [])], str((folder / port["launcher"]).parent))
     except (Problem, OSError) as e:
         notes.append(f"The game folder could not be read: {e}")
     if not texts.get("settings/translated-files.txt"):
@@ -783,6 +888,7 @@ def main():
     s = sub.add_parser("scan")
     s.add_argument("folder")
     s.add_argument("--exe")
+    s.add_argument("--launcher", default="")
     s = sub.add_parser("save")
     s.add_argument("port")
     s = sub.add_parser("build")
@@ -794,7 +900,7 @@ def main():
     s.add_argument("--replace", action="store_true", help="write over an earlier export")
     args = p.parse_args()
     if args.cmd == "scan":
-        found = scan(args.folder, args.exe)
+        found = scan(args.folder, args.exe, args.launcher)
         found["port"] = str(port_folder(found["folder"], found["title"]))
         print(json.dumps(found, ensure_ascii=False))
     elif args.cmd == "save":

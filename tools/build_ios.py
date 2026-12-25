@@ -1204,17 +1204,25 @@ def launcher_library(ldir, guest_lib, sdk, min_ios, dev_dir):
     return lib
 
 
+def launcher_problem(path):
+    """Why a program cannot be a launcher here, or ''."""
+    from pe2mac.rewrite import PE, clr_native_entry
+    if is_pe64(path):
+        return "a 64-bit program. Only a 32-bit launcher is supported"
+    pe = PE(path)
+    if len(pe.dirs) > 14 and pe.dirs[14][0] and clr_native_entry(pe) is None:
+        return "a .NET program, which cannot be translated"
+    return ""
+
+
 def check_launcher(gamedir, exe_path, name):
     """The path of --launcher, once it is a program that can run before the game."""
-    from pe2mac.rewrite import PE, clr_native_entry
     path = find_exe(gamedir, name)
     if os.path.samefile(path, exe_path):
         raise SystemExit("--launcher and the program are the same file")
-    if is_pe64(path):
-        raise SystemExit(f"--launcher {name} is a 64-bit program. Only a 32-bit launcher is supported")
-    pe = PE(path)
-    if len(pe.dirs) > 14 and pe.dirs[14][0] and clr_native_entry(pe) is None:
-        raise SystemExit(f"--launcher {name} is a .NET program, which cannot be translated. Leave out --launcher to start the game directly")
+    problem = launcher_problem(path)
+    if problem:
+        raise SystemExit(f"The launcher {name} is {problem}. Without it, the game starts directly")
     return path
 
 
@@ -1320,7 +1328,7 @@ def main():
     p.add_argument("--launcher", metavar="EXE",
                    help="PE32: a program of the game folder that runs first and starts the main one (docs/IOS.md, Launchers)")
     p.add_argument("--launcher-dll", action="append", default=[], metavar="DLL", help="A DLL to lift for --launcher. Repeat it for each")
-    p.add_argument("--launcher-auto", action="store_true", help="Automatically discover the DLLs of --launcher")
+    p.add_argument("--launcher-auto", action="store_true", help="Automatically discover the DLLs that --launcher imports or names")
     p.add_argument("--name", help="iOS app display / target name (default: stem of exe)")
     p.add_argument("--bundle-id", help="iOS bundle identifier (default: local.daisy.<name>)")
     p.add_argument("--team-id", default="", help="Optional Apple Developer Team ID for automatic signing")
@@ -1551,7 +1559,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
         os.makedirs(ldir, exist_ok=True)
         lnear, ldlls = os.path.dirname(args.launcher), list(args.launcher_dll)
         if args.launcher_auto:
-            need, opt = daisy_build.auto_modules(gamedir, os.path.basename(args.launcher), lnear)
+            need, opt = daisy_build.auto_modules(gamedir, os.path.basename(args.launcher), lnear, beside=False)
             ldlls = [d for d in need + opt if d.lower() != "steam_api.dll" or args.steam == "game"]
             loptional = {daisy_build.prefix(d) for d in opt}
         print("launcher:", os.path.relpath(args.launcher, gamedir), "with", " ".join(ldlls) if ldlls else "no DLLs", flush=True)

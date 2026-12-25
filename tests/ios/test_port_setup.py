@@ -101,6 +101,52 @@ class ScanTest(Case):
         rows[1]["why"] = "looks like a helper"
         self.assertEqual(port_setup.programs(self.game)[0]["exe"], "Fun Launcher.exe")
 
+    def launcher_game(self):
+        """launcher.exe names bin/game.exe and need.dll, and own.dll lies beside it. The game has its files in bin."""
+        (self.game / "loader-test.exe").unlink()
+        (self.game / "bin").mkdir()
+        shutil.copy(LOADER32, self.game / "bin" / "game.exe")
+        for name in ("bin/engine.dll", "need.dll", "own.dll"):
+            tiny(self.game / name)
+        (self.game / "launcher.exe").write_bytes(LOADER32.read_bytes() + b"\0need.dll\0" + "bin\\Game.exe".encode("utf-16-le") + b"\0\0")
+        shutil.copy(LOADER32, self.game / "me.exe")      # its name is the end of game.exe's, which is not a mention
+
+    def test_launcher(self):
+        self.launcher_game()
+        before = self.snapshot()
+        found = port_setup.scan(self.game, "bin/game.exe")
+        rows = {r["exe"]: r for r in found["programs"]}
+        self.assertEqual((rows["launcher.exe"]["opens"], rows["launcher.exe"]["launcher"], rows["launcher.exe"]["problem"]), (["bin/game.exe"], True, ""))
+        self.assertEqual((rows["bin/game.exe"]["opens"], rows["bin/game.exe"]["launcher"]), ([], False))
+        self.assertEqual((found["suggested"]["launcher"], found["launcher"], found["launcher_files"]), ("launcher.exe", "", []))
+        found = port_setup.scan(self.game, "bin/game.exe", "launcher.exe")
+        self.assertEqual(self.groups(found), {"game": {"engine.dll": True}})
+        self.assertEqual({f["name"]: f["on"] for f in found["launcher_files"]}, {"need.dll": True, "own.dll": True})
+        self.assertEqual(self.snapshot(), before)
+        found = port_setup.scan(self.game, "me.exe", "launcher.exe")     # in one folder: what is the game's too starts off
+        self.assertEqual({f["name"]: f["on"] for f in found["launcher_files"]}, {"need.dll": True, "own.dll": False})
+        with self.assertRaisesRegex(SystemExit, "same program"):
+            port_setup.scan(self.game, "bin/game.exe", "bin/game.exe")
+
+    def test_launcher_that_cannot_run(self):
+        shutil.copy(PROBE64, self.game / "Fun Launcher.exe")
+        found = port_setup.scan(self.game, "loader-test.exe")
+        self.assertEqual(found["suggested"]["launcher"], "")
+        self.assertIn("64-bit", " ".join(found["notes"]))
+        shutil.copy(LOADER32, self.game / "launcher.exe")
+        found = port_setup.scan(self.game, "Fun Launcher.exe")
+        self.assertEqual(found["suggested"]["launcher"], "")
+        self.assertIn("32-bit games only", " ".join(found["notes"]))
+
+    def test_each_program_has_the_copy_beside_it(self):
+        self.launcher_game()
+        tiny(self.game / "bin" / "need.dll", "x.dll")
+        with open(self.game / "bin" / "game.exe", "ab") as f:
+            f.write(b"\0need.dll\0")
+        found = port_setup.scan(self.game, "bin/game.exe", "launcher.exe")
+        self.assertIn("bin/need.dll", [f["path"] for g in found["groups"] for f in g["files"]])
+        self.assertIn("need.dll", [f["path"] for f in found["launcher_files"]])
+
     def test_presets_are_understood(self):
         for path in sorted((ROOT / "games").glob("*.args")):
             with self.subTest(path.name):
@@ -128,6 +174,24 @@ class SaveTest(Case):
         self.assertEqual(options[options.index("--steam-appid") + 1], "480")
         with self.assertRaisesRegex(SystemExit, "App ID"):
             self.files(settings(self.game, steam="account"))
+
+    def test_launcher(self):
+        plain = self.files(settings(self.game, launch="-w 1"))
+        self.assertEqual((self.tmp / "port" / "port.json").read_text().count("launcher"), 0)
+        with_one = dict(exe="bin/Game.exe", launch="-w 1", launcher="Fun Launcher.exe", launcher_files=["need.dll", "steam_api.dll"])
+        modules, options = self.files(settings(self.game, **with_one))
+        self.assertEqual(modules, ["bin/Game.exe", *plain[0][1:]])      # its folder too: the launcher can have its name
+        self.assertEqual(options[options.index("--launcher") + 1], "Fun Launcher.exe")
+        self.assertEqual([o for i, o in enumerate(options) if options[i - 1] == "--launcher-dll"], ["need.dll"])
+        self.assertFalse([o for o in options if o.startswith("--args")])      # the launcher gives the game its own
+        self.assertIn("steam_api.dll", self.files(settings(self.game, steam="game", **with_one))[1])
+        modules, options = self.files(settings(self.game, skip_launcher=True, **with_one))
+        self.assertEqual((modules[0], options), ("Game.exe", plain[1]))
+        self.assertEqual(json.loads((self.tmp / "port" / "port.json").read_text())["launcher"], "Fun Launcher.exe")
+        for bad in (dict(launcher="loader-test.exe"), dict(launcher="../x.exe"), dict(launcher="-x.exe"), dict(launcher=1),
+                    dict(launcher="x.exe", launcher_files=["../a.dll"]), dict(launcher="x.exe", bits=64), dict(launcher="x.exe", skip_launcher="no")):
+            with self.subTest(bad), self.assertRaises(SystemExit):
+                self.files(settings(self.game, **bad))
 
     def test_files_keep_their_places(self):
         self.files(settings(self.game, files=["c.dll", "a.dll"]))
@@ -239,6 +303,19 @@ class ExportTest(Case):
         self.assertIn("  loader-test.exe\n".strip(), got["settings/translated-files.txt"])
         for text in got.values():
             self.assertNotIn(home, text)
+
+    def test_launcher(self):
+        shutil.copy(LOADER32, self.game / "launcher.exe")
+        tiny(self.game / "need.dll")
+        port = settings(self.game, launcher="launcher.exe", launcher_files=["need.dll"], launch="-w 1")
+        port_setup.save(self.dest, port)
+        port_setup.export(self.dest, self.out)
+        text = {Path(n).name: t for n, t in self.read().items()}
+        for line in ("Starts with:        launcher.exe\n", "Then runs:          loader-test.exe\n", "Launch options:     from the launcher\n"):
+            self.assertIn(line, text["SUMMARY.txt"])
+        self.assertIn("need.dll", text["translated-files.txt"].split("For the launcher")[1])
+        self.assertIn('"launcher": "launcher.exe"', text["port.json"])
+        self.assertIn("launcher.exe, skipped", "\n".join(port_setup.describe({**port, "skip_launcher": True})))
 
     def test_says_when_settings_changed_after_the_build(self):
         (self.dest / "iphone.log").write_text("Steam: x\nBuilt a.app\n")

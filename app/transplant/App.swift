@@ -109,8 +109,29 @@ struct PortView: View {
         Form {
             Section {
                 TextField("Name", text: $port.settings.title)
-                Picker("Program", selection: Binding { port.settings.exe } set: { exe in Task { await port.look(program: exe) } }) {
-                    ForEach(port.scan.programs, id: \.exe) { Text($0.exe).tag($0.exe) }
+                if !port.starters.isEmpty || port.settings.launcher != nil {
+                    Picker("Starts with", selection: Binding { port.settings.launcher ?? "" } set: { exe in Task { await port.start(with: exe) } }) {
+                        Text("The game's own program").tag("")
+                        Divider()
+                        ForEach(port.starters, id: \.exe) { Text($0.exe).tag($0.exe) }
+                    }
+                }
+                Picker(port.settings.launcher == nil ? "Program" : "Then runs",
+                       selection: Binding { port.settings.exe } set: { exe in Task { await port.look(program: exe) } }) {
+                    ForEach(port.scan.programs.filter { $0.exe != port.settings.launcher }, id: \.exe) { Text($0.exe).tag($0.exe) }
+                }
+                if port.settings.launcher != nil {
+                    Toggle(isOn: Binding { port.settings.skipLauncher == true } set: { skip in Task { await port.look(skip: skip) } }) {
+                        Text("Skip the launcher")
+                        Text(port.launcher.isEmpty ? "The game starts directly, with the launch options below."
+                             : "The launcher runs first, and the game starts when it closes. Turn this on if the launcher does not draw its window or does not start the game.")
+                    }
+                } else if let offer = port.offer {
+                    HStack {
+                        Label("\(offer.launcher) looks like a launcher for \(offer.game)", systemImage: "arrow.turn.down.right").foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Start with it") { Task { await port.start(with: offer.launcher) } }
+                    }
                 }
                 LabeledContent("Folder") {
                     HStack {
@@ -127,12 +148,13 @@ struct PortView: View {
             }
             if port.scan.bits == 32 {
                 Section {
+                    if let files = port.launcherGroup { GroupRow(port: port, group: files, launcher: true) }
                     ForEach(port.scan.groups) { GroupRow(port: port, group: $0) }
                 } header: {
                     Text("Files to translate")
                 } footer: {
                     HStack {
-                        Text("\(port.total) files, with the program").foregroundStyle(.secondary)
+                        Text("\(port.total) \(port.total == 1 ? "file" : "files"), with the program\(port.launcher.isEmpty ? "" : "s")").foregroundStyle(.secondary)
                         Spacer()
                         if port.looking { ProgressView().controlSize(.small) }
                         Button("Look again") { Task { await port.look() } }
@@ -141,7 +163,8 @@ struct PortView: View {
             }
             SteamSection(port: port)
             Section("Options") {
-                TextField("Launch options", text: $port.settings.launch, prompt: Text("None"))
+                if port.launcher.isEmpty { TextField("Launch options", text: $port.settings.launch, prompt: Text("None")) }
+                else { LabeledContent("Launch options", value: "The launcher sets them") }
                 if port.scan.bits == 32 {
                     Picker("Touch controls act as", selection: $port.settings.touch) {
                         Text("Xbox controller").tag("xinput")
@@ -171,21 +194,23 @@ struct PortView: View {
 }
 
 struct GroupRow: View {
-    var port: Port, group: FileGroup
+    var port: Port, group: FileGroup, launcher = false
     @State private var open = false
+    func isOn(_ f: GameFile) -> Bool { launcher ? port.isOnForLauncher(f) : port.isOn(f) }
+    func askers(_ f: GameFile) -> [String] { launcher ? port.launcherAskers(f) : port.askers(f) }
 
     var body: some View {
-        let on = group.files.filter(port.isOn).count
+        let on = group.files.filter(isOn).count
         DisclosureGroup(isExpanded: $open) {
-            ForEach(group.files) { FileRow(port: port, file: $0) }
+            ForEach(group.files) { FileRow(port: port, file: $0, launcher: launcher) }
         } label: {
-            Toggle(isOn: Binding { on > 0 } set: { port.set(group, $0) }) {
+            Toggle(isOn: Binding { on > 0 } set: { launcher ? port.setForLauncher(group.files, $0) : port.set(group, $0) }) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading) {
                         Text(group.title)
                         Text(group.detail).font(.callout).foregroundStyle(.secondary)
-                        ForEach(group.files.filter { !port.isOn($0) && !port.askers($0).isEmpty }) { f in
-                            Label("\(f.name) is off, but \(port.askers(f).prefix(3).formatted()) needs it to start", systemImage: "exclamationmark.triangle")
+                        ForEach(group.files.filter { !isOn($0) && !askers($0).isEmpty }) { f in
+                            Label("\(f.name) is off, but \(askers(f).prefix(3).formatted()) needs it to start", systemImage: "exclamationmark.triangle")
                                 .font(.callout).foregroundStyle(.orange)
                         }
                     }
@@ -198,9 +223,10 @@ struct GroupRow: View {
 }
 
 struct FileRow: View {
-    var port: Port, file: GameFile
+    var port: Port, file: GameFile, launcher = false
+    var on: Bool { launcher ? port.isOnForLauncher(file) : port.isOn(file) }
     var body: some View {
-        Toggle(isOn: Binding { port.isOn(file) } set: { port.set(file, $0) }) {
+        Toggle(isOn: Binding { on } set: { launcher ? port.setForLauncher([file], $0) : port.set(file, $0) }) {
             Text(file.name).help(file.path)
             if !note.isEmpty { Text(note) }
         }
@@ -208,8 +234,8 @@ struct FileRow: View {
     }
     var note: String {
         if file.own { return "Transplant's own version is used first" }
-        if port.isOn(file) { return "" }
-        let askers = port.askers(file)
+        if on { return "" }
+        let askers = launcher ? port.launcherAskers(file) : port.askers(file)
         return askers.isEmpty ? "" : "\(askers.prefix(3).formatted()) asks for this when it starts"
     }
 }
@@ -250,6 +276,7 @@ struct SteamSection: View {
         if port.settings.steam == "game", let own { return "This build uses the game's \(own). None of Transplant's Steam code goes in." }
         return (port.settings.steam == "account" ? "This build uses Transplant's Steam code." : "This build uses Transplant's stand-in for Steam.")
             + (own.map { " The game's \($0) is not used." } ?? "")
+            + (port.settings.steam == "account" && !port.launcher.isEmpty ? " The launcher runs without Steam." : "")
     }
 
     func choice(_ id: String, _ title: String, _ detail: String) -> some View {

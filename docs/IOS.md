@@ -256,7 +256,7 @@ python3 tools/build_ios.py <game folder> <new folder> bin/Game.exe --auto \
     --launcher Launcher.exe --launcher-auto --sdk iphoneos --build
 ```
 
-The EXE is always the game. `--launcher` names the program that runs before it. List its DLLs with one `--launcher-dll` each, or let `--launcher-auto` find them. If a launcher and its game have different DLLs of the same name in their own folders, each gets the one beside it.
+The EXE is always the game. `--launcher` names the program that runs before it. List its DLLs with one `--launcher-dll` each, or let `--launcher-auto` find the ones it imports or names. If a launcher and its game have different DLLs of the same name in their own folders, each gets the one beside it.
 
 The launcher runs first. When it asks Windows to start the game (`CreateProcess`, `ShellExecute`), the app notes the command line, the folder and the environment and returns handles as Windows does. When the launcher ends, the app stops what is left of it and starts the game with them. Files and registry values carry over, and nothing else does. **Relaunch** after the game starts the game again, without the launcher.
 

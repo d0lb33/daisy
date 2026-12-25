@@ -1,5 +1,5 @@
 // Only in a test build (build.sh --test): opens a game, tries the choices, builds, and writes pictures of its own window.
-//   TRANSPLANT_GAMES=<empty folder> SNAPSHOT_DIR=<folder> SNAPSHOT_GAME=<game folder> [SNAPSHOT_BUILD=mac|iphone]
+//   TRANSPLANT_GAMES=<empty folder> SNAPSHOT_DIR=<folder> SNAPSHOT_GAME=<game folder> [SNAPSHOT_BUILD=mac|iphone] [SNAPSHOT_LAUNCHER=1]
 import AppKit
 
 @MainActor enum Snapshot {
@@ -38,6 +38,16 @@ import AppKit
         form?.documentView?.scroll(.zero)
         port.settings.steam = "account"; await shot("5-account")
         port.settings.steam = "game"; await shot("6-own-files")
+        if env["SNAPSHOT_LAUNCHER"] != nil {
+            func state(_ what: String) { print("\(what): starts with \(port.launcher), then \(port.settings.exe), files \(port.settings.launcherFiles ?? []), \(port.total) in all \(port.problem)") }
+            port.settings.steam = "none"
+            print("offer: \(String(describing: port.offer))")
+            await port.look(program: "launcher.exe"); print("offer for the launcher itself: \(String(describing: port.offer))"); await shot("6-offer")
+            await port.start(with: "launcher.exe"); state("set"); await shot("6-launcher")
+            await port.look(program: "bin/child.exe"); state("another game")
+            await port.look(skip: true); state("skipped"); await shot("6-skipped")
+            await port.look(skip: false); state("not skipped")
+        }
         if let g = port.scan.groups.first(where: { $0.id == "tools" }) { port.set(g, true) }
         let named = port.settings.title
         port.settings.title = " "; try? await Task.sleep(for: .seconds(1)); await shot("7-problem")

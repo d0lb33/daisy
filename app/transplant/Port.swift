@@ -14,18 +14,29 @@ struct GameFile: Codable, Hashable, Identifiable {
 struct FileGroup: Codable, Hashable, Identifiable { var id: String, title: String, detail: String, files: [GameFile] }
 
 struct Scan: Codable {
-    struct Program: Codable, Hashable { var exe: String, why: String }
+    // Optional: not in a scan.json from before launchers
+    struct Program: Codable, Hashable {
+        var exe: String, why: String
+        var opens: [String]?    // the programs it names, the likeliest game first
+        var launcher: Bool?     // its name says it starts another program
+        var problem: String?    // why it cannot start a game here, or empty
+    }
     struct Steam: Codable {
         var files: [GameFile], appID: Int, choices: [String: String]
         enum CodingKeys: String, CodingKey { case files, appID = "app_id", choices }
     }
     struct Suggested: Codable {
-        var steam: String, launch: String, touch: String, menuEscape: Bool
-        enum CodingKeys: String, CodingKey { case steam, launch, touch, menuEscape = "menu_escape" }
+        var steam: String, launch: String, touch: String, menuEscape: Bool, launcher: String?
+        enum CodingKeys: String, CodingKey { case steam, launch, touch, menuEscape = "menu_escape", launcher }
     }
     var folder: String, title: String, bits: Int, engine: String, bytes: Int64, count: Int, exe: String
     var programs: [Program], groups: [FileGroup], stop: String, notes: [String], preset: String
     var steam: Steam, suggested: Suggested, port: String
+    var launcher: String?, launcherFiles: [GameFile]?   // what this scan looked at as the launcher, and its libraries
+    enum CodingKeys: String, CodingKey {
+        case folder, title, bits, engine, bytes, count, exe, programs, groups, stop, notes, preset, steam, suggested, port, launcher
+        case launcherFiles = "launcher_files"
+    }
 }
 
 /// port.json. tools/port_setup.py checks it and writes the .args files from it.
@@ -33,9 +44,12 @@ struct Settings: Codable, Equatable {
     var folder: String, exe: String, title: String, bits: Int, files: [String]
     var steam: String, steamAppID: Int, launch: String, touch: String, menuEscape: Bool
     var gameFiles: String   // blocks, plain, none or inside
+    // Left out of the file for a game without a launcher
+    var launcher: String?, skipLauncher: Bool?, launcherFiles: [String]?
     enum CodingKeys: String, CodingKey {
         case folder, exe, title, bits, files, steam, steamAppID = "steam_app_id", launch, touch
         case menuEscape = "menu_escape", gameFiles = "game_files"
+        case launcher, skipLauncher = "skip_launcher", launcherFiles = "launcher_files"
     }
 }
 
@@ -72,10 +86,19 @@ enum Tool {
         return p
     }
 
+    /// Starts it. The semaphore is signaled when it ends: waitUntilExit can miss that on a thread that is not the main one, and
+    /// then waits for good.
+    static func start(_ p: Process) throws -> DispatchSemaphore {
+        let ended = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in ended.signal() }
+        try p.run()
+        return ended
+    }
+
     static func run(_ arguments: [String], input: Data? = nil) async throws -> Data {
         let p = try process(arguments), out = Pipe(), err = Pipe(), stdin = Pipe()
         p.standardOutput = out; p.standardError = err; p.standardInput = stdin
-        try p.run()
+        let ended = try start(p)
         return try await withCheckedThrowingContinuation { done in
             DispatchQueue.global().async {
                 if let input { try? stdin.fileHandleForWriting.write(contentsOf: input) }
@@ -85,7 +108,7 @@ enum Tool {
                 DispatchQueue.global().async(group: reading) { said = err.fileHandleForReading.readDataToEndOfFile() }
                 let data = out.fileHandleForReading.readDataToEndOfFile()
                 reading.wait()
-                p.waitUntilExit()
+                ended.wait()
                 if p.terminationStatus == 0 { done.resume(returning: data); return }
                 let last = String(decoding: said, as: UTF8.self).split(separator: "\n").last.map(String.init)
                 done.resume(throwing: Failure(errorDescription: last ?? "The tools stopped without saying why"))
@@ -149,6 +172,22 @@ enum Tool {
                  menuEscape: s.suggested.menuEscape, gameFiles: "blocks")
     }
 
+    /// The program that runs before the game in a build, or "".
+    var launcher: String { settings.skipLauncher == true ? "" : settings.launcher ?? "" }
+    var launcherGroup: FileGroup? {
+        guard !launcher.isEmpty, let files = scan.launcherFiles, !files.isEmpty else { return nil }
+        return FileGroup(id: "launcher", title: "Launcher files", detail: "For \((launcher as NSString).lastPathComponent). Files of the game that it does not mention start switched off", files: files)
+    }
+    /// Programs that can start this one. One that cannot run here is left out, and the scan's notes say why.
+    var starters: [Scan.Program] { scan.bits == 32 ? scan.programs.filter { $0.exe != settings.exe && $0.problem ?? "" == "" } : [] }
+    /// A launcher to offer, and the game it would start: the program picked now, if it names another, else the scan's guess.
+    var offer: (launcher: String, game: String)? {
+        guard settings.launcher == nil, scan.bits == 32 else { return nil }
+        if let now = scan.programs.first(where: { $0.exe == settings.exe }), now.launcher == true, now.problem == "", let game = now.opens?.first { return (now.exe, game) }
+        guard let guess = scan.suggested.launcher, !guess.isEmpty else { return nil }
+        return (guess, settings.exe)
+    }
+
     var building: Bool { if case .building = phase { true } else { false } }
     func isOn(_ f: GameFile) -> Bool { settings.files.contains { $0.lowercased() == f.id } }
     /// The files being translated that ask for this one when they start, unless Transplant answers for it.
@@ -164,7 +203,15 @@ enum Tool {
         if on { files += g.files.map(\.name) }
         settings.files = files
     }
-    var total: Int { 1 + settings.files.count + (settings.steam == "game" ? 1 : 0) }
+    func isOnForLauncher(_ f: GameFile) -> Bool { (settings.launcherFiles ?? []).contains { $0.lowercased() == f.id } }
+    func setForLauncher(_ files: [GameFile], _ on: Bool) {
+        let kept = (settings.launcherFiles ?? []).filter { n in !files.contains { $0.id == n.lowercased() } }
+        settings.launcherFiles = kept + (on ? files.map(\.name) : [])
+    }
+    func launcherAskers(_ f: GameFile) -> [String] {
+        f.own ? [] : f.askedBy.filter { a in a == (launcher as NSString).lastPathComponent.lowercased() || (settings.launcherFiles ?? []).contains { $0.lowercased() == a } }
+    }
+    var total: Int { 1 + settings.files.count + (settings.steam == "game" ? 1 : 0) + (launcher.isEmpty ? 0 : 1 + (settings.launcherFiles ?? []).count) }
 
     private func saveSoon() {
         saving?.cancel()
@@ -187,12 +234,23 @@ enum Tool {
         }
     }
 
+    /// Run a program before the game, or none (""). The game stays the one picked if the launcher names it, or names none.
+    func start(with first: String) async {
+        if !first.isEmpty, scan.programs.first(where: { $0.exe == first })?.opens == nil { await look() }   // a scan from before launchers
+        let names = scan.programs.first { $0.exe == first }?.opens ?? []
+        await look(program: first.isEmpty || names.isEmpty || names.contains(settings.exe) ? nil : names[0], launcher: first)
+    }
+
     /// Look at the folder again. Choices that still apply stay. Another program starts from its own suggestions.
-    func look(program: String? = nil) async {
+    func look(program: String? = nil, launcher: String? = nil, skip: Bool? = nil) async {
         looking = true
         defer { looking = false }
         do {
-            var found = try JSONDecoder().decode(Scan.self, from: try await Tool.run(["scan", settings.folder, "--exe", program ?? settings.exe]))
+            let game = program ?? settings.exe, first = (launcher ?? settings.launcher).flatMap { $0.isEmpty || $0 == game ? nil : $0 }
+            let skipping = first != nil && (skip ?? (first == settings.launcher && settings.skipLauncher == true))
+            var asked = ["scan", settings.folder, "--exe", game]
+            if let first, !skipping { asked += ["--launcher", first] }
+            var found = try JSONDecoder().decode(Scan.self, from: try await Tool.run(asked))
             found.port = place.path
             let old = settings, before = Set((scan.groups.flatMap(\.files) + scan.steam.files).map(\.id))
             var new = Port.first(found)
@@ -201,9 +259,16 @@ enum Tool {
                 new.files = now.filter { f in before.contains(f.id) ? isOn(f) : f.on && f.id != "steam_api.dll" }.map(\.name)
                 new.steam = found.steam.choices[old.steam] == "" ? old.steam : "none"
                 new.steamAppID = old.steamAppID; new.launch = old.launch; new.touch = old.touch
-                new.menuEscape = old.menuEscape; new.gameFiles = old.gameFiles
+                new.menuEscape = old.menuEscape
             }
-            new.title = old.title
+            new.title = old.title; new.gameFiles = old.gameFiles
+            if let first, found.bits == 32 {
+                new.launcher = first; new.skipLauncher = skipping ? true : nil
+                let same = first == old.launcher && old.launcherFiles != nil
+                let known = scan.launcher == first ? Set((scan.launcherFiles ?? []).map(\.id)) : nil     // nil: skipped until now
+                new.launcherFiles = skipping ? (same ? old.launcherFiles : nil)
+                    : (found.launcherFiles ?? []).filter { f in same && known?.contains(f.id) ?? true ? isOnForLauncher(f) : f.on }.map(\.name)
+            }
             scan = found; settings = new
             if found.bits == 64 { target = "iphone" }
             saveSoon()
@@ -219,7 +284,7 @@ enum Tool {
         do {
             let p = try Tool.process(["build", place.path, "--for", target]), pipe = Pipe()
             p.standardOutput = pipe; p.standardError = pipe; p.standardInput = FileHandle.nullDevice
-            try p.run()
+            let ended = try Tool.start(p)
             running = p
             var last = "", finished: Finished?
             for try await line in pipe.fileHandleForReading.bytes.lines {
@@ -234,7 +299,7 @@ enum Tool {
                     if log.count > 1500 { log.removeFirst(500) }
                 }
             }
-            await Task.detached { p.waitUntilExit() }.value
+            await withCheckedContinuation { c in DispatchQueue.global().async { ended.wait(); c.resume() } }
             running = nil
             if stopped { phase = .idle } else if p.terminationStatus == 0, let finished { phase = .done(finished) } else { phase = .failed(last) }
         } catch { running = nil; phase = .failed(error.localizedDescription) }
@@ -305,6 +370,7 @@ enum Tool {
                 return
             }
             let port = Port(scan: found)
+            if port.launcher != found.launcher ?? "" { await port.look() }   // settings kept from before it left the list
             ports.append(port); selected = port
         } catch { problem = error.localizedDescription }
     }
