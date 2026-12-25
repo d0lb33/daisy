@@ -175,6 +175,8 @@ Check `~/Library/Application Support/DAISY/last-build.log`, `~/Library/Logs/DAIS
 
 ### When the Mac needs Transplant's fixes
 
+For a native Windows x64 game on Apple silicon, [save an ARM64 snapshot at conversion time](MAC64-REBUILD.md) to rebuild the sandboxed Mac runtime without translating the game again.
+
 The fork builds both the PE32 Mac executable and the iOS host. Use the installed application's prepared `data` tree as a source for a separate copy. `--auto` can add redistributables to the folder it scans.
 
 ```bash

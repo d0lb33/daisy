@@ -88,6 +88,9 @@ static void free_report(char *err, size_t cap) {
     if (k < cap) vmf_text(err + k, cap - k, &both, "\n");
 }
 #endif
+#if defined(DAISY_MAC_RESOURCE_IMAGES) && !TARGET_OS_IOS
+#include "mac_images.h"
+#endif
 int w64_map_images(char *err, size_t errcap) {
     if (!app_a64) return 0;
     for (const a64_reg *r = app_a64; r->m; r++) {
@@ -109,9 +112,20 @@ int w64_map_images(char *err, size_t errcap) {
             if (err && errcap) snprintf(err, errcap, "%s: address %#llx unavailable (got %p)", r->m->name, (unsigned long long)r->m->base, p);
             return -1;
         }
+#ifndef DAISY_MAC_RESOURCE_IMAGES
         memcpy(p, r->img, r->m->size);
 #endif
+#endif
     }
+#if defined(DAISY_MAC_RESOURCE_IMAGES) && !TARGET_OS_IOS
+    /* Reserve all preferred addresses before file I/O can allocate buffers. */
+    for (const a64_reg *r = app_a64; r->m; r++) {
+        if (load_image_resource((void *)r->m->base, r->m->size, (unsigned)(r - app_a64))) {
+            if (err && errcap) snprintf(err, errcap, "%s: invalid or missing image resource", r->m->name);
+            return -1;
+        }
+    }
+#endif
     return 0;
 }
 #ifndef DAISY_EXTERNAL_W64_IMAGES
@@ -231,6 +245,9 @@ static __attribute__((noreturn)) void resume(cpu_t *c) {
 
 /* ---------------------------------------------------------------- the dispatcher */
 static __attribute__((noreturn)) void no_code(cpu_t *c, uint64_t a) {
+#if defined(DAISY_MAC_RESOURCE_IMAGES) && !TARGET_OS_IOS
+    report_missing_block(reg_at(a), a);
+#endif
     fprintf(stderr, "w64: no code at %#llx (rsp %#llx, return address %#llx)\n", (unsigned long long)a, (unsigned long long)c->r[4], (unsigned long long)LD64(0, c->r[4]));
     fflush(0); _exit(73);
 }

@@ -137,11 +137,31 @@ M(ID3D12Device, CreateSharedHandle, uint32_t, t12 *t, void *o, void *a, uint32_t
 M(ID3D12Device, OpenSharedHandle, uint32_t, t12 *t, void *h, const void *iid, void **o) { *o = 0; return E_FAIL; }
 M(ID3D12Device, CheckFeatureSupport, uint32_t, t12 *t, uint32_t f, uint32_t *d, uint32_t n) {
     if (g12trace) fprintf(stderr, "d3d12: feature %u (%u bytes)\n", f, n);
+    /* Win64 sizeof(D3D12_FEATURE_DATA_*) by D3D12_FEATURE. A zero is unsupported.
+       In particular, FEATURE_LEVELS has an aligned pointer and trailing padding. */
+    static const uint8_t sizes[] = {
+        [0]=60, [1]=16, [2]=24, [3]=12, [4]=16, [5]=8, [6]=8, [7]=4, [8]=24,
+        [12]=4, [16]=20, [18]=8, [19]=4, [20]=12, [21]=20, [22]=4, [23]=12,
+        [24]=8, [25]=8, [27]=12, [28]=8, [30]=20, [32]=8, [36]=4, [37]=24,
+        [39]=8, [40]=4, [41]=12, [42]=24, [43]=12, [44]=8, [45]=8, [46]=8,
+        [47]=4, [48]=40, [49]=8, [50]=4, [51]=32, [52]=4, [53]=16, [54]=4,
+        [55]=24, [56]=4, [57]=4, [59]=16
+    };
+    if (!d || f >= sizeof sizes || !sizes[f] || n != sizes[f]) return E_INVALIDARG;
     switch (f) {
-    case 0: { uint32_t v[15] = {0, 1, 0, 0, 3, 1, 1, 0, 0, 40, 0, 0, 0, 1, 2}; memcpy(d, v, n < 60 ? n : 60); return 0; }
+    case 0: { uint32_t v[15] = {0, 1, 0, 0, 3, 1, 1, 0, 0, 40, 0, 0, 0, 1, 2}; memcpy(d, v, sizeof v); return 0; }
     case 1: d[1] = 0; d[2] = 0; d[3] = 0; return 0;
-    case 16: d[1] = 0; d[2] = 0; d[3] = 0; if (n >= 20) d[4] = 0; return 0;
-    case 2: { uint32_t c = d[0], m = 0; const uint32_t *l = *(uint32_t **)(d + 2); for (uint32_t i = 0; i < c; i++) if (l[i] <= 0xc100 && l[i] > m) m = l[i]; d[4] = m; return m ? 0 : E_INVALIDARG; }
+    case 16: d[1] = 0; d[2] = 0; d[3] = 0; d[4] = 0; return 0;
+    case 2: {
+        const uint32_t *levels;
+        memcpy(&levels, d + 2, sizeof levels);
+        if (!d[0] || !levels) return E_INVALIDARG;
+        uint32_t best = 0;
+        for (uint32_t i = 0; i < d[0]; i++)
+            if (levels[i] <= 0xc100 && levels[i] > best) best = levels[i];
+        d[4] = best;
+        return best ? 0 : E_INVALIDARG;
+    }
     case 3: { fmtinfo q = fi(d[0], 0), z = fi(d[0], 1); if (q.pf == MTLPixelFormatInvalid && z.pf == MTLPixelFormatInvalid && d[0] != 0) { d[1] = d[2] = 0; return E_FAIL; } d[1] = q.blk == 4 ? 0x00c3c7f0 & 0x7f0 : 0xfffff7ff; d[2] = q.blk == 4 ? 0 : 0x3ff; if (z.pf == q.pf || !z.pf) ; if (d[0] == 0) d[1] = 1; return 0; }
     case 4: d[3] = [g_dev supportsTextureSampleCount:d[1]] ? 1 : 0; return 0;
     case 5: ((uint8_t *)d)[4] = d[0] == 44 || d[0] == 45 || d[0] == 19 || d[0] == 20 ? 2 : 1; return 0;
@@ -152,8 +172,11 @@ M(ID3D12Device, CheckFeatureSupport, uint32_t, t12 *t, uint32_t f, uint32_t *d, 
     case 19: d[0] = 0; return 0;
     case 20: d[2] = 1; return 0;
     case 37: memset(d, 0, n); d[2] = 1; d[3] = 1; return 0; /* options 9: 64-bit atomics */
-    case 31: case 10: case 33: case 34: case 35: memset(d, 0, n); return E_INVALIDARG;
-    default: if (f < 60) { memset(d, 0, n); return 0; } return E_INVALIDARG; } }
+    /* Keep the input fields intact when reporting no optional capabilities. */
+    case 24: d[1] = 0; return 0; /* serialization */
+    case 51: d[7] = 0; return 0; /* placed resource support */
+    case 55: case 59: memset(d + 2, 0, n - 8); return 0; /* texture layout, fence barriers */
+    default: memset(d, 0, n); return 0; } }
 /* ---- resources */
 #define RD32(d, o) (*(const uint32_t *)((const uint8_t *)(d) + (o)))
 #define RD64(d, o) (*(const uint64_t *)((const uint8_t *)(d) + (o)))
@@ -202,17 +225,44 @@ M(ID3D12Resource2, GetDesc1, uint8_t *, t12 *t, uint8_t *r) { memcpy(r, t->desc,
 M(ID3D12Resource, GetGPUVirtualAddress, uint64_t, t12 *t) { return t->va; }
 M(ID3D12Resource, GetHeapProperties, uint32_t, t12 *t, uint32_t *h, uint32_t *f) { if (h) { uint32_t v[5] = {t->heap, 0, 0, 1, 1}; memcpy(h, v, 20); } if (f) *f = 0; return 0; }
 /* CPU copies into or out of one subresource of a texture, through a staging buffer, finished before returning (the app orders them with its fences) */
-static uint32_t subres12(t12 *t, uint32_t s, const uint32_t *b, void *p, uint32_t rp, uint32_t dp, int wr) { @autoreleasepool { id<MTLTexture> x = t->tex; if (!x || !p) return E_INVALIDARG;
-    uint32_t mips = (uint32_t)x.mipmapLevelCount, lv = s % mips, sl = s / mips, td = x.textureType == MTLTextureType3D; if (!td && sl >= x.arrayLength) return E_INVALIDARG;
-    uint32_t W = mipd(x.width, lv), H = mipd(x.height, lv), Z = td ? mipd(x.depth, lv) : 1, x0 = b ? b[0] : 0, y0 = b ? b[1] : 0, z0 = b ? b[2] : 0, x1 = b ? b[3] : W, y1 = b ? b[4] : H, z1 = b ? b[5] : Z;
-    if (x1 <= x0 || y1 <= y0 || z1 <= z0 || x1 > W || y1 > H || z1 > Z) return E_INVALIDARG; fmtinfo f = fi(RD32(t->desc, 32), 0); uint32_t blk = f.blk ? f.blk : 1, bpp = f.bpp ? f.bpp : 4;
-    uint64_t rows = (y1 - y0 + blk - 1) / blk, rb = (uint64_t)(x1 - x0 + blk - 1) / blk * bpp, img = rp * rows; if (rp < rb) return E_INVALIDARG; if (z1 - z0 > 1 && dp < img) return E_INVALIDARG; if (z1 - z0 > 1) img = dp;
-    id<MTLBuffer> g = [g_dev newBufferWithLength:img * (z1 - z0) options:MTLResourceStorageModeShared]; if (!g) return 0x8007000eu; [g autorelease];
-    for (uint32_t z = 0; wr && z < z1 - z0; z++) memcpy((uint8_t *)g.contents + img * z, (const uint8_t *)p + (uint64_t)dp * z, img);
-    id<MTLCommandBuffer> c = [g12q[0] commandBuffer]; id<MTLBlitCommandEncoder> e = [c blitCommandEncoder]; MTLOrigin o = {x0, y0, z0}; MTLSize sz = {x1 - x0, y1 - y0, z1 - z0};
-    if (wr) [e copyFromBuffer:g sourceOffset:0 sourceBytesPerRow:rp sourceBytesPerImage:img sourceSize:sz toTexture:x destinationSlice:td ? 0 : sl destinationLevel:lv destinationOrigin:o];
-    else [e copyFromTexture:x sourceSlice:td ? 0 : sl sourceLevel:lv sourceOrigin:o sourceSize:sz toBuffer:g destinationOffset:0 destinationBytesPerRow:rp destinationBytesPerImage:img];
-    [e endEncoding]; [c commit]; [c waitUntilCompleted]; for (uint32_t z = 0; !wr && z < z1 - z0; z++) memcpy((uint8_t *)p + (uint64_t)dp * z, (uint8_t *)g.contents + img * z, img); return 0; } }
+/* Guest pitches are distances, not byte counts. There may be no padding after the last row.
+   Keep the Metal buffer tightly packed even when copying a box from a much larger image. */
+static void copyrows12(uint8_t *dst, uint64_t dstpitch, const uint8_t *src, uint64_t srcpitch, uint64_t bytes, uint64_t rows) {
+    if (dstpitch == bytes && srcpitch == bytes) { memcpy(dst, src, bytes * rows); return; }
+    for (uint64_t y = 0; y < rows; y++) memcpy(dst + y * dstpitch, src + y * srcpitch, bytes);
+}
+static uint32_t subres12(t12 *t, uint32_t s, const uint32_t *b, void *p, uint32_t rp, uint32_t dp, int wr) { @autoreleasepool {
+    id<MTLTexture> x = t->tex;
+    if (!x) return E_INVALIDARG;
+    uint32_t mips = (uint32_t)x.mipmapLevelCount, lv = s % mips, sl = s / mips, td = x.textureType == MTLTextureType3D;
+    if (sl >= (td ? 1 : x.arrayLength)) return E_INVALIDARG;
+    uint32_t W = mipd(x.width, lv), H = mipd(x.height, lv), Z = td ? mipd(x.depth, lv) : 1;
+    uint32_t x0 = b ? b[0] : 0, y0 = b ? b[1] : 0, z0 = b ? b[2] : 0, x1 = b ? b[3] : W, y1 = b ? b[4] : H, z1 = b ? b[5] : Z;
+    if (x1 <= x0 || y1 <= y0 || z1 <= z0) return 0;
+    if (!p || x1 > W || y1 > H || z1 > Z) return E_INVALIDARG;
+    fmtinfo f = fi(RD32(t->desc, 32), 0);
+    uint32_t blk = f.blk ? f.blk : 1, bpp = f.bpp ? f.bpp : 4;
+    uint64_t rows = (y1 - y0 + blk - 1) / blk, rb = (uint64_t)(x1 - x0 + blk - 1) / blk * bpp;
+    uint64_t img = rb * rows, depth = z1 - z0;
+    if (rp < rb || (depth > 1 && dp < (rows - 1) * rp + rb)) return E_INVALIDARG;
+    id<MTLBuffer> g = [g_dev newBufferWithLength:img * depth options:MTLResourceStorageModeShared];
+    if (!g) return 0x8007000eu;
+    [g autorelease];
+    uint8_t *stage = g.contents;
+    if (wr) for (uint64_t z = 0; z < depth; z++)
+        copyrows12(stage + z * img, rb, (const uint8_t *)p + z * dp, rp, rb, rows);
+    id<MTLCommandBuffer> c = [g12q[0] commandBuffer];
+    id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
+    MTLOrigin o = {x0, y0, z0};
+    MTLSize sz = {x1 - x0, y1 - y0, depth};
+    if (wr) [e copyFromBuffer:g sourceOffset:0 sourceBytesPerRow:rb sourceBytesPerImage:img sourceSize:sz toTexture:x destinationSlice:sl destinationLevel:lv destinationOrigin:o];
+    else [e copyFromTexture:x sourceSlice:sl sourceLevel:lv sourceOrigin:o sourceSize:sz toBuffer:g destinationOffset:0 destinationBytesPerRow:rb destinationBytesPerImage:img];
+    [e endEncoding]; [c commit]; [c waitUntilCompleted];
+    if (c.status != MTLCommandBufferStatusCompleted) return E_FAIL;
+    if (!wr) for (uint64_t z = 0; z < depth; z++)
+        copyrows12((uint8_t *)p + z * dp, rp, stage + z * img, rb, rb, rows);
+    return 0;
+} }
 M(ID3D12Resource, WriteToSubresource, uint32_t, t12 *t, uint32_t s, const uint32_t *b, const void *p, uint32_t r, uint32_t d) { return subres12(t, s, b, (void *)p, r, d, 1); }
 M(ID3D12Resource, ReadFromSubresource, uint32_t, t12 *t, void *p, uint32_t r, uint32_t d, uint32_t s, const uint32_t *b) { return subres12(t, s, b, p, r, d, 0); }
 M(ID3D12Resource1, GetProtectedResourceSession, uint32_t, t12 *t, const void *i, void **o) { *o = 0; return 0x887a0002u; }

@@ -265,9 +265,20 @@ static int defer_load(const w64_mod *m) {
     extern const w64_mod *w64_main; if (t_force || !w64_main || m == w64_main || getenv("W64_EAGER")) return 0;
     int i = app_index(m->name); if (i < 0) return 0;
     pthread_mutex_lock(&g_ldm);
-    if (!g_needok) { g_needok = 1; int k = app_index(w64_main->name); if (k >= 0) g_need[k] = 1; need_of(w64_main);
-        for (int j = 0; j < W64_MAXMODS && app_mods[j]; j++) if (!strncasecmp(app_mods[j]->name, "vcruntime", 9)) g_need[j] = 1; }   /* C++ exceptions find their handler there by name */
-    int r = !g_need[i] && g_ndefer < W64_MAXMODS; if (r) g_defer[g_ndefer++] = m;
+    if (!g_needok) {
+        int k = app_index(w64_main->name);
+        if (k >= 0) g_need[k] = 1;
+        need_of(w64_main);
+        /* A required DLL's process-attach callback can open a later optional DLL.
+           Register the whole deferred set before the first callback. A module
+           consumed by load_deferred must not be queued again by the startup loop. */
+        for (int j = 0; j < W64_MAXMODS && app_mods[j]; j++) {
+            if (!strncasecmp(app_mods[j]->name, "vcruntime", 9)) g_need[j] = 1;
+            if (!g_need[j]) g_defer[g_ndefer++] = app_mods[j];
+        }
+        g_needok = 1;
+    }
+    int r = !g_need[i];
     pthread_mutex_unlock(&g_ldm); return r;
 }
 /* the program opens a library that waits: bind and start it now (and, through its imports, what it links to) */
