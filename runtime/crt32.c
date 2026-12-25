@@ -186,7 +186,12 @@ CRT(strpbrk) { return A32(strpbrk(S(0), S(1))); }
 CRT(strxfrm) { size_t n = strlen(S(1)); if (a[0] && a[2]) snprintf(S(0), a[2], "%s", S(1)); return (uint32_t)n; }
 static __thread char *t_tok;
 CRT(strtok) { return A32(strtok_r(a[0] ? S(0) : 0, S(1), &t_tok)); }
-CRT(strtok_s) { char *c = P(*(uint32_t *)P(a[2])); char *r = strtok_r(a[0] ? S(0) : 0, S(1), &c); *(uint32_t *)P(a[2]) = A32(c); return A32(r); }
+/* Microsoft's keeps its place at the end of the string, where a program may ask again; strtok_r's becomes null there */
+CRT(strtok_s) {
+    uint32_t *ctx = P(a[2]); char *s = a[0] ? S(0) : *ctx ? P(*ctx) : 0; if (!s) return 0;
+    s += strspn(s, S(1)); char *e = s + strcspn(s, S(1)); uint32_t r = *s ? A32(s) : 0;
+    if (*e) *e++ = 0; *ctx = A32(e); return r;
+}
 CRT(_strdup) { return a[0] ? A32(lodup(S(0))) : 0; }
 CRT(_strlwr) { for (char *s = S(0); *s; s++) *s = (char)tolower((uint8_t)*s); return a[0]; }
 CRT(_strupr) { for (char *s = S(0); *s; s++) *s = (char)toupper((uint8_t)*s); return a[0]; }
@@ -288,7 +293,7 @@ static wc *wtok(wc *s, const wc *d, wc **ctx) {
     wc *b = s; while (*s && !win(*s, d)) s++; if (*s) *s++ = 0; *ctx = s; return b;
 }
 CRT(wcstok) { return A32(wtok(a[0] ? WS(0) : 0, WS(1), &t_wtok)); }
-CRT(wcstok_s) { wc *c = P(*(uint32_t *)P(a[2])); wc *r = wtok(a[0] ? WS(0) : 0, WS(1), &c); *(uint32_t *)P(a[2]) = A32(c); return A32(r); }
+CRT(wcstok_s) { uint32_t at = *(uint32_t *)P(a[2]); wc *c = at ? P(at) : 0; wc *r = wtok(a[0] ? WS(0) : 0, WS(1), &c); *(uint32_t *)P(a[2]) = c ? A32(c) : 0; return r ? A32(r) : 0; }
 CRT(_wcsdup) { return a[0] ? A32(lowdup(WS(0))) : 0; }
 CRT(_wcslwr) { for (wc *s = WS(0); *s; s++) *s = (wc)wlower(*s); return a[0]; }
 CRT(_wcsupr) { for (wc *s = WS(0); *s; s++) *s = (wc)wupper(*s); return a[0]; }

@@ -1057,7 +1057,35 @@ NATIVE(user32, GetAsyncKeyState, 1) {
 }
 NATIVE(user32, GetKeyState, 1) { return a[0] < 256 && pe2_vk[a[0]] ? 0x8000u : 0u; }
 NATIVE(user32, GetKeyboardState, 1) { if (!a[0]) return 0; memcpy(P(a[0]), pe2_vk, 256); return 1; }
-NATIVE(user32, MapVirtualKeyA, 2) { return a[0]; }
+/* A key's place on the board (scan code), its virtual key, or the character on it: the US layout of hidToWin. */
+static uint32_t mapKey(uint32_t code, uint32_t type) {
+    static const struct { uint8_t vk, base, shift; } marks[] = {{0xba,';',':'},{0xbb,'=','+'},{0xbc,',','<'},{0xbd,'-','_'},{0xbe,'.','>'},
+        {0xbf,'/','?'},{0xc0,'`','~'},{0xdb,'[','{'},{0xdc,'\\','|'},{0xdd,']','}'},{0xde,'\'','"'}};
+    if (type == 2 || type == 5) {               // the character, 5 with Shift (5 is ours)
+        if (code >= '0' && code <= '9') return type == 5 ? (uint32_t)")!@#$%^&*("[code - '0'] : code;
+        for (size_t i = 0; i < sizeof marks / sizeof *marks; ++i) if (marks[i].vk == code) return type == 5 ? marks[i].shift : marks[i].base;
+        return (code >= 'A' && code <= 'Z') || code == 8 || code == 9 || code == 13 || code == 27 || code == 32 ? code : 0;
+    }
+    for (int hid = UIKeyboardHIDUsageKeyboardA; hid <= UIKeyboardHIDUsageKeyboardRightAlt; ++hid) {
+        uint8_t vk = 0, scan = 0;
+        if (!hidToWin(hid, &vk, &scan)) continue;
+        if ((type == 0 || type == 4) && (vk == code || (code >= 0xa0 && code <= 0xa5 && vk == 0x10 + (code - 0xa0) / 2))) return scan & 0x7f;
+        if ((type == 1 || type == 3) && (scan & 0x7f) == (code & 0x7f)) return vk;
+    }
+    return 0;
+}
+NATIVE(user32, MapVirtualKeyA, 2) { return mapKey(a[0], a[1]); }
+NATIVE(user32, MapVirtualKeyW, 2) { return mapKey(a[0], a[1]); }
+NATIVE(user32, ToAscii, 5) {        // key, scan code, the state of all keys, where the character goes
+    const uint8_t *keys = a[2] ? P(a[2]) : pe2_vk;
+    bool shift = keys[0x10] & 0x80, letter = a[0] >= 'A' && a[0] <= 'Z';
+    uint32_t c = mapKey(a[0], shift && !letter ? 5 : 2);
+    if (!c || !a[3] || (a[1] & 0x8000)) return 0;           // 0x8000: the key goes up
+    if (letter && (keys[0x11] & 0x80)) c -= 64;
+    else if (letter && shift == !!(keys[0x14] & 1)) c += 32;
+    *(uint16_t *)P(a[3]) = (uint16_t)c;
+    return 1;
+}
 NATIVE(user32, GetCursorPos, 1) {
     if (!a[0]) return 0;
     pthread_mutex_lock(&g_qlock);
