@@ -249,6 +249,10 @@ static __attribute__((noreturn)) void no_code(cpu_t *c, uint64_t a) {
     report_missing_block(reg_at(a), a);
 #endif
     fprintf(stderr, "w64: no code at %#llx (rsp %#llx, return address %#llx)\n", (unsigned long long)a, (unsigned long long)c->r[4], (unsigned long long)LD64(0, c->r[4]));
+    if (getenv("W64_NOCODE_REGS")) {
+        static const char *nm[] = {"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi","r8","r9","r10","r11","r12","r13","r14","r15"};
+        for (int k = 0; k < 16; k++) fprintf(stderr, "w64:   %s %#llx\n", nm[k], (unsigned long long)c->r[k]);
+    }
     fflush(0); _exit(73);
 }
 /* The functions of Windows a program calls most only read its thread block: here as blocks of the program, which its calls
