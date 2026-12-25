@@ -370,7 +370,7 @@ def options(port):
     if port["game_files"] != "inside":
         out.append("--external-data")
     args = launch_args(port["launch"])
-    if args and not launcher_of(port):      # a launcher gives the game its own
+    if args:      # with a launcher, the game gets them after the launcher's
         out.append("--args=" + ",".join(args))
     return out
 
@@ -757,7 +757,7 @@ def describe(port):
     if port.get("launcher"):
         rows[:1] = [("Starts with", port["launcher"] + (", skipped" if port.get("skip_launcher") else "")), ("Then runs", port["exe"])]
         if launcher_of(port):
-            rows = [(k, "from the launcher" if k == "Launch options" else v) for k, v in rows]
+            rows = [(k, ("the launcher's, then " + port["launch"] if port["launch"] else "the launcher's") if k == "Launch options" else v) for k, v in rows]
     return [f"  {k + ':':20}{v}" for k, v in rows]
 
 

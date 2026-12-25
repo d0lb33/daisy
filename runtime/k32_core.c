@@ -714,11 +714,15 @@ NATIVE(kernel32, SetEnvironmentVariableA, 2) { env_set(P(a[0]), a[1] ? P(a[1]) :
 NATIVE(kernel32, SetEnvironmentVariableW, 2) { char *k = w2u(P(a[0])), *v = a[1] ? w2u(P(a[1])) : 0; env_set(k, v); return 1; }
 
 static char *g_cmdline; static uint16_t *g_cmdlinew;
-void pe2_set_cmdline(const char *exe_win, int argc, char **argv) {
-    size_t n = strlen(exe_win) + 4; for (int i = 0; i < argc; i++) n += strlen(argv[i]) + 3;
-    char *c = malloc(n), *p = c; p += sprintf(p, "\"%s\"", exe_win);
+static void command_line(const char *start, int argc, char **argv) {
+    size_t n = strlen(start) + 1; for (int i = 0; i < argc; i++) n += strlen(argv[i]) + 3;
+    char *c = malloc(n), *p = c; p += sprintf(p, "%s", start);
     for (int i = 0; i < argc; i++) p += sprintf(p, strchr(argv[i], ' ') ? " \"%s\"" : " %s", argv[i]);
     g_cmdline = lo_strdup(c); g_cmdlinew = lo_alloc(n * 2 + 2, 1); u2w(c, g_cmdlinew, n + 1); free(c);
+}
+void pe2_set_cmdline(const char *exe_win, int argc, char **argv) {
+    size_t n = strlen(exe_win) + 3; char *exe = malloc(n);
+    snprintf(exe, n, "\"%s\"", exe_win); command_line(exe, argc, argv); free(exe);
 }
 #include "process.inc"
 NATIVE(kernel32, GetCommandLineA, 0) { return A32(g_cmdline); }

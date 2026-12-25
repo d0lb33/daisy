@@ -22,7 +22,7 @@ if [ ! -d "$d/$sdk" ]; then
         "${LLD_LINK:-lld-link}" /nodefaultlib /entry:entry /subsystem:windows /base:0x400000 /fixed:no "/out:$d/game/${p#*:}" "$d/${p%%:*}.obj" "${libs[@]}"
     done
     cp "$d/game/bin/child.exe" "$d/game/other.exe"
-    "$py" -B "$top/tools/build_ios.py" "$d/game" "$d/$sdk" bin/child.exe --launcher launcher.exe --name LauncherTest --bundle-id "$id" \
+    "$py" -B "$top/tools/build_ios.py" "$d/game" "$d/$sdk" bin/child.exe --launcher launcher.exe "--args=-added,by the build" --name LauncherTest --bundle-id "$id" \
         --sdk "$sdk" --device-family universal --build > "$d/build.log" 2>&1 || { tail -40 "$d/build.log"; exit 1; }
 fi
 app="$d/$sdk/Derived/Build/Products/Release-$sdk/LauncherTest.app"

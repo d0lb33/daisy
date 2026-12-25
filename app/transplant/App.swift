@@ -163,8 +163,10 @@ struct PortView: View {
             }
             SteamSection(port: port)
             Section("Options") {
-                if port.launcher.isEmpty { TextField("Launch options", text: $port.settings.launch, prompt: Text("None")) }
-                else { LabeledContent("Launch options", value: "The launcher sets them") }
+                TextField(text: $port.settings.launch, prompt: Text("None")) {
+                    Text("Launch options")
+                    if !port.launcher.isEmpty { Text("The game gets these after the ones its launcher gives it") }
+                }
                 if port.scan.bits == 32 {
                     Picker("Touch controls act as", selection: $port.settings.touch) {
                         Text("Xbox controller").tag("xinput")

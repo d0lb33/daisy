@@ -183,7 +183,7 @@ class SaveTest(Case):
         self.assertEqual(modules, ["bin/Game.exe", *plain[0][1:]])      # its folder too: the launcher can have its name
         self.assertEqual(options[options.index("--launcher") + 1], "Fun Launcher.exe")
         self.assertEqual([o for i, o in enumerate(options) if options[i - 1] == "--launcher-dll"], ["need.dll"])
-        self.assertFalse([o for o in options if o.startswith("--args")])      # the launcher gives the game its own
+        self.assertEqual(options[-1], "--args=-w,1")      # after the launcher's own
         self.assertIn("steam_api.dll", self.files(settings(self.game, steam="game", **with_one))[1])
         modules, options = self.files(settings(self.game, skip_launcher=True, **with_one))
         self.assertEqual((modules[0], options), ("Game.exe", plain[1]))
@@ -311,7 +311,7 @@ class ExportTest(Case):
         port_setup.save(self.dest, port)
         port_setup.export(self.dest, self.out)
         text = {Path(n).name: t for n, t in self.read().items()}
-        for line in ("Starts with:        launcher.exe\n", "Then runs:          loader-test.exe\n", "Launch options:     from the launcher\n"):
+        for line in ("Starts with:        launcher.exe\n", "Then runs:          loader-test.exe\n", "Launch options:     the launcher's, then -w 1\n"):
             self.assertIn(line, text["SUMMARY.txt"])
         self.assertIn("need.dll", text["translated-files.txt"].split("For the launcher")[1])
         self.assertIn('"launcher": "launcher.exe"', text["port.json"])

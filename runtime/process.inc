@@ -78,9 +78,7 @@ void pe2_set_environment(const char *block) {
     for (const char *p = block; *p && n < (int)(sizeof g_env / sizeof *g_env) - 1; p += strlen(p) + 1) g_env[n++] = strdup(p);
     g_env[n] = 0;
 }
-void pe2_set_command(const char *line) {
-    size_t n = strlen(line) + 1; g_cmdline = lo_strdup(line); g_cmdlinew = lo_alloc(n * 2 + 2, 1); u2w(line, g_cmdlinew, n + 1);
-}
+void pe2_set_command(const char *line, int argc, char **argv) { command_line(line, argc, argv); }
 
 /* 0 when it will be started; else the error. */
 static uint32_t child_start(const char *app, const char *line, const char *dir, char *env, uint32_t flags) {

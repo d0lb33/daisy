@@ -1363,7 +1363,7 @@ def main():
     p.add_argument("--build", action="store_true", help="Build unsigned Release products for the chosen SDKs")
     p.add_argument("--ipa", type=Path, help="Build and verify an unsigned device IPA, checksum and symbols")
     p.add_argument("--base64", help="Base virtual address for 64-bit modules (default: near the top of the addresses an iPhone has)")
-    p.add_argument("--args", default="", help="Command-line options the program starts with, separated by commas")
+    p.add_argument("--args", default="", help="Command-line options the program starts with, separated by commas. With --launcher they follow the ones it gives")
     p.add_argument("--offline", action="store_true", help="Disable outbound network access for 64-bit programs")
     args = p.parse_args()
 

@@ -259,12 +259,12 @@ static void *guestThreadMain(void *arg) {
         int ac = 0;
         for (char *t; ac < 64 && (t = strsep(&rest, ",")); ) if (*t) av[ac++] = t;
         pe2_set_cmdline(exeWin, ac, av);
-        free(copy);
         if (next.exe) {                                 // as the launcher started it, and again after a relaunch
             pe2_set_cwd_win(next.cwd);
-            pe2_set_command(next.cmdline);
+            pe2_set_command(next.cmdline, ac, av);
             pe2_set_environment(next.env);
         }
+        free(copy);
 
 #ifndef DAISY_GUEST_STEAM_API
         if (pe2_ios_steam_appid) pe2_ios_steam_begin();

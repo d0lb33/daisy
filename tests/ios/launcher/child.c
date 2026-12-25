@@ -9,7 +9,7 @@ void __stdcall entry(void) {
     char b[300]; u32 n = 0, type, v = 0, id;
     for (int i = 0; i < 64; i++) check(!marks[i], "memory that nothing has used");
     say("child: command line: "); say(GetCommandLineA()); say("\n");
-    check(!lstrcmpA(GetCommandLineA(), "\"bin\\child.exe\" -one \"two words\" 3"), "its command line");
+    check(!lstrcmpA(GetCommandLineA(), "\"bin\\child.exe\" -one \"two words\" 3 -added \"by the build\""), "its command line");
     GetModuleFileNameA(0, b, 300); check(!lstrcmpiA(b, "C:\\data\\bin\\child.exe"), "its own path");
     GetCurrentDirectoryA(300, b); check(!lstrcmpiA(b, "C:\\data\\bin"), "its folder");
     check(GetEnvironmentVariableA("DAISY_TEST", b, 300) == 7 && !lstrcmpA(b, "a value"), "its environment");

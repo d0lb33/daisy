@@ -12,7 +12,7 @@ extern const char *pe2_can_start;       /* the Windows path of the one other tra
 extern uint32_t pe2_pid_add;            /* a launcher's process ID differs from the game's, whose own is the app's */
 int pe2_handoff_ready(pe2_handoff *out);   /* 1 when a program is to start next. out, if given, gets the strings to keep */
 double pe2_handoff_age(void);           /* seconds since the launcher asked for it, or -1 */
-void pe2_set_command(const char *line); /* the whole command line, as given */
+void pe2_set_command(const char *line, int argc, char **argv);     /* the launcher's command line as given, then the build's own options */
 void pe2_set_environment(const char *block);
 /* Stops the program: no thread of it runs its code again. Each stops at a loop, a call or on its way back from a Windows
    function, where it holds none of the system's locks. Returns how many had not stopped in time. */
