@@ -508,12 +508,12 @@ static NSString *listOf(NSArray<NSString *> *names) {
     NSString *prefix = prefixIn(have.allKeys, wanted);
     if (leave) {
         NSMutableArray *unpack = [NSMutableArray array];
-        NSSet *lacking = [NSSet setWithArray:needed];
+        NSSet<NSString *> *lacking = [NSSet setWithArray:[needed valueForKey:@"path"]];   /* a set of dictionaries compares them all */
         [fm removeItemAtURL:[_root URLByAppendingPathComponent:@".daisy-seeded"] error:nil];   /* a full build has to fill these again */
         for (NSDictionary *f in _files) {
             NSData *part = _parts[keyFor(f[@"path"])];
             const char *path = [self pathFor:f].fileSystemRepresentation;
-            BOOL missing = [lacking containsObject:f];
+            BOOL missing = [lacking containsObject:f[@"path"]];
             if (!part) { if (missing) [unpack addObject:f]; continue; }
             NSArray *attrs = attrsOf(path), *rec = _record[f[@"path"]];
             if (!missing && (daisy_zip_placeholder(path, NULL) || !attrs || !rec ||
