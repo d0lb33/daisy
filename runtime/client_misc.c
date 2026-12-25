@@ -446,22 +446,10 @@ COM(IDirectInputDevice8A, BuildActionMap, 4) { return 0x80004001; }
 COM(IDirectInputDevice8A, SetActionMap, 4) { return 0x80004001; }
 COM(IDirectInputDevice8A, GetImageInfo, 2) { return 0x80004001; }
 
-/* ---------------- winmm (waveOut has no device; DirectSound is in dsound.c) ---------------- */
+/* ---------------- winmm (waveOut is in winmm_wave.c, DirectSound in dsound.c) ---------------- */
 NATIVE(winmm, timeGetTime, 0) { return (uint32_t)(pe2_clock_ns() / 1000000); }
 NATIVE(winmm, timeBeginPeriod, 1) { return 0; }
 NATIVE(winmm, timeEndPeriod, 1) { return 0; }
-NATIVE(winmm, waveOutOpen, 6) { return 6; }
-NATIVE(winmm, waveOutClose, 1) { return 6; }
-NATIVE(winmm, waveOutPrepareHeader, 3) { return 6; }
-NATIVE(winmm, waveOutUnprepareHeader, 3) { return 6; }
-NATIVE(winmm, waveOutWrite, 3) { return 6; }
-NATIVE(winmm, waveOutReset, 1) { return 6; }
-NATIVE(winmm, waveOutPause, 1) { return 6; }
-NATIVE(winmm, waveOutRestart, 1) { return 6; }
-NATIVE(winmm, waveOutSetVolume, 2) { return 6; }
-NATIVE(winmm, waveOutGetNumDevs, 0) { return 0; }
-NATIVE(winmm, waveOutGetDevCapsA, 3) { return 2; }                    /* MMSYSERR_BADDEVICEID: no waveOut devices (sound goes through DirectSound/XAudio2) */
-NATIVE(winmm, waveOutGetDevCapsW, 3) { return 2; }
 NATIVE(winmm, waveOutGetErrorTextA, 3) { if (a[1] && a[2]) *(char *)P(a[1]) = 0; return 0; }
 NATIVE(winmm, waveOutGetErrorTextW, 3) { if (a[1] && a[2]) *(uint16_t *)P(a[1]) = 0; return 0; }
 NATIVE(user32, GetRawInputDeviceInfoA, 4) { return 0xffffffffu; }      /* no raw-input devices are listed, so none can be asked about */
