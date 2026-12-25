@@ -363,8 +363,10 @@ struct Progress: Decodable {
             if program == nil {
                 let now = found.groups.flatMap(\.files) + found.steam.files
                 new.files = now.filter { f in before.contains(f.id) ? isOn(f) : f.on && f.id != "steam_api.dll" }.map(\.name)
-                new.steam = found.steam.choices[old.steam] == "" ? old.steam : "none"
-                new.steamAppID = old.steamAppID; new.launch = old.launch; new.touch = old.touch
+                let fallback = found.suggested.steam
+                new.steam = found.steam.choices[old.steam] == "" ? old.steam : (found.steam.choices[fallback] == "" ? fallback : "none")
+                new.steamAppID = found.steam.appID != 0 ? found.steam.appID : old.steamAppID
+                new.launch = old.launch; new.touch = old.touch
                 new.menuEscape = old.menuEscape
             }
             new.title = old.title; new.gameFiles = old.gameFiles

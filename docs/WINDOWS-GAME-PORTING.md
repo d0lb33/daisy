@@ -82,7 +82,7 @@ intake_dir="$(mktemp -d "$HOME/Downloads/daisy-intake.XXXXXXXX")"
 python3 -m json.tool "$intake_dir/result.json"
 ```
 
-Unpacking can stop when the game's EXE is locked by Steam's DRM (SteamStub). Another route gives the same EXE and does not change that.
+Unpacking can stop when the game's EXE is locked by Steam's DRM (SteamStub). Another route gives the same EXE and does not change that. In Transplant, a 64-bit SteamStub v3 program can be built with the Steam account option: ownership is verified first, then working copies of the executable and any protected DLLs are unpacked in the build folder.
 
 **Route 3: run the installer through DAISY.** If the log says `converting the installer itself`, the chosen program is Setup.exe and not the game. Dropping Setup.exe on DAISY then makes a Mac app of the installer. Run it, choose an install path, and look for the installed game under that app's data folder, which `Contents/Resources/daisy-root` names. If the installer does not start or finish, use route 4.
 
@@ -349,13 +349,15 @@ Store data, profiles, generated files and DerivedData separately for each title.
 - For a 32-bit Direct3D 9 game, the first build takes the shaders out of the game's files and puts them in the app ready to use. A game with thousands of them takes about a minute longer that once. The Mac app also records what a game loads while you play, for shaders the files do not show, and the next build has those too. They are kept in `shaders` in the port folder. [What it finds](IOS.md#bundling-direct3d-9-shaders-for-pe32-on-device-and-simulator).
 - 64-bit games build for iPhone and iPad only. The d3d8to9 bridge and Unity shaders still need the commands in this guide.
 
-**Steam** has three choices, for 32-bit games. They are `--steam none`, `account` and `game` of `tools/build_ios.py`.
+**Steam** has three choices. They are `--steam none`, `account` and `game` of `tools/build_ios.py`.
 
 | Choice | What answers the game's Steam calls |
 |---|---|
 | No Steam | Transplant's stand-in, without an account |
-| My Steam account | Transplant's Steam support, after Steam on this Mac confirms ownership. This runs before translation, so Steam must be open and signed in when the build starts |
-| The game's own Steam files | The `steam_api.dll` in the game folder, translated as it is. Valve's original expects the Steam program, which iOS does not have. Files of the Steam program itself, such as `steamclient.dll`, are listed and stay out unless you switch them on |
+| My Steam account | Transplant's Steam support, after Steam on this Mac confirms ownership. This runs before translation, so Steam must be open and signed in when the build starts. Available for 32-bit and 64-bit games |
+| The game's own Steam files | The `steam_api.dll` in the game folder, translated as it is. Valve's original expects the Steam program, which iOS does not have. Files of the Steam program itself, such as `steamclient.dll`, are listed and stay out unless you switch them on. 32-bit games only |
+
+A 64-bit game protected with SteamStub v3 needs **My Steam account**. Transplant verifies ownership with Steam first, then unpacks working copies of the executable and any protected DLLs under the build output; the game folder is not changed.
 
 ## 5. Run an isolated simulator test
 
