@@ -46,6 +46,7 @@ uint64_t pe2_dispatch(uint32_t idx, uint32_t *args);
 uint64_t pe2_missing_c(uint32_t idx);
 typedef struct { uint64_t target, ecx; } fixres;
 fixres pe2_fix_target(uint32_t orig, uint64_t from);
+int pe2_target_exists(uint32_t orig);
 
 #define WINDOW 0x100000000ull
 #define SENTINEL 0xfffffff0u            /* the return address of a native -> guest call: never code */
@@ -368,9 +369,7 @@ static a64_blk a64_next(cpu_t *c) {
         }
         if (t - PE2_STUBS < STUB_END) { if (lvl_dead(c)) lvl_drop(c, t); c->eip = call_native(c, t); IN_PROGRAM(); return 0; }
         /* not a block start: a thunk the program built (Delphi, ATL), or a target that was never found as code */
-        fixres r = pe2_fix_target(t, 0);
-        if (r.ecx >> 32) c->r[ECX] = (uint32_t)r.ecx;
-        if ((uint32_t)r.target == t && !lookup(t)) {
+        if (!pe2_target_exists(t)) {
             { uint8_t *M = pe2_mem; uint32_t sp = (uint32_t)c->r[ESP];   /* where it came from: the return addresses on top */
               fprintf(stderr, "pe2: indirect branch to %#x, which has no lifted code (stack %08x %08x %08x %08x, eax %08x ecx %08x)\n", t,
                       LD32(M, sp), LD32(M, sp + 4), LD32(M, sp + 8), LD32(M, sp + 12), (uint32_t)c->r[EAX], (uint32_t)c->r[ECX]);
@@ -381,6 +380,8 @@ static a64_blk a64_next(cpu_t *c) {
                   fprintf(stderr, "\n"); } }
             fflush(stderr); _exit(73);
         }
+        fixres r = pe2_fix_target(t, 0);
+        if (r.ecx >> 32) c->r[ECX] = (uint32_t)r.ecx;
         c->eip = t = (uint32_t)r.target;
     }
 }

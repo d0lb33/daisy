@@ -767,6 +767,13 @@ uint32_t pe2_module_of_host(uint32_t host) {
     return base && host - best < 0x100000 ? base : 0;
 }
 uint64_t pe2_fixcache[65536] __attribute__((aligned(64)));
+/* For an address with no block of its own (a64_next): whether it is a thunk that leads to code. An entry point without a block
+   would lead back to itself for good. */
+int pe2_target_exists(uint32_t orig) {
+    uint32_t ecx = 0, self = 0, t = thunk_target(orig, &ecx, &self);
+    if (t && !self && ecx) { if (t >= g_text_lo && t < g_text_hi) return 1; if (code_at(t)) return 1; }
+    return 0;
+}
 fixres pe2_fix_target(uint32_t orig, uint64_t from) {
     uint32_t ecx = 0, self = 0, t = thunk_target(orig, &ecx, &self);
     if (t && !self && ecx) { if (!(t >= g_text_lo && t < g_text_hi)) t = code_at(t); if (t) return (fixres){t, (1ull << 32) | ecx}; }
