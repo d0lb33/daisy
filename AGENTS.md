@@ -64,6 +64,7 @@ PYTHON="$py" tests/ios/ports.sh
 The SDK smoke test builds both PE formats for both SDKs, checks the device archives and rejects simulator packaging. Use `tests/ios/touch_ui.sh <booted-UDID>` for UIKit routing, simultaneous input and log recovery. For shared PE32 runtime changes run the Mac fixtures listed at the end of the porting guide. Use the bundled 64-bit Counter demo for a standalone GUI check.
 
 - Compile with the correct SDK for each target. PE32 `--sdk both` emits separate projects. PE32+ emits one dual-SDK project. `--device-family universal` controls phone and tablet support.
+- Build a game that has a `work/app` folder with `tools/port_setup.py build private/games/<title>/work/app --for mac` or `--for iphone`. The person can then follow the build in the Transplant app. The tools below do not show there.
 - After a change in `ios/`, `runtime/` or `w64/`, use `tools/rebuild_ios.py <project folder> build` on the existing project, 32-bit or 64-bit. It keeps the translated game. When switching DLL variants, verify that cached translations match the selected files. Retranslate affected modules when guest code, the translator, or a CPU header changes.
 - Use `--external-data` for repeated device installs of a large game. Keep the bundle ID, signing team and `--name` so the imported files survive.
 - Use `--shader-recipes` for captured PE32 D3D9 workloads. Keep on-demand compilation for unseen variants. Preserve the encoder and earlier transient allocations when a draw fills a buffer.

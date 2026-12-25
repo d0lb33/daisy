@@ -468,7 +468,31 @@ def free_jobs(cores=None, free=None):
 
 
 def say(stage, fraction, words):
+    if status := Status.now:                         # one variable: a thread of Progress can still be here as the build ends
+        status.set(fraction=max(fraction, status.values["fraction"]), words=words)
     print(f"@P {stage} {fraction:.3f} {words}", flush=True)
+
+
+class Status:
+    """progress.json in the port folder, for as long as a build runs and after it: how far it is, then "done", "error" or
+    "stopped". The Transplant app shows a build that something else started from it. A build that was killed leaves no end,
+    so the app also looks whether pid is still the process that wrote the file."""
+    now = None
+
+    def __init__(self, path, target):
+        self.path, self.lock = path, threading.RLock()
+        self.values = {"for": target, "pid": os.getpid(), "started": now(), "fraction": 0.0, "words": "Reading the game", "log": False}
+        self.set()
+
+    def set(self, **changes):
+        with self.lock:
+            self.values.update(changes)
+            part = self.path.with_name(self.path.name + ".part")
+            try:
+                part.write_text(json.dumps(self.values, ensure_ascii=False))
+                os.replace(part, self.path)
+            except OSError as e:                     # a build does not fail for this
+                print(f"{self.path.name} was not written: {e}", flush=True)
 
 
 def lacking(folder, exe, files, launcher, launcher_files, dest, keep):
@@ -636,7 +660,17 @@ def explain(lines):
 
 
 def build(dest, target):
-    dest = Path(dest).expanduser().resolve()
+    try:
+        build_port(Path(dest).expanduser().resolve(), target)
+    except BaseException as e:
+        if Status.now:
+            Status.now.set(error=str(e) if isinstance(e, Problem) else f"The build stopped: {e or type(e).__name__}")
+        raise
+    finally:
+        Status.now = None
+
+
+def build_port(dest, target):
     try:
         port = checked(json.loads((dest / PORT).read_text()))
     except (OSError, ValueError) as e:
@@ -652,7 +686,27 @@ def build(dest, target):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         raise Problem("This game is already being built")
+    Status.now = Status(dest / "progress.json", target)
+    child = None
+
+    def cancel(*_):
+        if child:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        Status.now.set(stopped=True)
+        print("Stopped", flush=True)
+        os._exit(130)
+    signal.signal(signal.SIGTERM, cancel)
+    signal.signal(signal.SIGINT, cancel)
     say("start", 0.0, "Reading the game")
+    if not (dest / "scan.json").exists():             # what puts a game on the app's list
+        try:
+            found = scan(port["folder"], port["exe"], launcher_of(port), dest)
+            (dest / "scan.json").write_text(json.dumps({**found, "port": str(dest)}, ensure_ascii=False))
+        except (Problem, OSError) as e:
+            print(f"The Transplant app will not list this game: {e}", flush=True)
     folder = port["folder"]
     runtime, without = runtime_files(dest, port)
     added = [os.path.basename(a) for a in runtime]
@@ -693,17 +747,8 @@ def build(dest, target):
     note.write_text(json.dumps(record, indent=1, ensure_ascii=False))
     child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                              env=env, start_new_session=True)
-
-    def cancel(*_):
-        try:
-            os.killpg(child.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        print("Stopped", flush=True)
-        os._exit(130)
-    signal.signal(signal.SIGTERM, cancel)
-    signal.signal(signal.SIGINT, cancel)
     with open(dest / f"{target}.log", "w") as log:
+        Status.now.set(log=True)
         for text in child.stdout:
             log.write(text)
             log.flush()
@@ -726,6 +771,7 @@ def build(dest, target):
     if not Path(done["app"] or done["ipa"]).exists():
         raise Problem("The build finished without making the app")
     say("done", 1.0, "Done")
+    Status.now.set(done=done)
     print("@DONE " + json.dumps(done), flush=True)
 
 

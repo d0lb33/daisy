@@ -11,7 +11,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
 #endif
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
-        let busy = Delegate.library.ports.filter(\.building)
+        let busy = Delegate.library.ports.filter { $0.building && $0.outside == nil }      // one from outside goes on without the app
         guard let port = busy.first else { return .terminateNow }
         let ask = NSAlert()
         ask.messageText = "Stop building \(port.settings.title)?"
@@ -411,7 +411,9 @@ struct BuildBar: View {
                 HStack { Label(port.playing ? "The game is open" : "The Mac app from the last build", systemImage: "macwindow").foregroundStyle(.secondary); Spacer(); run }
             }
         case .building:
-            ProgressView(value: port.fraction) { Text(port.words).lineLimit(1) }
+            ProgressView(value: port.fraction) { Text(port.words).lineLimit(1) } currentValueLabel: {
+                if port.outside != nil { Text("Started outside this app, by a terminal or an agent") }
+            }
         case .failed(let why):
             if why != port.problem { Label(why, systemImage: "exclamationmark.triangle").foregroundStyle(.red).textSelection(.enabled) }
         case .done(let f):

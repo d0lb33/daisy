@@ -416,6 +416,69 @@ class BuildTest(Case):
         self.assertTrue(said.startswith("Could not translate libcef.dll. Switch it off"))
 
 
+BUILDER = """import os, sys, time
+wait = float(os.environ.get("FAKE_WAIT", 0))
+for line in ("loader-test.exe: 32-bit", "Compiling 1 lifted C files", "Archived guest code", "Generated Xcode project"):
+    print(line, flush=True); time.sleep(wait)
+if os.environ.get("FAKE_FAILS"): sys.exit("error: The disk is full")
+open(sys.argv[sys.argv.index("--ipa") + 1], "w").close(); print("Built it")
+"""
+BUILD = "import sys, pathlib; sys.path[:0] = [sys.argv[1]]; import port_setup; port_setup.HERE = pathlib.Path(sys.argv[2]); port_setup.build(sys.argv[3], 'iphone')"
+
+
+@unittest.skipUnless(capstone, "needs capstone")
+class ProgressTest(Case):
+    """progress.json, from which the Transplant app shows a build that something else started. The builder here only prints."""
+
+    def start(self, **env):
+        fake = self.tmp / "fake" / "tools"
+        if not fake.exists():
+            fake.mkdir(parents=True)
+            (fake / "build_ios.py").write_text(BUILDER)
+            (fake / "intake.py").write_text(f"import runpy, sys\nsys.path.insert(0, {str(ROOT / 'tools')!r})\n"
+                                            f"runpy.run_path({str(ROOT / 'tools' / 'intake.py')!r}, run_name='__main__')\n")
+            port_setup.save(self.tmp / "title" / "work" / "app", settings(self.game, files=[], game_files="none"))
+        self.dest = self.tmp / "title" / "work" / "app"
+        p = subprocess.Popen([sys.executable, "-B", "-c", BUILD, str(ROOT / "tools"), str(fake.parent), str(self.dest)],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env={**os.environ, **env})
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(lambda: p.poll() is None and (p.kill(), p.wait()))
+        return p
+
+    def read(self):
+        return json.loads((self.dest / "progress.json").read_text())
+
+    def test_finishes(self):
+        p = self.start()
+        out = p.communicate(timeout=60)[0]
+        self.assertEqual(p.returncode, 0, out)
+        now = self.read()
+        self.assertEqual((now["pid"], now["for"], now["fraction"], now["log"]), (p.pid, "iphone", 1.0, True))
+        self.assertTrue(Path(now["done"]["ipa"]).is_file())
+        self.assertEqual(json.loads((self.dest / "scan.json").read_text())["port"], str(self.dest))    # so the app lists it
+
+    def test_fails(self):
+        p = self.start(FAKE_FAILS="1")
+        p.communicate(timeout=60)
+        self.assertEqual((p.returncode, self.read()["error"]), (1, "The disk is full"))
+        self.assertNotIn("done", self.read())
+
+    def test_stops_and_is_not_built_twice(self):
+        p = self.start(FAKE_WAIT="20")
+        for text in p.stdout:
+            if text.startswith("@P translate"):
+                break
+        now = self.read()
+        self.assertEqual((now["pid"], now["words"]), (p.pid, "Translated loader-test.exe"))
+        self.assertFalse({"done", "error", "stopped"} & set(now))
+        second = self.start()
+        self.assertIn("already being built", second.communicate(timeout=60)[0])
+        self.assertEqual(self.read(), now)              # the second one leaves the first one's alone
+        p.terminate()
+        self.assertEqual(p.wait(timeout=20), 130)
+        self.assertTrue(self.read()["stopped"])
+
+
 @unittest.skipUnless(capstone, "needs capstone")
 class ExportTest(Case):
     def setUp(self):

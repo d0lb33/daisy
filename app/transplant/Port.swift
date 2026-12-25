@@ -130,11 +130,27 @@ enum Tool {
     }
 }
 
+/// progress.json in a port folder (tools/port_setup.py, Status): how far a build is, whoever started it, and how it ended.
+struct Progress: Decodable {
+    var target: String, pid: Int32, started: String, fraction: Double, words: String, log: Bool
+    var done: Finished?, error: String?, stopped: Bool?
+    enum CodingKeys: String, CodingKey { case target = "for", pid, started, fraction, words, log, done, error, stopped }
+
+    var id: String { "\(pid) \(started)" }
+    var ended: Bool { done != nil || error != nil || stopped == true }
+    /// Whether the process that wrote it still runs. A later process with the same number began after the last write.
+    func runs(written: Date) -> Bool {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size && Double(info.pbi_start_tvsec) <= written.timeIntervalSince1970 + 1
+    }
+}
+
 @MainActor @Observable final class Port: Identifiable, Hashable {
     enum Phase { case idle, building, done(Finished), failed(String) }
 
     var scan: Scan
-    var settings: Settings { didSet { if settings != oldValue { saveSoon() } } }
+    var settings: Settings { didSet { if settings != oldValue, !reading { saveSoon() } } }
     var target = "mac"
     var phase = Phase.idle
     var fraction = 0.0
@@ -143,6 +159,10 @@ enum Tool {
     var problem = ""       // the settings cannot be saved as they are
     var looking = false
     let place: URL
+    private(set) var outside: Progress?    // a build that a terminal or an agent started, while it runs
+    @ObservationIgnored private var seen: String?          // the build in progress.json that has been shown, or was over when the app opened
+    @ObservationIgnored private var read = (file: Date.distantPast, log: UInt64(0), part: Data())
+    @ObservationIgnored private var reading = false        // the settings come from the port folder, so they are not saved again
     private var running: Process?
     private var stopped = false
     private var removed = false
@@ -361,6 +381,59 @@ enum Tool {
         } catch { problem = error.localizedDescription }
     }
 
+    /// Looks for a build that this app did not start, or how far it is. Library asks every second.
+    func follow() {
+        guard outside != nil || !building, !removed else { return }
+        let file = place.appending(path: "progress.json")
+        guard let written = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date else {
+            if outside != nil { over(.failed("The build's progress is gone")) } else { seen = seen ?? "" }
+            return
+        }
+        guard outside != nil || written != read.file else { return }     // nothing new, and nothing runs
+        guard let now = (try? Data(contentsOf: file)).flatMap({ try? JSONDecoder().decode(Progress.self, from: $0) }) else { return }
+        read.file = written
+        let runs = !now.ended && now.runs(written: written)
+        if now.id != seen {
+            let first = seen == nil
+            seen = now.id
+            if first && !runs { return }        // it was over before the app opened
+            saving?.cancel()
+            reading = true                      // what it builds, which may have been changed outside too
+            if let kept = Port.kept(place) { settings = kept }
+            if let a = try? Data(contentsOf: place.appending(path: "scan.json")), let new = try? JSONDecoder().decode(Scan.self, from: a) { scan = new }
+            reading = false
+            target = now.target; phase = .building; fraction = 0; log = []; ending = nil; closed = false; problem = ""
+            read.log = 0; read.part = Data()
+            outside = now
+        }
+        guard outside != nil else { return }
+        fraction = now.fraction; words = now.words
+        if now.log { readLog(now.target) }
+        if let done = now.done { over(.done(done)) }
+        else if let why = now.error { over(.failed(why)) }
+        else if now.stopped == true { over(.idle) }
+        else if runs { outside = now }
+        else { over(.failed("The build was ended before it finished")) }
+    }
+    private func over(_ how: Phase) { outside = nil; phase = how }
+
+    /// The lines that the log has gained.
+    private func readLog(_ target: String) {
+        guard let file = try? FileHandle(forReadingFrom: place.appending(path: target + ".log")) else { return }
+        defer { try? file.close() }
+        let end = (try? file.seekToEnd()) ?? 0
+        if end < read.log { read.log = 0; read.part = Data() }
+        if end - read.log > 300_000 { read.log = end - 300_000; read.part = Data() }
+        try? file.seek(toOffset: read.log)
+        guard let new = try? file.readToEnd(), !new.isEmpty else { return }
+        read.log += UInt64(new.count)
+        read.part += new
+        guard let last = read.part.lastIndex(of: 10) else { return }
+        log += String(decoding: read.part[..<last], as: UTF8.self).components(separatedBy: "\n")
+        read.part = Data(read.part[(last + 1)...])
+        if log.count > 1500 { log.removeFirst(log.count - 1000) }
+    }
+
     func build() async {
         guard !building else { return }
         saving?.cancel()
@@ -387,11 +460,27 @@ enum Tool {
             }
             await withCheckedContinuation { c in DispatchQueue.global().async { ended.wait(); c.resume() } }
             running = nil
+            follow(own: p.processIdentifier)
             if stopped { phase = .idle } else if p.terminationStatus == 0, let finished { phase = .done(finished) } else { phase = .failed(last) }
         } catch { running = nil; phase = .failed(error.localizedDescription) }
     }
 
-    func stop() { stopped = true; running?.terminate() }
+    /// This app's own build is in progress.json too, and is not to be shown again as one from outside.
+    private func follow(own pid: Int32) {
+        guard let data = try? Data(contentsOf: place.appending(path: "progress.json")),
+              let now = try? JSONDecoder().decode(Progress.self, from: data), now.pid == pid else { return }
+        seen = now.id
+    }
+
+    func stop() {
+        if let build = outside {
+            let ask = NSAlert()
+            ask.messageText = "Stop this build of \(settings.title)?"
+            ask.informativeText = "A terminal or an agent started it, and may be waiting for it. Finished parts are kept."
+            ask.addButton(withTitle: "Keep building"); ask.addButton(withTitle: "Stop")
+            if ask.runModal() == .alertSecondButtonReturn, outside?.id == build.id { kill(build.pid, SIGTERM) }
+        } else { stopped = true; running?.terminate() }
+    }
 
     var exporting = false
     /// Settings, logs and a summary in one zip, for someone who can help. No game files.
@@ -435,13 +524,32 @@ enum Tool {
     var selected: Port?
     var adding: String?      // the folder being looked through
     var problem: String?
+    private let games: URL
 
     init() {
-        let games = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TRANSPLANT_GAMES"] ?? Tool.checkout + "/private/games")
-        let titles = (try? FileManager.default.contentsOfDirectory(at: games, includingPropertiesForKeys: nil)) ?? []
-        ports = titles.compactMap { Port(saved: $0.appending(path: "work/app")) }
-            .sorted { $0.settings.title.localizedStandardCompare($1.settings.title) == .orderedAscending }
+        games = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TRANSPLANT_GAMES"] ?? Tool.checkout + "/private/games")
+        look()
         selected = ports.first
+        Task { [weak self] in
+            var count = 0
+            while let self {
+                self.ports.forEach { $0.follow() }
+                try? await Task.sleep(for: .seconds(1))
+                count += 1
+                if count % 3 == 0 { self.look() }
+            }
+        }
+    }
+
+    /// Lists the games that are set up, also those that a terminal or an agent added since.
+    private func look() {
+        guard adding == nil else { return }
+        let titles = (try? FileManager.default.contentsOfDirectory(at: games, includingPropertiesForKeys: nil)) ?? []
+        let known = Set(ports.map { $0.place.standardizedFileURL.path })
+        let new = titles.map { $0.appending(path: "work/app") }.filter { !known.contains($0.standardizedFileURL.path) }.compactMap { Port(saved: $0) }
+        if new.isEmpty { return }
+        ports = (ports + new).sorted { $0.settings.title.localizedStandardCompare($1.settings.title) == .orderedAscending }
+        if selected == nil { selected = new.first }
     }
 
     func add(_ url: URL) async {
