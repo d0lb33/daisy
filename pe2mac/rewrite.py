@@ -183,6 +183,12 @@ class PE:
         # push ebx / push ebp / push esi / push edi / push 0 reads "SUVWj" and a NUL, and Alien Swarm's material
         # system called a skipped method through its vtable and stopped
         if o is not None and o >= 3 and (self.b[o - 1] in (0xcc, 0x90) or self.b[o - 1] == 0xc3 or self.b[o - 3] == 0xc2): return False
+        # The same startup routines (below) in a program without relocations, where no operand is marked: push offset x / call.
+        # Dead Island's first initializer reads "h`{@" and a NUL, and follows an import jump without padding
+        if o is not None and self.b[o] == 0x68 and self.b[o + 5:o + 6] == b'\xe8':
+            x, rel = self.u32(rva + 1), self.u32(rva + 6)
+            if rel is not None and any(va <= x - self.base < va + max(vs, rs) for _, va, vs, rs, _, _ in self.sections) \
+                    and self.is_exec((rva + 10 + rel) & 0xffffffff): return False
         if o is not None and not rva & 3:
             # a plain C string constant (PAnsiChar / PWideChar literal), 4-aligned, printable, NUL-terminated
             k = 0
