@@ -678,27 +678,69 @@ def build(dest, target):
 
 
 def game_shaders(dest, port, started=lambda p: None):
-    """The Direct3D 9 shaders in the game's own files go in the build, so nobody has to play first. Searched once, and
-    again when the game folder or the search changes. started: is given the search, so it can be stopped."""
-    if port["bits"] != 32:
-        return
-    tool, note = HERE / "tools" / "find_d3d9_shaders.py", dest / "shaders.json"
-    mark = [fingerprint(port["folder"]), hashlib.sha256(tool.read_bytes()).hexdigest()]
+    """The Direct3D 9 or 11 shaders in the game's own files go in the build, so nobody has to play first. Searched once,
+    and again when the game folder or the search changes. started: is given each program, so it can be stopped."""
+    tools, note = HERE / "tools", dest / "shaders.json"
+    used = [tools / "find_d3d9_shaders.py"]
+    if port["bits"] == 64:
+        if own_library(dest):
+            return
+        used += [tools / "find_d3d11_shaders.py", tools / "unity_shaders.py", tools / "build_dx11lib.py", HERE / "pe2mac" / "dxbc.py"]
+    mark = [fingerprint(port["folder"]), hashlib.sha256(b"".join(f.read_bytes() for f in used)).hexdigest()]
     try:
         if json.loads(note.read_text()) == mark:
             return
     except (OSError, ValueError):
         pass
+
+    def run(*command):
+        p = subprocess.Popen([sys.executable, "-I", "-B", *map(str, command)], stdout=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+        started(p)
+        with p.stdout:
+            for text in p.stdout:
+                print(text, end="", flush=True)
+                if m := re.match(r"(\d+)/(\d+) compiled", text):
+                    say("start", 0.015, f"Prepared {m[1]} of {m[2]} shaders")
+        return p.wait() == 0
     say("start", 0.01, "Looking for shaders in the game's files")
     try:
-        search = subprocess.Popen([sys.executable, "-I", "-B", str(tool), port["folder"], str(dest / "shaders")], start_new_session=True)
-        started(search)
-        if search.wait():
-            print("The game's files could not be searched for shaders. The game makes what is missing as it runs", flush=True)
-        else:
-            note.write_text(json.dumps(mark))
+        ok = library_11(dest, port, tools, run) if port["bits"] == 64 else run(used[0], port["folder"], dest / "shaders")
     finally:
         started(None)
+    if ok:
+        note.write_text(json.dumps(mark))
+    else:
+        print("The shaders in the game's files could not be prepared. The game makes what is missing as it runs", flush=True)
+
+
+def own_library(dest):
+    """whether the port's options already name a Direct3D 11 library, made by hand"""
+    try:
+        return any(o.startswith("--d3d11-shaders") for o in (dest / "options.args").read_text().splitlines())
+    except OSError:
+        return False
+
+
+def library_11(dest, port, tools, run):
+    """shaders11/ has shaders.metallib and shaders.json for an iPhone, or is not there when nothing was found."""
+    out, part = dest / "shaders11", dest / "shaders11.part"
+    shutil.rmtree(part, ignore_errors=True)
+    try:
+        if not run(tools / "find_d3d11_shaders.py", port["folder"], part / "dxbc"):
+            return False
+        count = len(list((part / "dxbc").glob("*.dxbc")))
+        if count:
+            say("start", 0.015, f"Preparing {count} shaders")
+            jobs = max(1, min(8, (os.cpu_count() or 2) - 2))
+            if not run(tools / "build_dx11lib.py", part / "dxbc", part, "--sdk", "iphoneos", "--jobs", jobs):
+                return False
+            shutil.rmtree(part / "dxbc")
+        shutil.rmtree(out, ignore_errors=True)
+        if count:
+            os.replace(part, out)
+        return True
+    finally:
+        shutil.rmtree(part, ignore_errors=True)
 
 
 def kept_shaders(dest, port):
@@ -779,6 +821,10 @@ def build_port(dest, target):
     if shaders:
         command += ["--shader-recipes", str(dest / "shaders")]
         print(f"Shaders from the game and from playing it on this Mac, ready in this app: {shaders}", flush=True)
+    library = dest / "shaders11" / "shaders.metallib"
+    if port["bits"] == 64 and library.is_file() and not own_library(dest):
+        command += ["--d3d11-shaders", str(library.parent)]
+        print(f"Shaders from the game's files, ready in this app: {len(json.loads((library.parent / 'shaders.json').read_text()))}", flush=True)
     ipa = zipped = None
     make = False
     kind = port["game_files"]

@@ -347,7 +347,8 @@ Store data, profiles, generated files and DerivedData separately for each title.
 - Removing a game takes it off the list. Its settings and builds stay, or go to the Trash if you choose that. The game folder, zips and IPAs are never touched.
 - The number of compile jobs depends on the memory that is free. `DAISY_JOBS` sets it by hand.
 - For a 32-bit Direct3D 9 game, the first build takes the shaders out of the game's files and puts them in the app ready to use. A game with thousands of them takes about a minute longer that once. The Mac app also records what a game loads while you play, for shaders the files do not show, and the next build has those too. They are kept in `shaders` in the port folder. [What it finds](IOS.md#bundling-direct3d-9-shaders-for-pe32-on-device-and-simulator).
-- 64-bit games build for iPhone and iPad only. The d3d8to9 bridge and Unity shaders still need the commands in this guide.
+- For a 64-bit Direct3D 11 game, Unity's included, the first build does the same. A game with thousands of shaders takes several minutes longer that once. The app makes a shader the files do not show while the game runs, which can pause it the first time. [What it finds](IOS.md#direct3d-11-shaders).
+- 64-bit games build for iPhone and iPad only. The d3d8to9 bridge and Unity's geometry and tessellation shaders still need the commands in this guide.
 
 **Steam** has three choices. A 64-bit game has the first two. They are `--steam none`, `account` and `game` of `tools/build_ios.py`.
 

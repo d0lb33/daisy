@@ -81,7 +81,7 @@ def unpack(b, i):
     return (b"".join(parts), min(p, len(b)) - len(d.unused_data)) if d.eof else None
 
 
-def streams(b, found):
+def streams(b, found, shaders):
     at = {z: b.find(z) for z in ZLIB}
     while any(i >= 0 for i in at.values()):
         z = min((z for z in ZLIB if at[z] >= 0), key=at.get)
@@ -94,8 +94,8 @@ def streams(b, found):
                 at[y] = b.find(y, after)
 
 
-def look(path):
-    """the shaders in one file"""
+def look(path, shaders=shaders):
+    """the shaders in one file. shaders: adds those in some bytes to a set"""
     found = set()
     try:
         if not os.path.getsize(path):
@@ -109,17 +109,17 @@ def look(path):
                         except (zipfile.BadZipFile, zlib.error, NotImplementedError, EOFError):
                             continue
                         shaders(b, found)
-                        streams(b, found)
+                        streams(b, found, shaders)
         else:
             with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as b:
                 shaders(b, found)
-                streams(b, found)
+                streams(b, found, shaders)
     except (OSError, ValueError, zipfile.BadZipFile) as e:
         print(f"{path} cannot be searched: {e}", file=sys.stderr)
     return found
 
 
-def find(folder, jobs=0):
+def find(folder, jobs=0, look=look):
     files = [os.path.join(root, n) for root, _, names in os.walk(folder) for n in names if os.path.isfile(os.path.join(root, n))]
     files.sort(key=os.path.getsize, reverse=True)
     found = set()

@@ -1285,7 +1285,8 @@ def launcher_art(image, outdir):
 
 def d3d11_resources(folder, sdk):
     """shaders.metallib and shaders.json from tools/build_dx11lib.py, and sc/ from tools/convert_learned_stages.py.
-    A program cannot rewrite its shaders on iOS: one that is missing here draws nothing."""
+    Optional: the app makes one that is missing here itself (w64/dxbc.c), which can show as a hitch. Only geometry and
+    tessellation stages have to be here, because they are merged with the others before the build."""
     if not folder:
         return []
     root = Path(folder).absolute()

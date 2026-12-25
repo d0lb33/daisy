@@ -3,8 +3,8 @@
 
   unity_shaders.py <X_Data> <new folder>
 
-An iOS app cannot rewrite a shader while the game runs, so it must carry all of them, not only those a Mac run happened
-to draw with. Unity keeps the compiled programs in its Shader objects as LZ4 blocks. Each program is written as
+An iOS app that carries all of them, not only those a Mac run happened to draw with, does not have to make any while the
+game runs. Unity keeps the compiled programs in its Shader objects as LZ4 blocks. Each program is written as
 <kind>_<hash>.dxbc, the name the runtime looks it up by. Reads serialized files and AssetBundles of Unity 2017 to
 2022. stages.json lists, for each shader with geometry or tessellation stages, the programs that belong together
 (tools/convert_learned_stages.py --stages)."""
@@ -134,18 +134,21 @@ def blobs(b):
 
 
 def programs(b):
-    """(kind, bytecode) of every DXBC container"""
+    """(kind, bytecode) of every DXBC container with a Direct3D 10 or 11 program in it"""
     at = b.find(b"DXBC")
     while at >= 0:
         step = 4
         if at + 32 <= len(b):
             one, size, chunks = struct.unpack_from("<III", b, at + 20)
-            if one == 1 and 32 < size <= len(b) - at and chunks < 32:
+            if one == 1 and 32 + 4 * chunks <= size <= len(b) - at and chunks < 32:
                 code = b[at:at + size]
                 for o in struct.unpack_from(f"<{chunks}I", code, 32):
-                    if code[o:o + 4] in (b"SHEX", b"SHDR"):
-                        yield KINDS.get(struct.unpack_from("<I", code, o + 8)[0] >> 16), code
-                        step = size
+                    if code[o:o + 4] in (b"SHEX", b"SHDR") and o + 12 <= size:
+                        version, = struct.unpack_from("<I", code, o + 8)
+                        if version >> 16 in KINDS and version & 0xffff <= 0x50:     # 5.1 is Direct3D 12
+                            yield KINDS[version >> 16], code
+                            step = size
+                        break
         at = b.find(b"DXBC", at + step)
 
 
