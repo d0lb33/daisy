@@ -24,7 +24,7 @@ NATIVE(d3d9, Direct3DCreate9, 1) {
     pe2_d3d9_obj = LO32(com_new(g_d3d_vt, 16));
     return d9_p(pe2_d3d9_obj);   /* the program's pointer to it (arm64 64-bit: inside the object window) */
 }
-COM(IDirect3D9, QueryInterface, 3) { return 0x80004002; }
+COM_SELF(IDirect3D9, 0x81bdcbca)
 COM(IDirect3D9, AddRef, 1) { return ++((uint32_t *)P(a[0]))[CO_REF]; }
 COM(IDirect3D9, Release, 1) { return --((uint32_t *)P(a[0]))[CO_REF]; }
 COM(IDirect3D9, GetAdapterCount, 1) { return 1; }

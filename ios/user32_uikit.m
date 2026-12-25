@@ -906,6 +906,7 @@ NATIVE(user32, UnionRect, 3) {
     if (emptyRect(x)) { putRect(a[0], 0, 0, 0, 0); return 0; }
     return putRect(a[0], MIN(x[0], y[0]), MIN(x[1], y[1]), MAX(x[2], y[2]), MAX(x[3], y[3]));
 }
+NATIVE(user32, GetParent, 1) { GuestWindow *w = windowFor(a[0]); if (!w) set_last_error(1400); return w ? w->parent : 0; }
 NATIVE(user32, GetDesktopWindow, 0) { return desktopHwnd; }
 NATIVE(user32, GetActiveWindow, 0) { return g_active_hwnd; }
 NATIVE(user32, GetForegroundWindow, 0) { return g_active_hwnd; }

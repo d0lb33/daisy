@@ -46,6 +46,36 @@ static void effects(void) {
     Sleep(50); CALL(send, 18); CALL(master, 18); CALL(x, 2);
 }
 
+/* An object asked for the interface it is says yes and counts one more user; asked for another it says no and gives none. */
+static int same(void *o, const u32 *id) {
+    static const u32 unknown[4] = {0, 0, 0xc0, 0x46000000}, other[4] = {0x12345678, 1, 2, 3}; void *p = 0, *q = 0, *r = o;
+    if (!o || CALL(o, 0, id, &p) || p != o || CALL(o, 0, unknown, &q) || q != o || CALL(o, 0, other, &r) != 0x80004002 || r) return 0;
+    u32 n = CALL(o, 2); return CALL(o, 2) == n - 1 && n - 1 >= 1;
+}
+/* The keyboard and the mouse as games set them up: by DirectInput, each asked whether it is a device */
+static void input(H w) {
+    static const u32 di8[4] = {0xbf798030, 0x4da2483a, 0x645d99aa, 0x009736ed}, dev8[4] = {0x54d41080, 0x4833dc15, 0x8f741ba4, 0x7981a373};
+    static const u32 key[4] = {0x6f1d2b61, 0x11cfd5a0, 0x4544c7bf, 0x5453}, mouse[4] = {0x6f1d2b60, 0x11cfd5a0, 0x4544c7bf, 0x5453};
+    static u32 keys[256][4]; void *di = 0, *k = 0, *m = 0; unsigned char now[256]; u32 size[5] = {20, 16, 0, 0, 256}, n = 8, data[8 * 5];
+    for (u32 i = 0; i < 256; i++) keys[i][1] = i, keys[i][2] = 0x8000000c | i << 8;
+    u32 format[6] = {24, 16, 2, 256, 256, (u32)keys};
+    check(!DirectInput8Create(0, 0x800, di8, &di, 0) && same(di, di8), "DirectInput");
+    check(!CALL(di, 3, key, &k, 0) && same(k, dev8) && !CALL(di, 3, mouse, &m, 0) && same(m, dev8), "a keyboard and a mouse");
+    check(!CALL(k, 11, format) && !CALL(k, 13, w, 6) && !CALL(k, 6, 1, size) && !CALL(k, 7), "a keyboard's settings");
+    check(!CALL(k, 9, 256, now) && !CALL(k, 10, 20, data, &n, 0) && n <= 8, "what a keyboard reads");
+    CALL(k, 8); CALL(k, 2); CALL(m, 2); CALL(di, 2);
+    check(!GetParent(w), "a window without a parent");
+}
+static void identities(void *dev) {
+    static const u32 d9[4] = {0x81bdcbca}, vs[4] = {0xefc5557e}, ps[4] = {0x6d3bdbdc}, decl[4] = {0xdd13c59c}, block[4] = {0xb07c4fe5}, query[4] = {0xd9771460};
+    static const u32 vcode[] = {0xfffe0101, 0x1f, 0x80000000, 0x900f0000, 1, 0xc00f0000, 0x90e40000, 0xffff}, pcode[] = {0xffff0101, 0x42, 0xb00f0000, 1, 0x800f0000, 0xb0e40000, 0xffff};
+    static const unsigned char elements[] = {0, 0, 0, 0, 3, 0, 0, 0, 0xff, 0, 0, 0, 17, 0, 0, 0}; void *d = 0, *o = 0;
+    check(!CALL(dev, 6, &d) && same(d, d9), "Direct3D is itself");
+    check(!CALL(dev, 91, vcode, &o) && same(o, vs) && CALL(o, 0, ps, &d) == 0x80004002, "a vertex shader is itself"); check(!CALL(dev, 106, pcode, &o) && same(o, ps), "a pixel shader is itself");
+    check(!CALL(dev, 86, elements, &o) && same(o, decl), "a declaration is itself"); check(!CALL(dev, 59, 1, &o) && same(o, block), "a state block is itself");
+    check(!CALL(dev, 118, 8, &o) && same(o, query), "a query is itself");
+}
+
 void __stdcall entry(void) {
     char b[300]; u32 n = 0, type, v = 0, id;
     for (int i = 0; i < 64; i++) check(!marks[i], "memory that nothing has used");
@@ -74,7 +104,7 @@ void __stdcall entry(void) {
     check(f != INVALID && ReadFile(f, b, 299, &n, 0) && n == 17, "the file"); b[n] = 0; check(!lstrcmpA(b, "from the launcher"), "what is in the file"); CloseHandle(f);
     H t = CreateThread(0, 0, worker, 0, 0, &id); check(!WaitForSingleObject(t, 5000) && ready == 42, "a thread of its own");
     H w = window("game"); void *d = device(w); check(w && d && !tone(w), "a window, a picture and a sound");
-    corners(); pictures(d); effects();
+    corners(); pictures(d); effects(); input(w); identities(d);
     for (int i = 0; i < 90; i++) { MESSAGE m; while (PeekMessageA(&m, 0, 0, 0, 1)) DispatchMessageA(&m); check(!frame(d, 0xff0000ff), "drawing"); Sleep(5); }
     f = CreateFileA("C:\\data\\result.txt", GENERIC_WRITE, 0, 0, 2, 0, 0); WriteFile(f, "child ok", 8, &n, 0); CloseHandle(f);
     say("child: all of it arrived\n");

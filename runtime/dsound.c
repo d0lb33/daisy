@@ -344,7 +344,7 @@ COM(IDirectSoundBuffer8, AcquireResources, 4) { return DS_OK; }
 COM(IDirectSoundBuffer8, GetObjectInPath, 5) { return DSERR_NOINTERFACE; }
 
 /* ---------------- 3D buffer / listener / notify ---------------- */
-COM(IDirectSound3DBuffer, QueryInterface, 3) { return DSERR_NOINTERFACE; }
+COM_SELF(IDirectSound3DBuffer, 0x279afa86)
 COM(IDirectSound3DBuffer, AddRef, 1) { return ++B(a[0])->ref; }
 COM(IDirectSound3DBuffer, Release, 1) { dsbuf *b = B(a[0]); return b->ref ? --b->ref : 0; }
 static void get3(gp p, float *v) { memcpy(v, P(p), 12); }
@@ -376,7 +376,7 @@ COM(IDirectSound3DBuffer, GetConeOrientation, 2) { float v[3] = {0, 0, 1}; put3(
 COM(IDirectSound3DBuffer, SetConeOutsideVolume, 3) { return DS_OK; }
 COM(IDirectSound3DBuffer, GetConeOutsideVolume, 2) { *(int32_t *)P(a[1]) = 0; return DS_OK; }
 
-COM(IDirectSound3DListener, QueryInterface, 3) { return DSERR_NOINTERFACE; }
+COM_SELF(IDirectSound3DListener, 0x279afa84)
 COM(IDirectSound3DListener, AddRef, 1) { return 2; }
 COM(IDirectSound3DListener, Release, 1) { return 1; }
 COM(IDirectSound3DListener, SetPosition, 5) { memcpy(g_lpos, &a[1], 12); return DS_OK; }
@@ -404,7 +404,7 @@ COM(IDirectSound3DListener, GetAllParameters, 2) {
     memcpy(p + 1, g_lpos, 12); memcpy(p + 7, g_lfront, 12); memcpy(p + 10, g_ltop, 12); memcpy(p + 13, &g_distfac, 4); memcpy(p + 14, &g_rolloff, 4);
     float one = 1; memcpy(p + 15, &one, 4); return DS_OK;
 }
-COM(IDirectSoundNotify, QueryInterface, 3) { return DSERR_NOINTERFACE; }
+COM_SELF(IDirectSoundNotify, 0xb0210783)
 COM(IDirectSoundNotify, AddRef, 1) { return ++B(a[0])->ref; }
 COM(IDirectSoundNotify, Release, 1) { dsbuf *b = B(a[0]); return b->ref ? --b->ref : 0; }
 COM(IDirectSoundNotify, SetNotificationPositions, 3) {

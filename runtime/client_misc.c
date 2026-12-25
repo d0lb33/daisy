@@ -101,7 +101,7 @@ NATIVE(dinput, DirectInputCreateA, 4) {
     *(uint32_t *)P(a[2]) = A32(com_new(g_di_vt, 16));
     return 0;
 }
-COM(IDirectInput8A, QueryInterface, 3) { return 0x80004002; }
+COM_SELF(IDirectInput8A, 0xbf798030, 0x89521360, 0x5944e662)       /* IDirectInput8A, and IDirectInputA and 2A, whose methods it begins with */
 COM(IDirectInput8A, AddRef, 1) { return ++((uint32_t *)P(a[0]))[1]; }
 COM(IDirectInput8A, Release, 1) { return --((uint32_t *)P(a[0]))[1]; }
 COM(IDirectInput8A, CreateDevice, 4) {
@@ -155,7 +155,7 @@ COM(IDirectInput8A, Initialize, 3) { return 0; }
 COM(IDirectInput8A, FindDevice, 4) { return 0x80040154; }                     /* DIERR_DEVICENOTREG */
 COM(IDirectInput8A, EnumDevicesBySemantics, 6) { return 0; }                  /* no devices */
 COM(IDirectInput8A, ConfigureDevices, 5) { return 0x80004001; }
-COM(IDirectInputDevice8A, QueryInterface, 3) { return 0x80004002; }
+COM_SELF(IDirectInputDevice8A, 0x54d41080, 0x5944e680, 0x5944e682, 0x57d7c6bc)     /* 8A, and the older A, 2A and 7A */
 COM(IDirectInputDevice8A, AddRef, 1) { return ++((uint32_t *)P(a[0]))[1]; }
 COM(IDirectInputDevice8A, Release, 1) { didev *d = P(a[0]); uint32_t r = --d->ref;
     if (!r && d->acquired) { d->acquired = 0; if (d->kind == 2) pe2_set_mouse_capture(0); }   /* only the last reference lets go of the mouse */

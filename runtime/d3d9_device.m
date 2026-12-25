@@ -811,7 +811,7 @@ static uint32_t lock_box(res *t, uint32_t l, uint32_t out, uint32_t box, uint32_
 COM(D3DVolTex, LockBox, 5) { @autoreleasepool { return lock_box(R(a[0]), a[1], a[2], a[3], a[4]); } }
 COM(D3DVolTex, UnlockBox, 2) { @autoreleasepool { res *t = R(a[0]); if (a[1] >= t->levels) return D3DERR_INVALIDCALL; if (!(t->locked_off & 0x10)) upload_sub(g_dev, t, a[1], 0); return D3D_OK; } }
 COM(D3DVolTex, AddDirtyBox, 2) { return D3D_OK; }
-COM(D3DVolume, QueryInterface, 3) { return E_NOINTERFACE; }
+COM_SELF(D3DVolume, 0x24f416e6)
 COM(D3DVolume, AddRef, 1) { return res_addref(R(a[0])); }
 COM(D3DVolume, Release, 1) { return res_release(R(a[0])); }
 COM(D3DVolume, GetDevice, 2) { PUTOBJ(a[1], g_dev->obj); return 0; }
@@ -1215,7 +1215,7 @@ COM(IDirect3DDevice9, CreateStateBlock, 3) {
    it lost the outer block, so its End restored nothing and an effect pass's COLORWRITEENABLE 0 stuck) */
 COM(IDirect3DDevice9, BeginStateBlock, 1) { DEV; if (d->rec) return D3DERR_INVALIDCALL; sblock *b = calloc(1, sizeof *b); b->s = d->s; d->rec = b; return 0; }
 COM(IDirect3DDevice9, EndStateBlock, 2) { DEV; if (!d->rec) return D3DERR_INVALIDCALL; res *r = res_new(K_SB); r->sb = d->rec; d->rec = 0; sb_alive(r); PUTOBJ(a[1], r->obj); return 0; }
-COM(D3DStateBlock, QueryInterface, 3) { return E_NOINTERFACE; }
+COM_SELF(D3DStateBlock, 0xb07c4fe5)
 COM(D3DStateBlock, AddRef, 1) { return res_addref(R(a[0])); }
 COM(D3DStateBlock, Release, 1) {
     res *r = R(a[0]); uint32_t n = atomic_load(&r->ref);
@@ -1243,7 +1243,7 @@ COM(IDirect3DDevice9, CreateVertexDeclaration, 3) {
     r->decl_id = ++d->next_id;
     PUTOBJ(a[2], r->obj); return 0;
 }
-COM(D3DDecl, QueryInterface, 3) { return E_NOINTERFACE; }
+COM_SELF(D3DDecl, 0xdd13c59c)
 COM(D3DDecl, AddRef, 1) { return ++R(a[0])->ref; }
 COM(D3DDecl, Release, 1) { res *r = R(a[0]); if (r->ref) r->ref--; return r->ref; }
 COM(D3DDecl, GetDevice, 2) { PUTOBJ(a[1], g_dev->obj); return 0; }
@@ -1261,7 +1261,7 @@ static uint32_t create_shader(device *d, int kind, gp code, gp pp) {
 }
 COM(IDirect3DDevice9, CreateVertexShader, 3) { DEV; return create_shader(d, K_VS, a[1], a[2]); }
 COM(IDirect3DDevice9, CreatePixelShader, 3) { DEV; return create_shader(d, K_PS, a[1], a[2]); }
-COM(D3DShader, QueryInterface, 3) { return E_NOINTERFACE; }
+COM_SELF(D3DShader, R(a[0])->kind == K_VS ? 0xefc5557e : 0x6d3bdbdc)      /* a vertex shader or a pixel shader */
 COM(D3DShader, AddRef, 1) { return ++R(a[0])->ref; }
 COM(D3DShader, Release, 1) { res *r = R(a[0]); if (r->ref) r->ref--; return r->ref; }
 COM(D3DShader, GetDevice, 2) { PUTOBJ(a[1], g_dev->obj); return 0; }
@@ -1275,7 +1275,7 @@ COM(IDirect3DDevice9, CreateQuery, 3) {
     if (a[1] == 9 && !d->vis) { enc_end(d); d->vis = [d->dev newBufferWithLength:VIS_N * 8 options:MTLResourceStorageModeShared]; }
     res *r = res_new(K_QUERY); r->qtype = a[1]; PUTOBJ(a[2], r->obj); return 0;
 }
-COM(D3DQuery, QueryInterface, 3) { return E_NOINTERFACE; }
+COM_SELF(D3DQuery, 0xd9771460)
 COM(D3DQuery, AddRef, 1) { return ++R(a[0])->ref; }
 COM(D3DQuery, Release, 1) { res *r = R(a[0]); if (r->ref) r->ref--; return r->ref; }
 COM(D3DQuery, GetDevice, 2) { PUTOBJ(a[1], g_dev->obj); return 0; }

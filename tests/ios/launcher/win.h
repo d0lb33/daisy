@@ -10,6 +10,7 @@ typedef unsigned u32; typedef void *H;
 #define L(r) __declspec(dllimport) r __stdcall   /* shlwapi */
 #define X(r) __declspec(dllimport) r __stdcall   /* d3dx9_43 */
 #define O(r) __declspec(dllimport) r __stdcall   /* ole32 */
+#define I(r) __declspec(dllimport) r __stdcall   /* dinput8 */
 #define INFINITE 0xffffffff
 #define INVALID ((H)-1)
 #define GENERIC_READ 0x80000000
@@ -33,6 +34,8 @@ A(int) RegCreateKeyExA(H, const char *, u32, char *, u32, u32, void *, H *, u32 
 A(int) RegSetValueExA(H, const char *, u32, u32, const void *, u32); A(int) RegQueryValueExA(H, const char *, u32 *, u32 *, void *, u32 *); A(int) RegCloseKey(H);
 W(int) GetDiskFreeSpaceA(const char *, u32 *, u32 *, u32 *, u32 *); W(int) GetFileAttributesExA(const char *, int, void *); W(H) LoadLibraryA(const char *); W(void *) GetProcAddress(H, const char *);
 L(char *) StrStrIA(const char *, const char *); L(int) PathMatchSpecA(const char *, const char *);
+U(H) GetParent(H);
+I(u32) DirectInput8Create(H, u32, const void *, void **, void *);
 U(int) SetRect(int *, int, int, int, int); U(int) OffsetRect(int *, int, int); U(int) IntersectRect(int *, const int *, const int *); U(int) GetMonitorInfoA(H, void *); U(int) GetSystemMetrics(int);
 X(u32) D3DXLoadSurfaceFromMemory(void *, void *, const int *, const void *, u32, u32, void *, const int *, u32, u32);
 O(u32) CoCreateInstance(const void *, void *, u32, const void *, void **);

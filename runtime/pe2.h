@@ -132,6 +132,7 @@ void    pe2_describe_code(uint64_t host, char *out, size_t cap);   /* "module: N
 uint32_t com_vtable(const char *iface, const char *const *methods, uint32_t n);
 void    *com_new(uint32_t vtbl, uint32_t size);   /* zeroed object, [0] = vtbl, [1] = refcount 1 */
 #define COM(iface, m, n) NATIVE(iface, m, n)
+#include "com_self.h"
 #define H_WINDOW 20
 uint32_t pe2_find_resource(uint32_t hmod, uint32_t name, uint32_t type, uint32_t *size);
 uint8_t *pe2_new_teb(uint32_t stack_size);
