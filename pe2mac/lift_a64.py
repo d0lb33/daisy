@@ -3208,7 +3208,7 @@ class Disc64:
         `jmp [rTable + rOp*8]` (LuaJIT's lj_vm_*). The program fills that table while it starts, out of a list of 16-bit
         offsets from the function's start (lj_bc_ofs), so no address of a handler stands anywhere in the file. Most
         follow a jmp and are block starts anyway; one that the code before it runs into is not, and the interpreter
-        jumped into the middle of a block (Farming Simulator 2019: BC_CALLT after BC_CALLMT, 3 of 97 handlers).
+        jumped into the middle of a block (Farming Simulator 2019: BC_CALLT after BC_CALLMT).
         A list is taken only if it is long, every offset in it is an instruction of the function, and nearly all of
         them follow a jump."""
         pe, ins = self.pe, self.insns
@@ -3224,8 +3224,8 @@ class Disc64:
             for t in lists:
                 found, p = [], t
                 while p + 2 <= len(pe.img):
-                    r = b + struct.unpack_from('<H', pe.img, p)[0]
-                    if not b <= r < e or r not in ins: break
+                    v = struct.unpack_from('<H', pe.img, p)[0]; r = b + v
+                    if not v and found[-1:] == [b] or r >= e or r not in ins: break     # zeros: empty data, megabytes of it
                     found.append(r); p += 2
                 some = set(found) - {b}
                 if len(some) < 32: continue
