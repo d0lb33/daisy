@@ -125,6 +125,17 @@ static bool pointerLocked(void) {
 - (int)second:(int)on;
 @end
 
+/* DaisyTapPointer: how much mouse movement takes the game's own pointer one pixel further, 0 when a tap leaves it alone.
+   Not while someone steers with a stick, where that movement would turn the view. */
+extern double pe2_steered;      /* runtime/xinput.m */
+static double tapScale(void) {
+    static double scale;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ scale = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"DaisyTapPointer"] doubleValue]; });
+    return scale;
+}
+static BOOL tapPlaces(void) { return tapScale() > 0 && (!pe2_steered || CACurrentMediaTime() - pe2_steered > 2); }
+
 static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on it
 
 @implementation DaisyGuestCanvas {
@@ -195,6 +206,14 @@ static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on
         FingerStep a = _finger.out[i];
         CGPoint p = CGPointMake(a.x, a.y);
         if (a.what == FingerTurn) { turnPointer(self.guestHandle, a.x, a.y); continue; }
+        if (a.what == FingerHome) { turnPointer(self.guestHandle, -30000, -30000); continue; }
+        if (a.what == FingerReach) {
+            turnPointer(self.guestHandle, a.x * tapScale(), a.y * tapScale());
+            pthread_mutex_lock(&g_qlock);
+            g_cursor_x = (int32_t)a.x; g_cursor_y = (int32_t)a.y;      // the click's message says the same place
+            pthread_mutex_unlock(&g_qlock);
+            continue;
+        }
         if ((a.what == FingerDown || a.what == FingerUp) && _finger.relative) p = CGPointMake(g_cursor_x, g_cursor_y);
         updatePointer(self.guestHandle, p, a.what == FingerDown ? a.button == 2 ? WM_RBUTTONDOWN : WM_LBUTTONDOWN :
                       a.what == FingerUp ? a.button == 2 ? WM_RBUTTONUP : WM_LBUTTONUP : WM_MOUSEMOVE);
@@ -210,7 +229,9 @@ static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on
 }
 - (int)tapAt:(CGPoint)p right:(int)right {
     bool locked = pointerLocked();
-    if ((locked && !right) || !finger_begin(&_finger, p.x, p.y, locked, 0, CACurrentMediaTime(), daisy_frames())) return 0;
+    int reach = locked && tapPlaces();
+    if ((locked && !right && !reach) || !finger_begin(&_finger, p.x, p.y, locked, 0, CACurrentMediaTime(), daisy_frames())) return 0;
+    _finger.reach = reach;
     _finger.second = right;
     finger_end(&_finger, CACurrentMediaTime());
     [self act];
@@ -238,7 +259,10 @@ static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on
             _rightDown = (event.buttonMask & UIEventButtonMaskSecondary) != 0;
             updatePointer(self.guestHandle, p, _rightDown ? WM_RBUTTONDOWN : WM_LBUTTONDOWN);
         }
-        else if (finger_begin(&_finger, p.x, p.y, pointerLocked(), 0, CACurrentMediaTime(), daisy_frames())) _first = t;
+        else if (finger_begin(&_finger, p.x, p.y, pointerLocked(), 0, CACurrentMediaTime(), daisy_frames())) {
+            _first = t;
+            _finger.reach = _finger.relative && tapPlaces();
+        }
     }
     [self act];
 }

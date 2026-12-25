@@ -27,6 +27,12 @@ class TouchInputTest(unittest.TestCase):
                 info = plistlib.loads(Path(path).read_bytes())
                 self.assertEqual(info.get("DaisyTouchInput"), None if not opts else mode)
 
+    def test_tap_pointer_is_opt_in(self):
+        with tempfile.TemporaryDirectory() as out:
+            for value in (0, 2):
+                path = build_ios.write_info_plist(out, "Probe", "local.daisy.Probe", 0, tap_pointer=value)
+                self.assertEqual(plistlib.loads(Path(path).read_bytes()).get("DaisyTapPointer"), value or None)
+
     def test_pe64_rejects_pe32_input_before_build(self):
         with tempfile.TemporaryDirectory() as out:
             for mode in ("keyboard", "dinput"):

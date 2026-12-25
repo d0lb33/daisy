@@ -379,6 +379,8 @@ The UIKit pad defaults to XInput. Select the input method at build time with `--
 
 For a PE32 game that pauses on Escape, add `--touch-menu-escape` to send a timed Escape press from the virtual Menu button. Physical controller mappings stay unchanged.
 
+Some PE32 games draw their own menu pointer and move it by the mouse's movement alone. A finger then works like a trackpad: drag to move the pointer, tap to click where it is. Add `--tap-pointer N` to make a tap move it to the finger first. N is how much mouse movement takes the pointer one pixel further, at the game's own mouse sensitivity. If the player changes that sensitivity, taps miss. The app pushes the pointer into the top left corner and then to the finger, so the game's pointer has to stop at the screen's edges. In play the same tap would turn the view, so it only clicks for two seconds after a stick was used.
+
 DirectInput mode supports both immediate and buffered reads. Check **Input Log** for a rising read count, then confirm the game actually responds. The game controls its own tutorial text. Keyboard mode shows the pad on the first frame and sends key transitions even if the game never queries a controller.
 
 For an existing generated project, add `ios/TouchController.m` and `ios/PerfMonitor.m` to the app target

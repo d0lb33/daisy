@@ -1,11 +1,17 @@
 /* Games import XInput by ordinal as well as by name. Use the same controller
    mapping as the 64-bit runtime. Rumble is not implemented. */
+#import <QuartzCore/QuartzCore.h>
 #include "pe2.h"
 #include "../w64/xpad.h"
 
+double pe2_steered;      /* when player one last held a stick, for a finger that is the mouse (ios/user32_uikit.m) */
 static uint32_t xi_state(uint32_t *a, int guide) {
     if (!a[1]) return 87;
-    return xstate(a[0], P(a[1]), P(a[1] + 4), guide);
+    xpad *p = P(a[1] + 4);
+    uint32_t status = xstate(a[0], P(a[1]), p, guide);
+    if (!status && !a[0] && (abs(p->lx) > 8000 || abs(p->ly) > 8000 || abs(p->rx) > 8000 || abs(p->ry) > 8000))
+        pe2_steered = CACurrentMediaTime();
+    return status;
 }
 
 static uint32_t xi_caps(uint32_t *a) {

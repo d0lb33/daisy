@@ -27,12 +27,15 @@ static inline void pointer_moved(PointerSeen *s, double now) {
 
 /* ---- one finger as a mouse. Places are the view's points; the caller carries out the steps in out[0..n) and sets n to 0.
    The pointer goes to the finger, the program gets time to see it there, then the button goes down and stays down long
-   enough to be read once a frame. frames counts the pictures shown, 0 when nobody counts them. */
-enum { FingerPlace = 1, FingerDrag, FingerTurn, FingerDown, FingerUp };   /* Turn: x and y are a movement */
+   enough to be read once a frame. frames counts the pictures shown, 0 when nobody counts them.
+   A program that draws a pointer of its own and moves it by the mouse's movement never says where it is. With reach set
+   after finger_begin, a tap there first pushes that pointer into the top left corner (Home), where it stops, and then
+   moves it to the finger (Reach). The program has to read the two apart, or they add up to one movement. */
+enum { FingerPlace = 1, FingerDrag, FingerTurn, FingerDown, FingerUp, FingerHome, FingerReach };   /* Turn: x and y are a movement */
 enum { FingerIdle, FingerAim, FingerHeld };
 typedef struct { int what, button; double x, y; } FingerStep;
 typedef struct {
-    int phase, button, lifted, dragging, relative, second, twice, n;
+    int phase, button, lifted, dragging, relative, second, twice, reach, n;
     double x0, y0, x, y, began, since; uint64_t frame;
     FingerStep out[8];
 } FingerMouse;
@@ -44,9 +47,10 @@ static inline int finger_waits(const FingerMouse *f) {
 /* 1: this finger is now the mouse. 0: it is a second finger, which makes the tap a right click if it came in time. */
 static inline int finger_begin(FingerMouse *f, double x, double y, int relative, int twice, double now, uint64_t frames) {
     if (f->phase && !f->lifted) { if (f->phase == FingerAim && !f->dragging) f->second = 1; return 0; }
+    if (f->phase == FingerAim && f->reach) f->phase = FingerIdle;        /* its pointer is not there yet: no click elsewhere */
     if (f->phase == FingerAim) finger_step(f, FingerDown, f->x, f->y);   /* the tap before this one, not finished yet */
     if (f->phase) finger_step(f, FingerUp, f->x, f->y);
-    f->phase = FingerAim; f->button = 1; f->lifted = f->dragging = f->second = 0; f->relative = relative; f->twice = twice;
+    f->phase = FingerAim; f->button = 1; f->lifted = f->dragging = f->second = f->reach = 0; f->relative = relative; f->twice = twice;
     f->x0 = f->x = x; f->y0 = f->y = y; f->began = f->since = now; f->frame = frames;
     if (!relative) finger_step(f, FingerPlace, x, y);
     return 1; }
@@ -75,7 +79,10 @@ static inline void finger_tick(FingerMouse *f, double now, uint64_t frames) {
     if (!finger_waits(f)) return;
     double t = now - f->since; int seen = !frames || frames >= f->frame + 2;   /* the frame under way may have read its input */
     if (f->phase == FingerAim) {
-        if (t < .03 || (!seen && t < .12)) return;
+        if (f->reach != 1 && (t < .03 || (!seen && t < .12))) return;
+        if (f->reach) {                                                  /* 1: a tap to place, 2: it is in the corner */
+            finger_step(f, f->reach == 1 ? FingerHome : FingerReach, f->x0, f->y0);
+            f->reach = f->reach == 1 ? 2 : 0; f->since = now; f->frame = frames; return; }
         finger_step(f, FingerDown, f->x0, f->y0);
         if (f->dragging) finger_step(f, FingerDrag, f->x, f->y);
         f->phase = FingerHeld; f->since = now; f->frame = frames;

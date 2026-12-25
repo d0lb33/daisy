@@ -354,7 +354,7 @@ def write_manifest(outdir, app_name, bundle_id, exe_name, regs, jobs, steam_appi
 
 
 def write_info_plist(outdir, app_name, bundle_id, steam_appid, display_name=None, build_number=1,
-                     app_version="1.0", touch_input="xinput", menu_escape=False, catalyst=False):
+                     app_version="1.0", touch_input="xinput", menu_escape=False, catalyst=False, tap_pointer=0):
     plist = {
         "CFBundleDevelopmentRegion": "$(DEVELOPMENT_LANGUAGE)",
         "CFBundleDisplayName": display_name or app_name,
@@ -411,6 +411,8 @@ def write_info_plist(outdir, app_name, bundle_id, steam_appid, display_name=None
         plist["DaisyMenuEscape"] = True
     if touch_input != "xinput":
         plist["DaisyTouchInput"] = touch_input
+    if tap_pointer:
+        plist["DaisyTapPointer"] = float(tap_pointer)
     if steam_appid:
         plist["NSLocalNetworkUsageDescription"] = f"Connect to the paired Mac for {app_name}'s Steam verification."
         plist["NSAppTransportSecurity"] = {"NSAllowsLocalNetworking": True}
@@ -1357,6 +1359,8 @@ def main():
     p.add_argument("--touch-menu-escape", action="store_true", help="Send Escape for the virtual Menu button (PE32)")
     p.add_argument("--touch-input", choices=["xinput", "dinput", "keyboard"], default="xinput",
                    help="Touch pad output. PE32 also supports a DirectInput gamepad or WASD and mouse buttons")
+    p.add_argument("--tap-pointer", type=float, default=0, metavar="N",
+                   help="PE32: a tap moves a pointer that the game draws itself. N is how much mouse movement takes it one pixel further")
     p.add_argument("--d3d8to9", metavar="DLL", help="Stage a supplied D3D8-to-9 bridge in the game copy (PE32 --auto)")
     p.add_argument("--auto", action="store_true", help="Automatically discover dependent DLLs")
     p.add_argument("--launcher", metavar="EXE",
@@ -1460,6 +1464,8 @@ def main():
             p.error("--sdk maccatalyst supports PE32 only. Use tools/daisy64.py for a 64-bit program on a Mac")
         if args.touch_input != "xinput" or args.touch_menu_escape:
             p.error("DirectInput and keyboard touch modes require a PE32 executable")
+        if args.tap_pointer:
+            p.error("--tap-pointer supports PE32 only")
         if args.runtime_dll:
             p.error("--runtime-dll supports PE32 only")
         if args.launcher:
@@ -1649,7 +1655,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
     manifest_c = write_manifest(outdir, app_name, bundle_id, exe_basename, regs, jobs, steam_appid, movies_dir_name, args.args)
     write_info_plist(outdir, app_name, bundle_id, steam_appid, args.display_name, args.build_number, args.app_version,
                      touch_input=args.touch_input, menu_escape=args.touch_menu_escape,
-                     catalyst=target == "maccatalyst")
+                     catalyst=target == "maccatalyst", tap_pointer=args.tap_pointer)
 
     embedded = []
     if args.launcher:

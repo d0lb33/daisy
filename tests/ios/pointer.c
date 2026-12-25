@@ -83,6 +83,34 @@ int main(void) {
     finger_begin(&f, 900, 50, 1, 0, 7, 0); finger_end(&f, 7.05); finger_tick(&f, 7.06, 0); apply(&f, &m); assert(m.left && m.x == 410);
     finger_tick(&f, 7.2, 0); apply(&f, &m); assert(!m.left);
 
+    // The game draws a pointer of its own and moves it by movement alone: 2 counts a pixel, stopping at the screen's edges.
+    // It reads the mouse once a frame, and what came since the last time is one movement.
+    for (int fps = 20; fps <= 60; fps += 10) for (int i = 0; i < 10; i++) for (int again = 0; again < 2; again++) {
+        double frame = 1. / fps, next = frame * i / 10, dx = 0, dy = 0, px = 700, py = 90; uint64_t shown = 5;
+        int down = 0, was = 0, presses = 0; f = (FingerMouse){0};
+        for (double t = 0; t < 1; t += .001) {
+            if (t >= .1 && t < .101) { finger_begin(&f, 512, 300, 1, 0, t, shown); f.reach = 1; }
+            if (t >= .15 && t < .151) finger_end(&f, t);
+            if (again && t >= .17 && t < .171) { finger_begin(&f, 40, 700, 1, 0, t, shown); f.reach = 1; }   // before the first is there
+            if (again && t >= .2 && t < .201) finger_end(&f, t);
+            finger_tick(&f, t, shown);
+            for (int k = 0; k < f.n; k++) {
+                FingerStep s = f.out[k];
+                if (s.what == FingerHome) { dx -= 30000; dy -= 30000; }
+                if (s.what == FingerReach) { dx += s.x * 2; dy += s.y * 2; }
+                if (s.what == FingerDown || s.what == FingerUp) down = s.what == FingerDown;
+            }
+            f.n = 0;
+            if (t >= next) {
+                next += frame; shown++;
+                px = fmax(1, fmin(1024, px + dx / 2)); py = fmax(1, fmin(768, py + dy / 2)); dx = dy = 0;
+                if (down && !was) { presses++; assert(fabs(px - (again ? 40 : 512)) <= 1 && fabs(py - (again ? 700 : 300)) <= 1); }
+                was = down;
+            }
+        }
+        assert(presses == 1 && !down && f.phase == FingerIdle);
+    }
+
     // ShowCursor, ClipCursor and SetCursorPos
     PointerSeen s = {0}; assert(pointer_mode(&s) == PointerFree);
     s.hidden = 1; assert(pointer_mode(&s) == PointerFree);                              // a controller game's menus

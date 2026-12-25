@@ -127,7 +127,7 @@ def preset_values(lines):
     p = argparse.ArgumentParser(add_help=False)
     for flag in ("--auto", "--touch-menu-escape", "--provision-steam", "--external-data", "--offline"):
         p.add_argument(flag, action="store_true")
-    for flag in ("--name", "--display-name", "--device-family", "--steam-appid", "--steam", "--touch-input", "--args"):
+    for flag in ("--name", "--display-name", "--device-family", "--steam-appid", "--steam", "--touch-input", "--tap-pointer", "--args"):
         p.add_argument(flag, default="")
     p.add_argument("files", nargs="*")
     return p.parse_known_args(lines[1:])[0]
@@ -375,6 +375,9 @@ def options(port):
             out += ["--steam-appid", str(port["steam_app_id"])]
         if port["menu_escape"]:
             out.append("--touch-menu-escape")
+        known = preset(port["exe"])                 # measured for the game, so it is not a question in the app
+        if known and preset_values(known[1]).tap_pointer:
+            out += ["--tap-pointer", preset_values(known[1]).tap_pointer]
         if launcher_of(port):
             out += ["--launcher", launcher_of(port)]
             for name in port.get("launcher_files", []):
