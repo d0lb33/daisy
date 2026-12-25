@@ -168,6 +168,21 @@ static const uint8_t di_keys[] = {
     63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,87,88,
     0x9c,0x9d,0xb5,0xb7,0xb8,0xc5,0xc7,0xc8,0xc9,0xcb,0xcd,0xcf,0xd0,0xd1,0xd2,0xd3,0xdb,0xdc,0xdd
 };
+/* The names Windows has for them. Games show these on the screen. */
+static const char *di_key_name(unsigned scan) {
+    static const char *const low[] = {[1]="Esc","1","2","3","4","5","6","7","8","9","0","-","=","Backspace","Tab",
+        "Q","W","E","R","T","Y","U","I","O","P","[","]","Enter","Ctrl","A","S","D","F","G","H","J","K","L",";","'","`","Shift","\\",
+        "Z","X","C","V","B","N","M",",",".","/","Right Shift","Num *","Alt","Space","Caps Lock",
+        "F1","F2","F3","F4","F5","F6","F7","F8","F9","F10","Num Lock","Scroll Lock","Num 7","Num 8","Num 9","Num -",
+        "Num 4","Num 5","Num 6","Num +","Num 1","Num 2","Num 3","Num 0","Num Del",[0x57]="F11","F12"};
+    static const struct { uint8_t scan; const char *name; } high[] = {{0x9c,"Num Enter"},{0x9d,"Right Ctrl"},{0xb5,"Num /"},
+        {0xb7,"Prnt Scrn"},{0xb8,"Right Alt"},{0xc5,"Pause"},{0xc7,"Home"},{0xc8,"Up"},{0xc9,"Page Up"},{0xcb,"Left"},{0xcd,"Right"},
+        {0xcf,"End"},{0xd0,"Down"},{0xd1,"Page Down"},{0xd2,"Insert"},{0xd3,"Delete"},{0xdb,"Left Windows"},{0xdc,"Right Windows"},
+        {0xdd,"Application"}};
+    if (scan < sizeof low / sizeof *low) return low[scan];
+    for (unsigned i = 0; i < sizeof high / sizeof *high; i++) if (high[i].scan == scan) return high[i].name;
+    return NULL;
+}
 COM(IDirectInputDevice8A, GetCapabilities, 2) {
     uint32_t *c = P(a[1]); didev *d = P(a[0]);
     if (!a[1] || (c[0] != 44 && c[0] != 24)) return 0x80070057;
@@ -190,37 +205,41 @@ static void di_pad_info(uint32_t *info, unsigned i) {
     else if (i == DI_POV) strcpy((char *)(info+8), "POV");
     else snprintf((char *)(info+8), 260, "Button %u", i-DI_BUTTON0);
 }
+static unsigned di_count(const didev *d) { return d->kind == 3 ? DI_OBJECTS : d->kind == 1 ? sizeof di_keys : 11; }
+/* A DIDEVICEOBJECTINSTANCEA of a key, an axis or a button. i counts the device's objects, as EnumObjects gives them. */
+static void di_object_info(const didev *d, uint32_t *info, unsigned i) {
+    if (d->kind == 3) { di_pad_info(info, i); return; }
+    int keyboard = d->kind == 1, axis = !keyboard && i < 3;
+    unsigned type = axis ? 1 : 4, instance = keyboard ? di_keys[i] : axis ? i : i - 3;
+    memset(info, 0, 316);
+    info[0] = 316;
+    info[1] = keyboard ? 0x55728220 : axis ? 0xa36d02e0 + i : 0xa36d02f0;
+    info[2] = keyboard ? 0x11cfd33c : 0x11cfc9f3;
+    info[3] = 0x4544c7bf; info[4] = 0x5453;
+    info[5] = keyboard ? instance : axis ? i * 4 : 12 + instance;
+    info[6] = (instance << 8) | type;
+    info[7] = axis ? 0x100 : 0;
+    if (keyboard) strcpy((char *)(info + 8), di_key_name(instance));
+    else if (axis) snprintf((char *)(info + 8), 260, "%c Axis", 'X' + i);
+    else snprintf((char *)(info + 8), 260, "Button %u", instance);
+}
+/* The object that an application names by its place in its own data (1) or by its type and number (2), or -1. */
+static int di_find(const didev *d, uint32_t object, uint32_t how, uint32_t *info) {
+    for (unsigned i = 0; how && i < di_count(d); i++) {
+        di_object_info(d, info, i);
+        if (how == 1 ? (d->size ? d->offset[info[5]] : info[5]) == object
+                     : how == 2 && (info[6] >> 8) == (object >> 8 & 0xffff) && (info[6] & object & 255)) return (int)i;
+    }
+    return -1;
+}
 COM(IDirectInputDevice8A, EnumObjects, 4) {
     if (!a[1]) return 0x80070057;
     didev *d = P(a[0]);
-    int keyboard = d->kind == 1;
     uint32_t *info = lo_alloc(316, 1); /* DIDEVICEOBJECTINSTANCEA */
     if (!info) return 0x8007000e;
-    if (d->kind == 3) {
-        for (unsigned i = 0; i < DI_OBJECTS; i++) {
-            if (a[3] && !(a[3] & pad_type(i) & 255)) continue;
-            di_pad_info(info, i);
-            uint32_t args[] = {A32(info), a[2]};
-            if (!pe2_callback(a[1], args, 2)) break;
-        }
-        lo_free(info);
-        return 0;
-    }
-    for (unsigned i = 0; i < (keyboard ? sizeof di_keys : 11); i++) {
-        int axis = !keyboard && i < 3;
-        unsigned type = axis ? 1 : 4;
-        if (a[3] && !(a[3] & type)) continue;
-        unsigned instance = keyboard ? di_keys[i] : axis ? i : i - 3;
-        memset(info, 0, 316);
-        info[0] = 316;
-        info[1] = keyboard ? 0x55728220 : axis ? 0xa36d02e0 + i : 0xa36d02f0;
-        info[2] = keyboard ? 0x11cfd33c : 0x11cfc9f3;
-        info[3] = 0x4544c7bf; info[4] = 0x5453;
-        info[5] = keyboard ? instance : axis ? i * 4 : 12 + instance;
-        info[6] = (instance << 8) | type;
-        info[7] = axis ? 0x100 : 0;
-        if (axis) snprintf((char *)(info + 8), 260, "%c Axis", 'X' + i);
-        else snprintf((char *)(info + 8), 260, "%s %u", keyboard ? "Key" : "Button", instance);
+    for (unsigned i = 0; i < di_count(d); i++) {
+        di_object_info(d, info, i);
+        if (a[3] && !(a[3] & info[6] & 255)) continue;
         uint32_t args[] = {A32(info), a[2]};
         if (!pe2_callback(a[1], args, 2)) break;
     }
@@ -237,6 +256,16 @@ static uint32_t di_property(uint32_t *a, int set) {
         prop[4] = 0;
         return 0;
     }
+    if (!set && a[1] == 20) {                            /* DIPROP_KEYNAME: a DIPROPSTRING, whose text is wide */
+        uint32_t *prop = P(a[2]), info[79];
+        if (!a[2] || prop[0] != 536 || prop[1] != 16) return 0x80070057;
+        if (di_find(d, prop[2], prop[3], info) < 0) return 0x80070002;     /* DIERR_OBJECTNOTFOUND */
+        const char *name = (const char *)(info + 8);
+        uint16_t *to = (uint16_t *)(prop + 4);
+        do *to++ = (uint8_t)*name; while (*name++);
+        return 0;
+    }
+    if (!set && a[2] && *(uint32_t *)P(a[2]) == 536) return 0x80004001;     /* no other text, and not success with nothing written */
     if (d->kind != 3 || a[1] != 4) return 0; /* DIPROP_RANGE */
     uint32_t *h = P(a[2]);
     if (!a[2] || h[0] != 24 || h[1] != 16 || (set && (int32_t)h[4] >= (int32_t)h[5])) return 0x80070057;
@@ -412,7 +441,14 @@ COM(IDirectInputDevice8A, GetDeviceInfo, 2) {
     di_info(info, ((didev *)P(a[0]))->kind, info[0]);
     return 0;
 }
-COM(IDirectInputDevice8A, GetObjectInfo, 4) { return 0x80070057; }
+COM(IDirectInputDevice8A, GetObjectInfo, 4) {
+    uint32_t info[79], *out = P(a[1]);
+    if (!a[1] || (out[0] != 316 && out[0] != 292)) return 0x80070057;      /* 292: DirectX 3's, which ends after the name */
+    if (di_find(P(a[0]), a[2], a[3], info) < 0) return 0x80070002;
+    info[0] = out[0];
+    memcpy(out, info, out[0]);
+    return 0;
+}
 COM(IDirectInputDevice8A, Poll, 1) { pump_if_main(); return 1; }   /* DI_NOEFFECT */
 /* keyboard and mouse have no force feedback: no effects to list or make (TrackMania asks EnumEffects at start-up; a
    missing method used to end the program) */

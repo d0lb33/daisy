@@ -50,8 +50,32 @@ int main(void) {
     assert(release.offset == 4 && !release.data && release.sequence == actual.sequence + 1);
     read_one(0, 0);
 
+    // The names of keys: by place in the application's own data, by number, and by place before it chose a format.
+    uint32_t *name = P(4096);
+#define NAME(object, how) (memset(name, 0xaa, 536), name[0] = 536, name[1] = 16, name[2] = (object), name[3] = (how), \
+                           (uint32_t)n_IDirectInputDevice8A_GetProperty((uint32_t[]){1024, 20, 4096}))
+#define IS(text) (!memcmp(name + 4, u"" text, sizeof(u"" text)))
+    assert(!NAME(4, 1) && IS("Right"));                     // the arrow, which this format puts at 4
+    assert(!NAME(0, 1) && IS("Enter"));
+    assert(NAME(1, 1) == 0x80070002 && NAME(0, 0) == 0x80070002);
+    assert(!NAME(0x3904, 2) && IS("Space"));
+    d->size = 0;
+    assert(!NAME(1, 1) && IS("Esc"));
+    assert(!NAME(0x2b, 1) && IS("\\"));
+    assert(!NAME(0x53, 1) && IS("Num Del"));
+    assert(!NAME(0x58, 1) && IS("F12"));
+    for (unsigned i = 0; i < sizeof di_keys; i++) assert(!NAME(di_keys[i], 1) && *(uint16_t *)(name + 4));
+    name[0] = 535;
+    assert(n_IDirectInputDevice8A_GetProperty((uint32_t[]){1024, 20, 4096}));
+    name[0] = 536;
+    assert(n_IDirectInputDevice8A_GetProperty((uint32_t[]){1024, 14, 4096}));      // no text is not success
+    name[0] = 316;
+    assert(!n_IDirectInputDevice8A_GetObjectInfo((uint32_t[]){1024, 4096, 0x39, 1}));
+    assert(name[5] == 0x39 && name[6] == 0x3904 && !strcmp((char *)(name + 8), "Space"));
+
     d->kind = 2;
     d->size = 0;
+    assert(!n_IDirectInputDevice8A_GetObjectInfo((uint32_t[]){1024, 4096, 13, 1}) && !strcmp((char *)(name + 8), "Button 1"));
     pe2_mouse_dx = -12; pe2_mouse_dy = 9; pe2_mouse_press[0] = 1;
     assert((int32_t)read_one(1, 1).data == -12);
     assert((int32_t)read_one(0, 1).data == -12);
