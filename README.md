@@ -37,7 +37,7 @@ It is a fork of [NullMoth's DAISY](https://github.com/nullmoth/daisy), focused o
     <td align="center"><b>Plays on iPhone</b><br>28 to 30 fps in busy streets<br>(the game stops at 30)</td>
     <td align="center"><b>Plays on iPhone</b><br>53 to 60 fps at 720p<br>30 fps at 1080p</td>
     <td align="center"><b>Plays on iPhone</b><br>59 fps on average at 800×600<br>(limit 60, lowest 54)</td>
-    <td align="center"><b>Runs on Mac</b><br>60 fps in the first level<br>iPhone build not tested yet</td>
+    <td align="center"><b>Plays on iPhone</b><br>58 fps on average at 1024×768<br>(limit 60, one short session)</td>
   </tr>
 </table>
 
@@ -63,7 +63,7 @@ flowchart LR
 | DirectX | Programs | Status |
 |---|---|---|
 | **DirectX&nbsp;8** | 32-bit | Through a [d3d8to9](https://github.com/crosire/d3d8to9) bridge you supply ([guide](docs/WINDOWS-GAME-PORTING.md#direct3d-8-on-pe32)). Tested with Hit & Run on iPhone |
-| **DirectX&nbsp;9** | 32-bit and 64-bit | Tested with L.A. Noire (32-bit) on iPhone, and Portal 2 (32-bit) on Mac |
+| **DirectX&nbsp;9** | 32-bit and 64-bit | Tested with L.A. Noire and Portal 2 (both 32-bit) on iPhone |
 | **DirectX&nbsp;11** | 64-bit | Tested with Lawn Mowing Simulator on iPhone |
 | **DirectX&nbsp;12** | 64-bit | Included for Mac and iOS. No DirectX 12 game has been tested on a device yet |
 

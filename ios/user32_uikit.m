@@ -4,6 +4,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include "input.h"
+#include "desktop.h"
 #include "../w64/pointer_state.h"
 #import "PerfMonitor.h"
 #include <math.h>
@@ -96,6 +97,7 @@ static CADisplayLink *g_display_link;
 static void postMessage(GuestMessage msg);
 static void updatePointer(uint32_t handle, CGPoint point, uint32_t msg);
 static void turnPointer(uint32_t handle, double dx, double dy);
+uint32_t pe2_wait_handles(uint32_t n, const uint32_t *handles, int all, uint32_t ms);   /* k32_core.c */
 #include "RawMouse32.inc"
 #include "CatalystMouse.inc"
 static bool pointerLocked(void) {
@@ -377,8 +379,9 @@ void pe2_ios_attach_windows(UIView *root) {
     g_views = [NSMutableDictionary new];
     g_paint_labels = [NSMutableDictionary new];
     CGSize sz = UIScreen.mainScreen.bounds.size;
-    g_screen_w = g_display_w = (uint32_t)MAX(1, sz.width);
-    g_screen_h = g_display_h = (uint32_t)MAX(1, sz.height);
+    daisy_desktop_size(sz.width, sz.height, &g_screen_w, &g_screen_h);
+    g_display_w = g_screen_w; g_display_h = g_screen_h;
+    fprintf(stderr, "pe2: the desktop is %ux%u, on a screen of %.0fx%.0f points\n", g_screen_w, g_screen_h, sz.width, sz.height);
     g_display_link = [CADisplayLink displayLinkWithTarget:[DaisyGdiPresenter new] selector:@selector(presentFrames:)];
     g_display_link.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
     g_display_link.paused = YES;
@@ -533,7 +536,7 @@ static void postMessage(GuestMessage msg) {
         g_queue[g_qcount - 1] = msg;
     } else if (g_qcount < sizeof(g_queue) / sizeof(*g_queue)) {
         g_queue[g_qcount++] = msg;
-        pthread_cond_signal(&g_qready);
+        pthread_cond_broadcast(&g_qready);
     }
     pthread_mutex_unlock(&g_qlock);
 }
@@ -1193,6 +1196,33 @@ NATIVE(user32, GetMessageA, 4) {
 NATIVE(user32, GetMessageW, 4) { return n_user32_GetMessageA(a); }
 NATIVE(user32, PeekMessageA, 5) { return a[0] && readMessage(P(a[0]), a, (a[4] & 1) != 0, false); }
 NATIVE(user32, PeekMessageW, 5) { return n_user32_PeekMessageA(a); }
+/* Games rest in this while they are not in front. Handles and messages wake different conditions, so with handles to
+   watch it looks at them every 5 ms. */
+static uint32_t waitForMessage(uint32_t n, uint32_t handles, uint32_t all, uint32_t ms) {
+    double end = ms == UINT32_MAX ? INFINITY : CACurrentMediaTime() + ms / 1e3;
+    for (;;) {
+        if (n) {
+            uint32_t r = pe2_wait_handles(n, P(handles), all, 0);
+            if (r != 0x102) return r;
+        }
+        double left = end - CACurrentMediaTime();
+        if (n) left = MIN(left, .005);
+        pthread_mutex_lock(&g_qlock);
+        if (!g_qcount && left > 0) {
+            if (left == INFINITY) pthread_cond_wait(&g_qready, &g_qlock);
+            else {
+                struct timespec t = {(time_t)left, (long)((left - (time_t)left) * 1e9)};
+                pthread_cond_timedwait_relative_np(&g_qready, &g_qlock, &t);
+            }
+        }
+        bool any = g_qcount > 0;
+        pthread_mutex_unlock(&g_qlock);
+        if (any) return n;
+        if (CACurrentMediaTime() >= end) return 0x102;
+    }
+}
+NATIVE(user32, MsgWaitForMultipleObjects, 5) { return waitForMessage(a[0], a[1], a[2], a[3]); }
+NATIVE(user32, MsgWaitForMultipleObjectsEx, 5) { return waitForMessage(a[0], a[1], a[4] & 1, a[2]); }
 NATIVE(user32, TranslateMessage, 1) { return 0; }
 NATIVE(user32, DispatchMessageA, 1) {
     if (!a[0]) return 0;

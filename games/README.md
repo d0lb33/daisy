@@ -7,7 +7,7 @@ Build presets and test results for [Transplant](../README.md). Each entry identi
 | L.A. Noire (32-bit, Direct3D 9) | [la-noire.args](la-noire.args) | Plays on iPhone (A20 Pro) at the game's own limit of 30 fps, and 28 to 30 in busy streets at 720p. The engine before it fell to 12 to 25 fps in scenes that heavy. 1080p mostly holds 30 too, with the graphics chip nearly full. Tested for five minutes. That build used a modified copy with a hand-picked DLL list; **these settings, for an unmodified Steam copy, are untested** | Pauses of 0.1 to 0.2 seconds when some effects appear for the first time |
 | Lawn Mowing Simulator (64-bit, Unity 2021.1 IL2CPP, Direct3D 11) | [lawn-mowing-simulator.args](lawn-mowing-simulator.args) | Plays on iPhone (A20 Pro) at 53 to 60 fps in a level at 720p, where the engine before it ran at about 28. At 1080p, Frame Rate Auto settles on an even 30. Tested for two minutes, without the phone getting warm | Uses about 2.8 GB of memory in a level. Loading pauses for up to 0.7 seconds. Career asks for a company name: use the keyboard button beside the gear |
 | The Simpsons: Hit & Run (32-bit, Direct3D 8) | [simpsons-hit-and-run.args](simpsons-hit-and-run.args) | Plays on iPhone (A20 Pro) at 59 fps on average and 800x600, with a limit of 60. The lowest five seconds in play were 54. About a minute before play, probably videos, runs at 30. Two runs, seven and five minutes of play, with the faster engine and the [Xbox icons](../docs/IOS-MODS.md#controller-button-icons) mod. The phone stayed cool, and memory between 180 and 235 MB | Paired controller, iPad and later missions are untested. The tutorial shows keyboard prompts |
-| Portal 2 (32-bit, Source, Direct3D 9) | [portal-2.args](portal-2.args) | **Not tested on a device yet.** See [Portal 2](#portal-2) for the Mac and iPad Simulator results | A clean Steam copy is expected to stop at Single Player |
+| Portal 2 (32-bit, Source, Direct3D 9) | [portal-2.args](portal-2.args) | Plays on iPhone (A20 Pro) at 54 to 60 fps at 1024x768, in one session of under three minutes, with a modified copy. See [Portal 2](#portal-2) | A clean Steam copy is expected to stop at Single Player |
 
 ## Build one
 
@@ -53,11 +53,13 @@ The preset maps virtual Menu to Escape for pause and resume. On the Duo simulato
 
 ### Portal 2
 
-On an M5 Max Mac, the Mac Catalyst build reaches the main menu, loads the first level and plays: looking around and walking, at 60 fps and 1024x768, for about a minute. The iPad Simulator loaded the first level from the menu too. The iPhone build is made from the same translation and has not been run. Later levels, saves, co-op, the portal gun and a controller are untested.
+On an iPhone Duo (A20 Pro) the game reaches its menu, loads a level and plays at 1024x768. The last 45 seconds, after loading, averaged 58 fps (54 to 60), with iOS reporting its normal heat level. Before that, Frame Rate Auto held the level at 30 fps for about 20 seconds, because the long frames of loading looked like a slow scene to it. Folding the phone during play is untested.
+
+On an M5 Max Mac, the Mac Catalyst build reaches the main menu, loads the first level and plays: looking around and walking, at 60 fps and 1024x768, for about a minute. The iPad Simulator loaded the first level from the menu too. Later levels, saves, co-op, the portal gun and a controller are untested.
 
 Those builds used a modified copy with its own Steam libraries. **[These settings](portal-2.args), for an unmodified Steam copy, are untested.** Without those libraries the game reached its menu, then refused to join its own local server, because Transplant's Steam support does not supply the ticket it asks for.
 
-The game's libraries sit in `bin` and `portal2/bin`, so the settings list them. `--args=-noip,-nomaster,-processheap` keeps it off the network and on one heap. The physics engine needs a build from 24 December 2026 or later: older ones corrupted its maths, and the first level crashed ([why](../docs/ARM64.md)).
+The game's libraries sit in `bin` and `portal2/bin`, so the settings list them. `--args=-noip,-nomaster,-processheap` keeps it off the network and on one heap. The physics engine needs a build from 24 December 2026 or later: older ones corrupted its maths, and the first level crashed ([why](../docs/ARM64.md)). A build from before the same day's desktop size fix may have saved a tall, narrow picture: choose Options, Video, Use Defaults, Reset, Apply.
 
 ## Add or update a game
 

@@ -386,6 +386,7 @@ static uint32_t wait_many(uint32_t n, const uint32_t *hs, int all, uint32_t ms) 
     pthread_mutex_unlock(&g_wl);
     return res;
 }
+uint32_t pe2_wait_handles(uint32_t n, const uint32_t *hs, int all, uint32_t ms) { return wait_many(n, hs, all, ms); }
 NATIVE(kernel32, WaitForSingleObject, 2) {
     if (a[0] == 0xffffffff || a[0] == 0xfffffffe) { if (a[1]) usleep(a[1] == 0xffffffff ? 1000000 : a[1] * 1000); return 0x102; }
     if (!h_type(a[0])) { set_last_error(6); return 0xffffffff; }
