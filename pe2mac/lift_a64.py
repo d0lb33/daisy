@@ -3199,8 +3199,39 @@ class Disc64:
             if not new: break
             self.entries.update(new)
             for t in new: self.decode(t)
+        self.entries.update(self.handler_offsets(funcs))
         # an int3 run between functions is padding the sweep decoded; it is still lifted (it traps if reached)
         self.stats = dict(functions=len(funcs), relocs=len(relocs), cases=len(self.cases))
+
+    def handler_offsets(self, funcs):
+        """The handlers of an interpreter written as one big function that goes from each to the next with
+        `jmp [rTable + rOp*8]` (LuaJIT's lj_vm_*). The program fills that table while it starts, out of a list of 16-bit
+        offsets from the function's start (lj_bc_ofs), so no address of a handler stands anywhere in the file. Most
+        follow a jmp and are block starts anyway; one that the code before it runs into is not, and the interpreter
+        jumped into the middle of a block (Farming Simulator 2019: BC_CALLT after BC_CALLMT, 3 of 97 handlers).
+        A list is taken only if it is long, every offset in it is an instruction of the function, and nearly all of
+        them follow a jump."""
+        pe, ins = self.pe, self.insns
+        jumps = sorted(r for r, i in ins.items() if flow_mn(i.mnemonic) == 'jmp' and i.operands[0].type == X.X86_OP_MEM
+                       and i.operands[0].mem.base and i.operands[0].mem.index and i.operands[0].mem.scale == 8)
+        big = [(b, e) for b, e in funcs if bisect.bisect_left(jumps, e) - bisect.bisect_left(jumps, b) >= 32]
+        if not big: return set()
+        lists = {i.address + i.size + i.operands[1].mem.disp - pe.base for i in ins.values()
+                 if i.mnemonic == 'lea' and i.operands[1].mem.base == X.X86_REG_RIP}
+        lists = sorted(t for t in lists if 0 < t < len(pe.img) - 128 and not self.in_code(t))
+        order = sorted(ins); out = set()
+        for b, e in big:
+            for t in lists:
+                found, p = [], t
+                while p + 2 <= len(pe.img):
+                    r = b + struct.unpack_from('<H', pe.img, p)[0]
+                    if not b <= r < e or r not in ins: break
+                    found.append(r); p += 2
+                some = set(found) - {b}
+                if len(some) < 32: continue
+                after = sum(flow_mn(ins[order[bisect.bisect_left(order, r) - 1]].mnemonic) in ('jmp', 'ret') for r in some)
+                if after * 10 >= len(some) * 9: out |= some
+        return out
 
     def jump_tables(self):
         """the case targets of every `jmp reg` that reads a table of 32-bit offsets. Two shapes:
