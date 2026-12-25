@@ -993,6 +993,7 @@ uint32_t pe2_exe_base;
 void pe2_run(const char *exe) {
     const pe2_modreg *r = find_reg(exe);
     if (!r) fatal("no rewritten module %s", exe);
+    if (!pe2_teb) pe2_teb = pe2_new_teb(8u << 20);  /* started again, on another thread than pe2_init's */
     pe2_exe_base = r->desc->base;                   /* GetModuleHandle(NULL) is used while DLLs initialize */
     uint32_t base = load_module(exe);
     module *m = mod_by_base(base);
