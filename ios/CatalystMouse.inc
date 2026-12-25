@@ -4,7 +4,7 @@
 #ifdef DAISY_TOUCH_CONTROLLER
 extern int daisy_covered(void);
 #endif
-static BOOL mouseActive, mouseLock, mouseHeld, mouseMoves, justWarped, gcLeft, gcRight;
+static BOOL mouseActive, mouseLock, mouseHidden, mouseHeld, mouseMoves, justWarped, gcLeft, gcRight;
 static uint32_t focusWindow;
 static CFTimeInterval lastGameMotion;
 static unsigned mouseGeneration;
@@ -21,8 +21,9 @@ static BOOL appInFront(void) {
 static BOOL mouseIsLocked(void) {
     return g_root_view.window.windowScene.pointerLockState.isLocked;
 }
+/* A real mouse only. A finger keeps to pointerLocked: it still points at things while DirectInput has the mouse. */
 static bool relativeMouse(void) {
-    return pointerLocked();
+    return pe2_mouse_captured || pointerLocked();
 }
 BOOL pe2_ios_wants_mouse_lock(void) { return mouseLock; }
 /* macOS does not lock the pointer for an app in a window. There the app holds it itself: in the middle of its window, so
@@ -47,6 +48,8 @@ static void holdMouse(void) {
     }
     mouseHeld=want;
     CGAssociateMouseAndMouseCursorPosition(!want);
+    /* No pointer interaction is asked for its style while the pointer stands still. AppKit counts these, so one for one. */
+    ((void (*)(id,SEL))objc_msgSend)(NSClassFromString(@"NSCursor"),NSSelectorFromString(want?@"hide":@"unhide"));
     if(getenv("PE2_TRACE_MOUSE")) fprintf(stderr,"mouse: held=%d\n",mouseHeld);
 #endif
 }
@@ -62,12 +65,17 @@ static void applyMouseMode(void) {
 #ifdef DAISY_TOUCH_CONTROLLER
     if (daisy_covered()) next=NO;
 #endif
-    if (next==mouseLock) { holdMouse(); return; }
-    mouseLock=next;
+    pthread_mutex_lock(&g_qlock);
+    BOOL hidden=cursorHidden(g_cursor_show_count);
+    pthread_mutex_unlock(&g_qlock);
+    BOOL restyle=next!=mouseLock || hidden!=mouseHidden;
+    BOOL same=next==mouseLock;
+    mouseLock=next; mouseHidden=hidden;
+    if (restyle) for (id<UIInteraction> i in pe2_hwnd_view(pointerWindow).interactions)
+        if ([i isKindOfClass:UIPointerInteraction.class]) [(UIPointerInteraction *)i invalidate];
+    if (same) { holdMouse(); return; }
     mouseGeneration++;
     lastGameMotion=0;
-    for (id<UIInteraction> i in pe2_hwnd_view(pointerWindow).interactions)
-        if ([i isKindOfClass:UIPointerInteraction.class]) [(UIPointerInteraction *)i invalidate];
     if (!next) { lockedButton(NO,NO);lockedButton(YES,NO); }
     [g_root_view.window.rootViewController setNeedsUpdateOfPrefersPointerLocked];
     holdMouse();

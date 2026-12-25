@@ -40,7 +40,13 @@ int pe2_dik_pop(uint8_t *scan, int *down, uint32_t *time, uint32_t *seq) {
     return 1;
 }
 void pe2_pump_events(void) { /* UIKit pumps events on the main runloop; guest runs on its own thread. */ }
-void pe2_set_mouse_capture(int on) { pe2_mouse_captured = on ? 1 : 0; }
+static void requestMouseMode(void);
+/* DirectInput's exclusive mouse. Windows hides the pointer and holds it still, and the program moves a cursor of its own. */
+void pe2_set_mouse_capture(int on) {
+    if (!on == !pe2_mouse_captured) return;
+    pe2_mouse_captured = on ? 1 : 0;
+    requestMouseMode();
+}
 
 /* ---- Win32 constants & tables ---- */
 enum {
@@ -139,7 +145,7 @@ static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on
 }
 
 - (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)interaction styleForRegion:(UIPointerRegion *)region {
-    return mouseLock && self.guestHandle==pointerWindow ? UIPointerStyle.hiddenPointerStyle : nil;
+    return (mouseLock || mouseHidden) && self.guestHandle==pointerWindow ? UIPointerStyle.hiddenPointerStyle : nil;
 }
 - (void)physicalMove:(CGPoint)p {
     if (mouseIsLocked() || mouseHeld) { _havePoint=NO; return; }
@@ -597,7 +603,13 @@ static void turnPointer(uint32_t handle, double dx, double dy) {      // movemen
     pointer_moved(&g_seen, CACurrentMediaTime());
     if (wasRecentering && g_seen.count<4) requestMouseMode();
     int32_t cx = g_cursor_x, cy = g_cursor_y;
-    if (held) { pe2_mouse_dx += x; pe2_mouse_dy += y; }                // the pointer stays, DirectInput still sees movement
+    if (pe2_mouse_captured) {                                          // DirectInput sees all of it, the place ends at the screen's edge
+        pe2_mouse_dx += x; pe2_mouse_dy += y;
+        if (!held) {
+            cx = g_cursor_x = MAX(0, MIN((int32_t)g_display_w - 1, cx + x));
+            cy = g_cursor_y = MAX(0, MIN((int32_t)g_display_h - 1, cy + y));
+        }
+    } else if (held) { pe2_mouse_dx += x; pe2_mouse_dy += y; }                // the pointer stays, DirectInput still sees movement
     else { cx += x; cy += y; }
     pthread_mutex_unlock(&g_qlock);
     updatePointer(handle, CGPointMake(cx, cy), WM_MOUSEMOVE);
