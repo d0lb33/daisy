@@ -9,14 +9,7 @@ Build presets and test results for [Transplant](../README.md). Each entry identi
 | The Simpsons: Hit & Run (32-bit, Direct3D 8) | [simpsons-hit-and-run.args](simpsons-hit-and-run.args) | Plays on iPhone (A20 Pro) at 59 fps on average and 800x600, with a limit of 60. The lowest five seconds in play were 54. About a minute before play, probably videos, runs at 30. Two runs, seven and five minutes of play, with the faster engine and the [Xbox icons](../docs/IOS-MODS.md#controller-button-icons) mod. The phone stayed cool, and memory between 180 and 235 MB | Paired controller, iPad and later missions are untested. The tutorial shows keyboard prompts |
 | Portal 2 (32-bit, Source, Direct3D 9) | [portal-2.args](portal-2.args) | Plays on iPhone (A20 Pro) at 54 to 60 fps at 1024x768, in one session of under three minutes, with a modified copy. See [Portal 2](#portal-2) | A clean Steam copy is expected to stop at Single Player |
 | Left 4 Dead (32-bit, Source, Direct3D 9) | [left-4-dead.args](left-4-dead.args) | Plays on iPhone (A20 Pro) at 38 to 54 fps at 1024x768 after loading, in one session of two minutes, with a modified copy. The controller works. See [Left 4 Dead](#left-4-dead) | An unmodified Steam copy is untested and expected to stop before the menu. Pauses while shaders were made, up to 1.8 seconds, in the build that was measured |
-
-### On a Mac so far
-
-These have not run on an iPhone or iPad yet.
-
-| Game | Settings | On a Mac | Known limits |
-|---|---|---|---|
-| Dead Island (32-bit, Chrome Engine 5, Direct3D 9) | [dead-island.args](dead-island.args) | Plays in the Mac Catalyst build (M5 Max) at 1920x1080, mostly at its limit of 60 fps, in three sessions of 11 to 17 minutes, with a modified copy. See [Dead Island](#dead-island) | Drops to 35 to 43 fps for stretches. An unmodified Steam copy is untested |
+| Dead Island (32-bit, Chrome Engine 5, Direct3D 9) | [dead-island.args](dead-island.args) | Runs on iPhone (A20 Pro) at 1024x768: about 60 fps in the menu and videos, 36 to 40 in heavy scenes, then an even 30 set by Frame Rate Auto. One session of two minutes, with a modified copy. Also plays in the Mac Catalyst build. See [Dead Island](#dead-island) | The controller does nothing in play and prompts show keys until it is chosen in the game's options. That fix is untested. An unmodified Steam copy is untested |
 
 ## Build one
 
@@ -80,7 +73,13 @@ That build used a modified copy with its own Steam files and a launcher, which a
 
 ### Dead Island
 
-On an M5 Max Mac, the Mac Catalyst build plays its videos, reaches the menu, loads a level and plays with keyboard and mouse. The last session averaged 58 fps over 11 minutes, with one stretch of about 25 seconds at 35 to 43. The graphics chip ran at a low speed during that stretch, for a reason not known yet. The game used up to 1.6 GB of memory. An iPhone or iPad, a controller, later chapters, saves and co-op are untested.
+On an M5 Max Mac, the Mac Catalyst build plays its videos, reaches the menu, loads a level and plays with keyboard and mouse. The last session averaged 58 fps over 11 minutes, with one stretch of about 25 seconds at 35 to 43. The graphics chip ran at a low speed during that stretch, for a reason not known yet. The game used up to 1.6 GB of memory.
+
+On an iPhone (A20 Pro) it ran for two minutes at 1024x768, without a crash and without the phone getting warm. It used 1.2 GB of memory, and stopped for 1.3 to 2 seconds three times while things were made for the first time. An iPad, later chapters, saves and co-op are untested.
+
+**Controller:** the game starts with its keyboard and mouse settings, where it does not read a controller in play and its prompts name keys. In the game, open Options, then Controls, and change PC controller to Xbox controller. The game's code turns on the controller and its prompts together there. This has not been tried on a device yet.
+
+**Taps in the menu:** the game draws its own pointer, so these settings have a tap move it to your finger first (`--tap-pointer 2`). That number fits the game's default mouse sensitivity of 30, and taps miss at another one. This is also untested on a device.
 
 **Before you build:** the game's videos are Windows Media files, so install ffmpeg on the Mac to have them ([why](../docs/IOS.md#windows-media-videos)). The game also needs Microsoft's Visual C++ files, which the [Transplant app](../docs/WINDOWS-GAME-PORTING.md#use-the-transplant-app-instead) finds and adds. Its first build takes 4,257 shaders out of the game's files, which adds about a minute that once. The first time a level loads, the game can stop for about four seconds. An object can also appear a moment late.
 
