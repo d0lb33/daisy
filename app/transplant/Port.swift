@@ -270,19 +270,23 @@ enum Tool {
     var closed = false      // it was, and has ended since
     var ending: Ending?
     var asking = false
-    private var watch: NSObjectProtocol?
+    private var watch: Task<Void, Never>?
 
     func open() async {
         guard let app = macApp else { return }
         ending = nil; closed = false; problem = ""
         do {
             let game = try await NSWorkspace.shared.openApplication(at: app, configuration: .init())
-            let center = NSWorkspace.shared.notificationCenter, id = game.processIdentifier
-            if let watch { center.removeObserver(watch) }
-            playing = !game.isTerminated; closed = game.isTerminated
-            watch = center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
-                guard (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier == id else { return }
-                MainActor.assumeIsolated { self?.playing = false; self?.closed = true }
+            let id = game.processIdentifier      // -1 once it has ended
+            watch?.cancel()
+            playing = true
+            // The process itself is asked. A notification of its end can be missed, and Open would stay off
+            watch = Task { [weak self] in
+                while id > 0, !game.isTerminated, kill(id, 0) == 0 {
+                    try? await Task.sleep(for: .seconds(1))
+                    if Task.isCancelled { return }
+                }
+                self?.playing = false; self?.closed = true
             }
         } catch { problem = "The game could not be opened: \(error.localizedDescription)" }
     }
