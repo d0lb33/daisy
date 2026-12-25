@@ -4,7 +4,7 @@
    returns handles as Windows does, and the app runs that program after this one ends. Until then it has not started, so
    nothing can be exchanged with it: a wait for it fails at once, and its memory cannot be reached. */
 #include <sys/stat.h>
-#include "launch.h"
+#include "guest_launch.h"
 const char *pe2_can_start; uint32_t pe2_pid_add;
 static char child_process;                                  /* what an H_PROCESS handle of the other program holds; NULL is this one */
 static struct { int made, suspended_said, cancelled, waited, polls; double at; wobj *thread; pe2_handoff h; } g_child;

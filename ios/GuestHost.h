@@ -13,7 +13,7 @@
 #undef DAISY_ZIP_PLAIN
 #import "PerfMonitor.h"
 #import "TouchController.h"
-#include "../runtime/launch.h"
+#include "../runtime/guest_launch.h"
 
 // what a runtime calls in the app: result, name, parameters, arguments
 #define DAISY_HOST_CALLS(X) \

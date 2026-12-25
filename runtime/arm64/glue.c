@@ -169,7 +169,7 @@ int pe2_arm64_init_window(char *err, size_t errcap) {
 }
 #endif
 
-/* An ended program's memory goes back to the system (launch.h). Its addresses stay taken and read as zero, the first page
+/* An ended program's memory goes back to the system (guest_launch.h). Its addresses stay taken and read as zero, the first page
    too: a Windows function that was still waiting when the program ended may look at them once more. */
 void pe2_drop_window(void) {
     if (pe2_mem && mmap(pe2_mem, PE2_HOSTALIAS, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0) == MAP_FAILED)

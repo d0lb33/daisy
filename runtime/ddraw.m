@@ -23,7 +23,7 @@ typedef NSView PE2View;
 #endif
 #include "pe2.h"
 #include "w32heap.h"
-#include "launch.h"
+#include "guest_launch.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
