@@ -33,6 +33,7 @@ A successful port should be reproducible from a clean checkout, a private game d
 | A launcher that starts the game | `runtime/process.inc`, `runtime/guest_launch.h`, `ios/GuestHost.h`, `ios/GuestLauncher.m`, `tests/ios/launcher.sh` |
 | Addresses a 64-bit game reserves | `w64/k32.c` (`VirtualAlloc`), `w64/vm_free.h`, `tools/unity_regions.py` |
 | D3D9, Metal and audio | `runtime/d3d9_device.m`, `runtime/d3d9_draw.m`, `runtime/d3d9_shader.c`, `runtime/d3d9_ff.c`, `runtime/dsound.c` |
+| Windows Media videos | `ios/WmvReader.m`, `tools/movies.py`, `docs/IOS.md` |
 | Leaving the app, coming back, and interrupted sound | `ios/Background.m`, `runtime/Background.h`, `tests/ios/test_background.py` |
 | Performance HUD, frame logs and their report | `ios/PerfMonitor.m`, `tools/perf_report.py` |
 | Virtual pad, physical controllers and pointer input | `ios/TouchController.m`, `ios/TouchState.h`, `ios/user32_uikit.m`, `w64/xpad_state.h` |

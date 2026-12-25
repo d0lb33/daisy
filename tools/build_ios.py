@@ -98,6 +98,7 @@ LAUNCHER_IOS = ("GuestLauncher.m", "GuestRun.m", "gdi_uikit.m", "movies_uikit.m"
 LAUNCHER_CLASSES = ("DaisyGuestCanvas", "DaisyGuestPanel", "DaisyGdiPresenter")
 LAUNCHER_LIB = "GuestLauncher.dylib"
 RUNTIME = "Runtime"     # the folder of the app with DLLs that are not the game's
+VIDEOS = "Videos"       # and the one with copies of its videos
 W64_SKIP = {"seh.s", "steam64.m"}
 # DLLs of a game folder that are not translated: the runtime has its own. Steam has no client on iOS, and
 # w64/steam_none.c answers for it.
@@ -1317,6 +1318,24 @@ def runtime_folder(outdir, added, regs):
     return [(folder, True)]
 
 
+def video_folder(outdir, videos):
+    """Copies of the game's videos that the system can play, in a folder of the app (tools/movies.py, ios/WmvReader.m)."""
+    folder = os.path.join(outdir, VIDEOS)
+    shutil.rmtree(folder, ignore_errors=True)
+    if not videos:
+        return []
+    os.makedirs(folder)
+    for v in videos:
+        to = os.path.join(folder, os.path.basename(v))
+        try:
+            os.link(v, to)
+        except OSError:
+            shutil.copyfile(v, to)
+    size = sum(os.path.getsize(v) for v in videos)
+    print(f"Added to the app: copies of {len(videos)} videos, {size / 1e6:.0f} MB", flush=True)
+    return [(folder, True)]
+
+
 def link_data(outdir, gamedir):
     link = Path(outdir) / "data"
     if link.is_symlink():
@@ -1369,6 +1388,8 @@ def main():
     p.add_argument("--plain-zip", action="store_true",
                    help="Store large files in --game-zip as they are, not in compressed blocks. Quicker to write, and larger")
     p.add_argument("--movies-dir", help="Optional folder of pre-transcoded MP4 cutscenes to bundle")
+    p.add_argument("--video", action="append", default=[], metavar="MP4",
+                   help="PE32: a copy of one of the game's WMV videos that tools/movies.py made. Repeat it for each")
     p.add_argument("--min-ios", default="18.0", help="Minimum iOS / iPadOS deployment target (default: 18.0)")
     p.add_argument("--device-family", choices=["ipad", "universal"], default="ipad")
     p.add_argument("--sdk", choices=["iphoneos", "iphonesimulator", "maccatalyst", "both"], default="iphoneos",
@@ -1452,7 +1473,7 @@ def main():
             raise SystemExit("--shader-library and --shader-recipes currently support PE32 only")
         ignored = [flag for flag, used in (
             ("--provision-steam", args.provision_steam), ("--prepare-wifi", args.prepare_wifi),
-            ("--steam-appid", bool(args.steam_appid)), ("--movies-dir", bool(args.movies_dir)),
+            ("--steam-appid", bool(args.steam_appid)), ("--movies-dir", bool(args.movies_dir)), ("--video", bool(args.video)),
         ) if used]
         if ignored:
             warn(f"{', '.join(ignored)} {'is' if len(ignored) == 1 else 'are'} not supported for 64-bit programs "
@@ -1462,6 +1483,9 @@ def main():
             build_product(args, outdir, app_name, gamedir, target, env)
         return
 
+    for path in args.video:
+        if not os.path.isfile(path):
+            p.error(f"--video: {path} is not there")
     for path in args.runtime_dll:
         if not os.path.isfile(path) or not path.lower().endswith(".dll") or is_pe64(path):
             p.error(f"--runtime-dll: {path} is not a 32-bit DLL")
@@ -1634,7 +1658,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
         embedded.append(launcher_library(ldir, launcher_a, sdk, args.min_ios, dev_dir))
 
     resources = game_resources(args, gamedir, outdir, app_name, sorted({r[3] for r in regs + lregs if not r[3].startswith("/")}))
-    resources += runtime_folder(outdir, added, regs + lregs)
+    resources += runtime_folder(outdir, added, regs + lregs) + video_folder(outdir, args.video)
     library = args.shader_library
     if args.shader_recipes:
         library = os.path.join(outdir, "shaders.metallib")

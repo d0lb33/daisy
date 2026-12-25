@@ -36,6 +36,7 @@ HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE / "tools"))
 import build as daisy_build  # noqa: E402
 import build_ios  # noqa: E402
+import movies  # noqa: E402
 import ms_runtime  # noqa: E402
 
 PORT = "port.json"
@@ -497,6 +498,25 @@ def runtime_files(dest, port):
     return [n["path"] for n in needs if n["path"]], [n["name"] for n in without]
 
 
+def videos_for(dest, port):
+    """(copies of the game's Windows Media videos to put in the app, how many have none), if the game plays them itself."""
+    folder = Path(port["folder"])
+    names = {n.lower() for n in port["files"]} | {port["exe"].lower()}
+    programs = [os.path.join(root, n) for root, _, files in os.walk(folder) for n in files if n.lower() in names]
+    if port["bits"] != 32 or not (found := movies.find(folder)) or not movies.plays_them(programs):
+        return [], 0
+
+    def told(done, count):
+        say("start", 0.0, f"Converting the game's videos: {done} of {count} done")
+    copies, failed = movies.convert(found, dest / "videos", told)
+    if failed and not movies.ffmpeg():
+        print(movies.WITHOUT.format(n=len(failed)), flush=True)
+    else:
+        for video, why in failed.items():
+            print(f"Videos: {os.path.relpath(video, folder)} will not play: {why}", flush=True)
+    return sorted({str(c) for c in copies.values()}), len(failed)
+
+
 def provide(dest, source):
     """Take what the game lacks out of a file the person has: Microsoft's installer, a cabinet or the DLL itself."""
     dest, source = Path(dest).expanduser().resolve(), Path(source).expanduser().resolve()
@@ -636,6 +656,7 @@ def build(dest, target):
     folder = port["folder"]
     runtime, without = runtime_files(dest, port)
     added = [os.path.basename(a) for a in runtime]
+    videos, silent = videos_for(dest, port)
     out = dest / target
     if (out / "data").is_symlink() and os.path.realpath(out / "data") != os.path.realpath(folder):
         (out / "data").unlink()   # the game folder moved, or a copy took its place
@@ -643,6 +664,7 @@ def build(dest, target):
     command = [sys.executable, "-I", "-B", "-u", str(HERE / "tools" / "build_ios.py"), folder, str(out), *modules,
                f"@{dest / 'options.args'}"]
     command += [x for a in runtime for x in ("--runtime-dll", a)]
+    command += [x for v in videos for x in ("--video", v)]
     name = app_name(port["title"])
     ipa = zipped = None
     make = False
@@ -666,7 +688,7 @@ def build(dest, target):
     count = len(modules) + len(added) + (1 + len(port.get("launcher_files", [])) + len(added) if launcher_of(port) else 0)
     progress = Progress(out, count, kind if make else "")
     record = {"for": target, "started": now(), "transplant": transplant_version(), "settings": port, "modules": modules,
-              "options": (dest / "options.args").read_text().splitlines(), "added": added, "missing": without, "jobs": jobs, "result": "stopped before the end"}
+              "options": (dest / "options.args").read_text().splitlines(), "added": added, "missing": without, "videos": len(videos), "videos_without_copy": silent, "jobs": jobs, "result": "stopped before the end"}
     note = dest / f"built-{target}.json"      # what this build used. The settings may change after it
     note.write_text(json.dumps(record, indent=1, ensure_ascii=False))
     child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",

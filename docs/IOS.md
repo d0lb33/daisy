@@ -275,6 +275,12 @@ iOS does not let an app start a second process, and the runtime cannot be emptie
 
 A Windows installer often adds Microsoft's C++ libraries, which a copied game folder does not have. Pass each with `--runtime-dll /path/to/msvcp90.dll`. It is translated with the game and goes in the `Runtime` folder of the app, so the game folder and the zip stay as they are. The game's own copy wins when it has one. For `msvcr*.dll` the runtime has its own functions, and takes casts and C++ exceptions from `vcruntime140.dll`: add that one for a game that imports any `msvcr*.dll` it does not ship. `--auto` does so by itself when it finds DAISY's copy. `tools/ms_runtime.py` works out what a game lacks and opens Microsoft's installers. The Transplant app uses it.
 
+### Windows Media videos
+
+macOS and iOS do not decode WMV. When a 32-bit game plays such videos through `wmvcore.dll` (`WMCreateReader`), Transplant's Build makes H.264 copies of them with ffmpeg and puts the copies in the app's `Videos` folder. The game's own files stay as they are. The copies are kept in the port folder, so later builds reuse them. Without ffmpeg the build goes on, says how to install it, and the game runs without its videos.
+
+From Terminal, `tools/movies.py <game folder> <folder>` makes the copies, and `tools/build_ios.py --video <copy.mp4>`, once for each, adds them. The app finds a copy by the start of the original file and its size, so a game may move or rename a video, or read it itself. `ios/WmvReader.m` is the reader. It does not hand out samples as they are stored, and there is no `WMCreateSyncReader` yet.
+
 ### Bundling Direct3D 9 shaders for PE32 on device and simulator
 
 The iOS host can load a precompiled Metal library. If a Mac conversion has already recorded Direct3D 9 recipes, compile those recipes for the iOS SDK and include the resulting library in the Xcode project. The Metal toolchain must be installed in Xcode. Use the same minimum OS version for both steps.
