@@ -17,6 +17,10 @@
 #include <sys/ucontext.h>
 #include <unistd.h>
 #include "ZipFS.h"
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+extern const char *pe2_ios_resources(void);
+#endif
 
 uint64_t pe2_call_game(uint64_t, const uint32_t *, uint32_t, uint64_t, uint64_t, uint64_t);
 extern char pe2_bridge[], pe2_missing[];
@@ -252,7 +256,7 @@ int pe2_learn_code_read(const char *name) {
 const char *pe2_module_rel(const char *name) {
     static char out[64][300]; static int k;
     for (const pe2_modreg *r = pe2_modules; r->name; r++) if (!strcasecmp(r->name, name) && r->rel) {
-        char *o = out[k++ & 63]; snprintf(o, 300, "%s", r->rel);
+        char *o = out[k++ & 63]; snprintf(o, 300, "%s", r->rel + (*r->rel == '/'));
         for (char *c = o; *c; c++) if (*c == '/') *c = '\\';
         return o;
     }
@@ -541,6 +545,10 @@ static uint32_t map_and_bind(const char *name) {
     const pe2_modreg *r = find_reg(name);
     if (!r) fatal("no rewritten module %s", name);
     char path[1024]; snprintf(path, sizeof path, "%s/%s", g_gamedir_host, r->rel ? r->rel : r->name);
+#if TARGET_OS_IPHONE
+    /* a path from "/": not the game's, a library of Microsoft's that is in the app (tools/build_ios.py --runtime-dll) */
+    if (r->rel && *r->rel == '/') snprintf(path, sizeof path, "%s/Runtime%s", pe2_ios_resources(), r->rel);
+#endif
     long n; uint8_t *b = (uint8_t *)read_file(path, &n);
     if (!b) fatal("cannot read %s", path);
     uint32_t pe = rd32(b + 0x3c), opt = pe + 24;

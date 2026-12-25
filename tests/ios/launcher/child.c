@@ -13,6 +13,7 @@ void __stdcall entry(void) {
     GetModuleFileNameA(0, b, 300); check(!lstrcmpiA(b, "C:\\data\\bin\\child.exe"), "its own path");
     GetCurrentDirectoryA(300, b); check(!lstrcmpiA(b, "C:\\data\\bin"), "its folder");
     check(GetEnvironmentVariableA("DAISY_TEST", b, 300) == 7 && !lstrcmpA(b, "a value"), "its environment");
+    check(added(1) == 42, "a library that is in the app");
     H key; n = 4;
     check(!RegOpenKeyExA(HKCU, "Software\\DaisyTest", 0, 0x20019, &key) && !RegQueryValueExA(key, "Passed", 0, &type, &v, &n) && v == 0x5ca1ab1e, "the registry value");
     u32 launcher = 0; n = 4;

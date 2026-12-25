@@ -1082,7 +1082,9 @@ NATIVE(user32, FindWindowA, 2) {
 NATIVE(user32, FindWindowW, 2) { return a[1] ? 0 : n_user32_FindWindowA(a); }
 
 static uint32_t showMessageBox(NSString *title, NSString *message, uint32_t flags) {
-    if (getenv("PE2_TRACE")) fprintf(stderr,"UIKit MessageBox: %s | %s\n", title.UTF8String, message.UTF8String);
+    // On one line: tools/port_setup.py why shows it to the person when the game has closed
+    NSString *said = [[NSString stringWithFormat:@"%@ | %@", title ?: @"", message ?: @""] stringByReplacingOccurrencesOfString:@"\r" withString:@""];
+    fprintf(stderr, "pe2: the game says: %.900s\n", [said stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String);
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block uint32_t choice = 1;
     unsigned style = flags & 0xfu;

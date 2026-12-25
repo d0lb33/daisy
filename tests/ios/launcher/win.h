@@ -28,6 +28,7 @@ W(char *) GetCommandLineA(void); W(u32) GetModuleFileNameA(H, char *, u32); W(u3
 W(int) lstrcmpA(const char *, const char *); W(int) lstrcmpiA(const char *, const char *); W(char *) lstrcpyA(char *, const char *); W(int) lstrlenA(const char *);
 A(int) RegCreateKeyExA(H, const char *, u32, char *, u32, u32, void *, H *, u32 *); A(int) RegOpenKeyExA(H, const char *, u32, u32, H *);
 A(int) RegSetValueExA(H, const char *, u32, u32, const void *, u32); A(int) RegQueryValueExA(H, const char *, u32 *, u32 *, void *, u32 *); A(int) RegCloseKey(H);
+__declspec(dllimport) int __stdcall added(int);     /* added.c */
 static void say(const char *s) { u32 n; WriteFile(GetStdHandle((u32)-12), s, lstrlenA(s), &n, 0); }
 
 /* ---- a window, a picture and a sound, as a launcher and a game have them */

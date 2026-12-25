@@ -326,7 +326,7 @@ class Guest32:
         shutil.rmtree(tmp)
         self.base[pfx] = base
         self.regs = [reg if r[1] == pfx else r for r in self.regs] + ([] if any(r[1] == pfx for r in self.regs) else [reg])
-        files = [(str(path) if r[1] == pfx else os.path.join(self.data, r[3]),) for r in self.regs]
+        files = [(str(path) if r[1] == pfx else self.data.parent / build_ios.RUNTIME / r[0] if r[3].startswith("/") else self.data / r[3],) for r in self.regs]
         build_ios.write_manifest(str(self.out), self.app, self.bundle_id, self.exe, self.regs, files, self.steam, self.movies)
         lib = self.out / f"lib{build_ios.file_stem(self.app)}Guest.a"
         fresh = lib.with_suffix(".new.a")
@@ -375,6 +375,8 @@ def module32(out, name, path, gamedir):
         found = [(g, r) for g, r in found if gamedir / r[3] == path]
         if not found:
             raise SystemExit(f"The launcher and the game have a {name} each. Put the new one in the game folder, in place of the one it replaces")
+    if found[0][1][3].startswith("/"):
+        raise SystemExit(f"{name} is not one of the game's files. The app has its own copy: {FULL}")
     size = size32(path)
     for g, reg in found:
         base = g.base[reg[1]]

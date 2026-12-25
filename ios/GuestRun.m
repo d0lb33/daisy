@@ -31,6 +31,14 @@ void daisy_run_program(const char *exe, DaisyEnd *end) {
     armed = 0;
 }
 
+/* Where the app keeps what it brought along, such as the Runtime folder (runtime/loader.c). */
+const char *pe2_ios_resources(void) {
+    static char path[1024];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ strlcpy(path, NSBundle.mainBundle.resourcePath.fileSystemRepresentation ?: ".", sizeof path); });
+    return path;
+}
+
 uint32_t pe2_ios_image_bytes(uint32_t address) {
     extern const pe2_modreg pe2_modules[];
     for (const pe2_modreg *r = pe2_modules; r->name; r++) {

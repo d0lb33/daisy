@@ -17,12 +17,15 @@ if [ ! -d "$d/$sdk" ]; then
             for (split //, $a) { $k++ if $_ eq "("; $k-- if $_ eq ")"; $c++ if $_ eq "," && !$k } print "$n\@", $a eq "void" ? 0 : 4 * $c, "\n" }' launcher/win.h; } > "$d/$dll.def"
         "$llvm/llvm-dlltool" -m i386 -k -d "$d/$dll.def" -l "$d/$dll.lib"; libs+=("$d/$dll.lib")
     done < <(sed -n 's/^#define \([A-Z]\)(r) .*\/\* \(.*\) \*\/$/\1 \2/p' launcher/win.h)
+    mkdir "$d/added"
+    clang -target i686-pc-windows-msvc -O2 -fno-stack-protector -c launcher/added.c -o "$d/added.obj"
+    "${LLD_LINK:-lld-link}" /dll /nodefaultlib /entry:DllMain "/implib:$d/added.lib" "/out:$d/added/added.dll" "$d/added.obj"; libs+=("$d/added.lib")
     for p in launcher:launcher.exe child:bin/child.exe; do
         clang -target i686-pc-windows-msvc -O2 -fno-stack-protector -c "launcher/${p%%:*}.c" -o "$d/${p%%:*}.obj"
         "${LLD_LINK:-lld-link}" /nodefaultlib /entry:entry /subsystem:windows /base:0x400000 /fixed:no "/out:$d/game/${p#*:}" "$d/${p%%:*}.obj" "${libs[@]}"
     done
     cp "$d/game/bin/child.exe" "$d/game/other.exe"
-    "$py" -B "$top/tools/build_ios.py" "$d/game" "$d/$sdk" bin/child.exe --launcher launcher.exe "--args=-added,by the build" --name LauncherTest --bundle-id "$id" \
+    "$py" -B "$top/tools/build_ios.py" "$d/game" "$d/$sdk" bin/child.exe --launcher launcher.exe --runtime-dll "$d/added/added.dll" "--args=-added,by the build" --name LauncherTest --bundle-id "$id" \
         --sdk "$sdk" --device-family universal --build > "$d/build.log" 2>&1 || { tail -40 "$d/build.log"; exit 1; }
 fi
 app="$d/$sdk/Derived/Build/Products/Release-$sdk/LauncherTest.app"

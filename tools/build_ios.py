@@ -97,6 +97,7 @@ IOS32_SKIP = {"AppHost64.m", "GuestLauncher.m"}
 LAUNCHER_IOS = ("GuestLauncher.m", "GuestRun.m", "gdi_uikit.m", "movies_uikit.m", "user32_uikit.m")
 LAUNCHER_CLASSES = ("DaisyGuestCanvas", "DaisyGuestPanel", "DaisyGdiPresenter")
 LAUNCHER_LIB = "GuestLauncher.dylib"
+RUNTIME = "Runtime"     # the folder of the app with DLLs that are not the game's
 W64_SKIP = {"seh.s", "steam64.m"}
 # DLLs of a game folder that are not translated: the runtime has its own. Steam has no client on iOS, and
 # w64/steam_none.c answers for it.
@@ -1302,6 +1303,20 @@ def game_resources(args, gamedir, outdir, app_name, code):
     return [(manifest, False)]
 
 
+def runtime_folder(outdir, added, regs):
+    """The libraries of Microsoft's that the game lacks, in a folder of the app: the runtime reads them there (runtime/loader.c)."""
+    folder, used = os.path.join(outdir, RUNTIME), {r[3] for r in regs}
+    shutil.rmtree(folder, ignore_errors=True)
+    added = [a for a in added if "/" + os.path.basename(a) in used]
+    if not added:
+        return []
+    os.makedirs(folder)
+    for a in added:
+        shutil.copyfile(a, os.path.join(folder, os.path.basename(a)))
+    print("Added to the app:", " ".join(map(os.path.basename, added)), flush=True)
+    return [(folder, True)]
+
+
 def link_data(outdir, gamedir):
     link = Path(outdir) / "data"
     if link.is_symlink():
@@ -1329,6 +1344,8 @@ def main():
                    help="PE32: a program of the game folder that runs first and starts the main one (docs/IOS.md, Launchers)")
     p.add_argument("--launcher-dll", action="append", default=[], metavar="DLL", help="A DLL to lift for --launcher. Repeat it for each")
     p.add_argument("--launcher-auto", action="store_true", help="Automatically discover the DLLs that --launcher imports or names")
+    p.add_argument("--runtime-dll", action="append", default=[], metavar="PATH",
+                   help="A 32-bit DLL that the game lacks, such as msvcp90.dll. It goes in the app, not in the game's files. Repeat it for each")
     p.add_argument("--name", help="iOS app display / target name (default: stem of exe)")
     p.add_argument("--bundle-id", help="iOS bundle identifier (default: local.daisy.<name>)")
     p.add_argument("--team-id", default="", help="Optional Apple Developer Team ID for automatic signing")
@@ -1422,6 +1439,8 @@ def main():
             p.error("--sdk maccatalyst supports PE32 only. Use tools/daisy64.py for a 64-bit program on a Mac")
         if args.touch_input != "xinput" or args.touch_menu_escape:
             p.error("DirectInput and keyboard touch modes require a PE32 executable")
+        if args.runtime_dll:
+            p.error("--runtime-dll supports PE32 only")
         if args.launcher:
             p.error("--launcher supports PE32 only. This game's own program is 64-bit")
         if args.steam in ("account", "game"):
@@ -1443,6 +1462,9 @@ def main():
             build_product(args, outdir, app_name, gamedir, target, env)
         return
 
+    for path in args.runtime_dll:
+        if not os.path.isfile(path) or not path.lower().endswith(".dll") or is_pe64(path):
+            p.error(f"--runtime-dll: {path} is not a 32-bit DLL")
     if args.launcher:
         args.launcher = check_launcher(gamedir, exe_path, args.launcher)
     elif args.launcher_dll or args.launcher_auto:
@@ -1486,12 +1508,15 @@ def run_xcode(outdir, name, gamedir, target, env, external_data, package=None, q
                         app, gamedir, package, "--symbols"], check=True, env=env)
 
 
-def guest_modules(gamedir, outdir, exe_path, dlls, sdk, min_ios, dev_dir, near=None):
-    """(jobs, regs) of one 32-bit program: it stays at its own address, and its DLLs go around it."""
+def guest_modules(gamedir, outdir, exe_path, dlls, sdk, min_ios, dev_dir, near=None, added=()):
+    """(jobs, regs) of one 32-bit program: it stays at its own address, and its DLLs go around it. added: paths of DLLs that
+    are not the game's and go in the app. They come last, so the game's keep their addresses, and their place starts with "/"."""
     jobs, regs, base = [], [], 0x01000000
     exe_lo = exe_hi = 0
-    for idx, name in enumerate([os.path.basename(exe_path)] + dlls):
-        path = exe_path if idx == 0 else daisy_build.find(gamedir, name, near)
+    added = [a for a in added if os.path.basename(a).lower() not in {d.lower() for d in dlls}]
+    for idx, name in enumerate([os.path.basename(exe_path), *dlls, *map(os.path.basename, added)]):
+        own = idx <= len(dlls)
+        path = exe_path if idx == 0 else daisy_build.find(gamedir, name, near) if own else added[idx - len(dlls) - 1]
         b = open(path, "rb").read(4096)
         pe = struct.unpack_from("<I", b, 0x3c)[0]
         size = struct.unpack_from("<I", b, pe + 24 + 56)[0]
@@ -1504,7 +1529,8 @@ def guest_modules(gamedir, outdir, exe_path, dlls, sdk, min_ios, dev_dir, near=N
             mb = base
             base = (base + size + 0xffff) & ~0xffff
         jobs.append((path, daisy_build.prefix(name), mb, os.path.join(outdir, daisy_build.prefix(name)), sdk, min_ios, dev_dir))
-        regs.append((os.path.basename(path), daisy_build.prefix(name), size, os.path.relpath(path, gamedir).replace(os.sep, "/")))
+        regs.append((os.path.basename(path), daisy_build.prefix(name), size,
+                     os.path.relpath(path, gamedir).replace(os.sep, "/") if own else "/" + os.path.basename(path)))
     if base > 0x1e800000:
         raise SystemExit("Modules exceed 32-bit guest address limit (0x1e800000).")
     return jobs, regs
@@ -1553,7 +1579,9 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
         dlls, answers = steam_choice(args.steam, dlls, "steam_api.dll" in daisy_build.lib_index(gamedir, near))
         print(f"Steam: {answers}", flush=True)
 
-    jobs, regs = guest_modules(gamedir, outdir, exe_path, dlls, sdk, args.min_ios, dev_dir, near)
+    added = args.runtime_dll      # the game can do without one that cannot be translated, as it did before
+    optional |= {daisy_build.prefix(os.path.basename(a)) for a in added} - {daisy_build.prefix(d) for d in dlls}
+    jobs, regs = guest_modules(gamedir, outdir, exe_path, dlls, sdk, args.min_ios, dev_dir, near, added)
     ldir, ljobs, lregs, loptional = os.path.join(outdir, "launcher"), [], [], set()
     if args.launcher:
         os.makedirs(ldir, exist_ok=True)
@@ -1563,7 +1591,8 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
             ldlls = [d for d in need + opt if d.lower() != "steam_api.dll" or args.steam == "game"]
             loptional = {daisy_build.prefix(d) for d in opt}
         print("launcher:", os.path.relpath(args.launcher, gamedir), "with", " ".join(ldlls) if ldlls else "no DLLs", flush=True)
-        ljobs, lregs = guest_modules(gamedir, ldir, args.launcher, ldlls, sdk, args.min_ios, dev_dir, lnear)
+        loptional |= {daisy_build.prefix(os.path.basename(a)) for a in added} - {daisy_build.prefix(d) for d in ldlls}
+        ljobs, lregs = guest_modules(gamedir, ldir, args.launcher, ldlls, sdk, args.min_ios, dev_dir, lnear, added)
     elif os.path.isdir(ldir):       # of an earlier build with these files; the app starts what it finds
         shutil.rmtree(ldir)
 
@@ -1604,7 +1633,8 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
         write_manifest(ldir, app_name, bundle_id, os.path.basename(args.launcher), lregs, ljobs, 0, movies_dir_name)
         embedded.append(launcher_library(ldir, launcher_a, sdk, args.min_ios, dev_dir))
 
-    resources = game_resources(args, gamedir, outdir, app_name, sorted({r[3] for r in regs + lregs}))
+    resources = game_resources(args, gamedir, outdir, app_name, sorted({r[3] for r in regs + lregs if not r[3].startswith("/")}))
+    resources += runtime_folder(outdir, added, regs + lregs)
     library = args.shader_library
     if args.shader_recipes:
         library = os.path.join(outdir, "shaders.metallib")

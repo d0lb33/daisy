@@ -25,6 +25,7 @@ void __stdcall entry(void) {
     H f = CreateFileA("mode.txt", GENERIC_READ, 1, 0, 3, 0, 0);     /* beside the program: a launcher starts in its own folder */
     if (f != INVALID) { ReadFile(f, mode, 15, &n, 0); CloseHandle(f); }
     if (!lstrcmpA(mode, "none")) ExitProcess(5);
+    if (added(1) != 42) { say("launcher: FAILED: a library that is in the app\n"); ExitProcess(1); }
 
     check(!run(0, "gone.exe", 0, 0, 0, &q) && GetLastError() == 2, "a program that is not there");
     check(!run("other.exe", "other.exe", 0, 0, 0, &q) && GetLastError() == 2, "a program the app does not have");
