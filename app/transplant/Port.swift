@@ -1,0 +1,261 @@
+// A game in the app: what tools/port_setup.py found in its folder, the person's choices, and the build that is running.
+import AppKit
+import Observation
+
+struct GameFile: Codable, Hashable, Identifiable {
+    var name: String, path: String, bytes: Int64, on: Bool
+    var askedBy: [String]   // files that ask for this one when they start
+    var own: Bool           // Transplant has its own version, which it uses first
+    var id: String { name.lowercased() }
+    enum CodingKeys: String, CodingKey { case name, path, bytes, on, askedBy = "asked_by", own }
+}
+
+struct FileGroup: Codable, Hashable, Identifiable { var id: String, title: String, detail: String, files: [GameFile] }
+
+struct Scan: Codable {
+    struct Program: Codable, Hashable { var exe: String, why: String }
+    struct Steam: Codable {
+        var files: [GameFile], appID: Int, choices: [String: String]
+        enum CodingKeys: String, CodingKey { case files, appID = "app_id", choices }
+    }
+    struct Suggested: Codable {
+        var steam: String, launch: String, touch: String, menuEscape: Bool
+        enum CodingKeys: String, CodingKey { case steam, launch, touch, menuEscape = "menu_escape" }
+    }
+    var folder: String, title: String, bits: Int, engine: String, bytes: Int64, count: Int, exe: String
+    var programs: [Program], groups: [FileGroup], stop: String, notes: [String], preset: String
+    var steam: Steam, suggested: Suggested, port: String
+}
+
+/// port.json. tools/port_setup.py checks it and writes the .args files from it.
+struct Settings: Codable, Equatable {
+    var folder: String, exe: String, title: String, bits: Int, files: [String]
+    var steam: String, steamAppID: Int, launch: String, touch: String, menuEscape: Bool, externalData: Bool
+    enum CodingKeys: String, CodingKey {
+        case folder, exe, title, bits, files, steam, steamAppID = "steam_app_id", launch, touch
+        case menuEscape = "menu_escape", externalData = "external_data"
+    }
+}
+
+struct Finished: Codable {
+    var app: String, ipa: String, zip: String, steam: String, added: [String]
+}
+
+struct Failure: LocalizedError { var errorDescription: String? }
+
+/// Runs tools/port_setup.py from the checkout this app was built in.
+enum Tool {
+    static let checkout = Bundle.main.object(forInfoDictionaryKey: "TransplantCheckout") as? String ?? ""
+    static var python: String? {
+        ["/Applications", NSHomeDirectory() + "/Applications"]
+            .map { $0 + "/DAISY.app/Contents/Resources/py/arm64/bin/python3" }
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    static func process(_ arguments: [String]) throws -> Process {
+        let script = checkout + "/tools/port_setup.py"
+        guard FileManager.default.fileExists(atPath: script) else {
+            throw Failure(errorDescription: "Transplant's tools are not at \(checkout). Build this app again with app/transplant/build.sh")
+        }
+        guard let python else { throw Failure(errorDescription: "Install the DAISY app in Applications first. Transplant uses its tools") }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: python)
+        p.arguments = ["-I", "-B", "-u", script] + arguments
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PYTHONUTF8"] = "1"
+        p.environment = env
+        return p
+    }
+
+    static func run(_ arguments: [String], input: Data? = nil) async throws -> Data {
+        let p = try process(arguments), out = Pipe(), err = Pipe(), stdin = Pipe()
+        p.standardOutput = out; p.standardError = err; p.standardInput = stdin
+        try p.run()
+        return try await withCheckedThrowingContinuation { done in
+            DispatchQueue.global().async {
+                if let input { try? stdin.fileHandleForWriting.write(contentsOf: input) }
+                try? stdin.fileHandleForWriting.close()
+                nonisolated(unsafe) var said = Data()
+                let reading = DispatchGroup()
+                DispatchQueue.global().async(group: reading) { said = err.fileHandleForReading.readDataToEndOfFile() }
+                let data = out.fileHandleForReading.readDataToEndOfFile()
+                reading.wait()
+                p.waitUntilExit()
+                if p.terminationStatus == 0 { done.resume(returning: data); return }
+                let last = String(decoding: said, as: UTF8.self).split(separator: "\n").last.map(String.init)
+                done.resume(throwing: Failure(errorDescription: last ?? "The tools stopped without saying why"))
+            }
+        }
+    }
+}
+
+@MainActor @Observable final class Port: Identifiable, Hashable {
+    enum Phase { case idle, building, done(Finished), failed(String) }
+
+    var scan: Scan
+    var settings: Settings { didSet { if settings != oldValue { saveSoon() } } }
+    var target = "mac"
+    var phase = Phase.idle
+    var fraction = 0.0
+    var words = ""
+    var log = [String]()
+    var problem = ""       // the settings cannot be saved as they are
+    var looking = false
+    let place: URL
+    private var running: Process?
+    private var stopped = false
+    private var saving: Task<Void, Never>?
+
+    nonisolated static func == (a: Port, b: Port) -> Bool { a === b }
+    nonisolated func hash(into h: inout Hasher) { h.combine(ObjectIdentifier(self)) }
+
+    init(scan: Scan) {
+        self.scan = scan
+        place = URL(fileURLWithPath: scan.port)
+        settings = Port.first(scan)
+        target = scan.bits == 64 ? "iphone" : "mac"
+        saveSoon()
+    }
+
+    init?(saved: URL) {
+        let json = JSONDecoder()
+        guard let a = try? Data(contentsOf: saved.appending(path: "scan.json")), let scan = try? json.decode(Scan.self, from: a),
+              let b = try? Data(contentsOf: saved.appending(path: "port.json")), let kept = try? json.decode(Settings.self, from: b)
+        else { return nil }
+        self.scan = scan; settings = kept; place = saved
+        target = scan.bits == 64 ? "iphone" : "mac"
+    }
+
+    static func first(_ s: Scan) -> Settings {
+        Settings(folder: s.folder, exe: s.exe, title: s.title, bits: s.bits,
+                 files: (s.groups.flatMap(\.files) + s.steam.files).filter { $0.on && $0.id != "steam_api.dll" }.map(\.name),
+                 steam: s.suggested.steam, steamAppID: s.steam.appID, launch: s.suggested.launch, touch: s.suggested.touch,
+                 menuEscape: s.suggested.menuEscape, externalData: true)
+    }
+
+    var building: Bool { if case .building = phase { true } else { false } }
+    func isOn(_ f: GameFile) -> Bool { settings.files.contains { $0.lowercased() == f.id } }
+    func set(_ f: GameFile, _ on: Bool) {
+        settings.files.removeAll { $0.lowercased() == f.id }
+        if on { settings.files.append(f.name) }
+    }
+    func set(_ g: FileGroup, _ on: Bool) {
+        var files = settings.files.filter { n in !g.files.contains { $0.id == n.lowercased() } }
+        if on { files += g.files.map(\.name) }
+        settings.files = files
+    }
+    var total: Int { 1 + settings.files.count + (settings.steam == "game" ? 1 : 0) }
+
+    private func saveSoon() {
+        saving?.cancel()
+        saving = Task { try? await Task.sleep(for: .milliseconds(400)); if !Task.isCancelled { _ = await save() } }
+    }
+
+    func save() async -> Bool {
+        var sent = settings
+        if sent.steam != "game" { sent.files.removeAll { n in scan.steam.files.contains { $0.id == n.lowercased() } } }
+        do {
+            _ = try await Tool.run(["save", place.path], input: JSONEncoder().encode(sent))
+            try JSONEncoder().encode(scan).write(to: place.appending(path: "scan.json"), options: .atomic)
+            problem = ""
+            return true
+        } catch {
+            problem = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Look at the folder again. Choices that still apply stay. Another program starts from its own suggestions.
+    func look(program: String? = nil) async {
+        looking = true
+        defer { looking = false }
+        do {
+            var found = try JSONDecoder().decode(Scan.self, from: try await Tool.run(["scan", settings.folder, "--exe", program ?? settings.exe]))
+            found.port = place.path
+            let old = settings, before = Set((scan.groups.flatMap(\.files) + scan.steam.files).map(\.id))
+            var new = Port.first(found)
+            if program == nil {
+                let now = found.groups.flatMap(\.files) + found.steam.files
+                new.files = now.filter { f in before.contains(f.id) ? isOn(f) : f.on && f.id != "steam_api.dll" }.map(\.name)
+                new.steam = found.steam.choices[old.steam] == "" ? old.steam : "none"
+                new.steamAppID = old.steamAppID; new.launch = old.launch; new.touch = old.touch
+                new.menuEscape = old.menuEscape; new.externalData = old.externalData
+            }
+            new.title = old.title
+            scan = found; settings = new
+            if found.bits == 64 { target = "iphone" }
+            saveSoon()
+        } catch { problem = error.localizedDescription }
+    }
+
+    func build() async {
+        guard !building else { return }
+        saving?.cancel()
+        phase = .building; fraction = 0; words = "Reading the game"; log = []; stopped = false
+        guard await save() else { phase = .failed(problem); return }
+        if stopped { phase = .idle; return }
+        do {
+            let p = try Tool.process(["build", place.path, "--for", target]), pipe = Pipe()
+            p.standardOutput = pipe; p.standardError = pipe; p.standardInput = FileHandle.nullDevice
+            try p.run()
+            running = p
+            var last = "", finished: Finished?
+            for try await line in pipe.fileHandleForReading.bytes.lines {
+                if line.hasPrefix("@P ") {
+                    let part = line.split(separator: " ", maxSplits: 3).map(String.init)
+                    if part.count == 4 { fraction = max(fraction, Double(part[2]) ?? 0); words = part[3] }
+                } else if line.hasPrefix("@DONE ") {
+                    finished = try? JSONDecoder().decode(Finished.self, from: Data(line.dropFirst(6).utf8))
+                } else {
+                    last = line
+                    log.append(line)
+                    if log.count > 1500 { log.removeFirst(500) }
+                }
+            }
+            await Task.detached { p.waitUntilExit() }.value
+            running = nil
+            if stopped { phase = .idle } else if p.terminationStatus == 0, let finished { phase = .done(finished) } else { phase = .failed(last) }
+        } catch { running = nil; phase = .failed(error.localizedDescription) }
+    }
+
+    func stop() { stopped = true; running?.terminate() }
+}
+
+@MainActor @Observable final class Library {
+    var ports = [Port]()
+    var selected: Port?
+    var adding: String?      // the folder being looked through
+    var problem: String?
+
+    init() {
+        let games = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TRANSPLANT_GAMES"] ?? Tool.checkout + "/private/games")
+        let titles = (try? FileManager.default.contentsOfDirectory(at: games, includingPropertiesForKeys: nil)) ?? []
+        ports = titles.compactMap { Port(saved: $0.appending(path: "work/app")) }
+            .sorted { $0.settings.title.localizedStandardCompare($1.settings.title) == .orderedAscending }
+        selected = ports.first
+    }
+
+    func add(_ url: URL) async {
+        guard adding == nil else { return }
+        adding = url.lastPathComponent
+        defer { adding = nil }
+        do {
+            let found = try JSONDecoder().decode(Scan.self, from: try await Tool.run(["scan", url.path]))
+            if let known = ports.first(where: { $0.place.path == found.port }) {
+                selected = known
+                if known.settings.folder != found.folder { problem = "\(known.settings.title) is already here, from \(known.settings.folder)" }
+                return
+            }
+            let port = Port(scan: found)
+            ports.append(port); selected = port
+        } catch { problem = error.localizedDescription }
+    }
+
+    func choose() {
+        let p = NSOpenPanel()
+        p.canChooseDirectories = true; p.canChooseFiles = false
+        p.message = "Choose the folder of an installed Windows game"; p.prompt = "Add game"
+        if p.runModal() == .OK, let url = p.url { Task { await add(url) } }
+    }
+}

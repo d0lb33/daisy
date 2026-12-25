@@ -1091,6 +1091,22 @@ def uses_guest_api(steam_appid, regs):
     return not steam_appid and any(name.lower() == "steam_api.dll" for name, *_ in regs)
 
 
+def steam_choice(choice, dlls, have):
+    """The modules to translate for a --steam choice, and what answers the game's Steam calls.
+
+    have: the game folder has a steam_api.dll. A listed copy is never dropped without a word."""
+    listed = [d for d in dlls if d.lower() == "steam_api.dll"]
+    rest = [d for d in dlls if d.lower() != "steam_api.dll"]
+    if choice == "game":
+        if not have:
+            raise SystemExit("--steam game: this game folder has no steam_api.dll")
+        # last, so the addresses of the other modules and their finished translations stay as they are
+        return rest + (listed or ["steam_api.dll"])[:1], "the game's own steam_api.dll, as it is in the game folder"
+    said = {"none": "Transplant's stand-in, with no Steam account",
+            "account": "Transplant's Steam support, with ownership checked on this Mac"}[choice]
+    return rest, said + (". The game's own steam_api.dll is not translated" if have else "")
+
+
 def host32(guest_api):
     """(path, flags) of the runtime/ and ios/ files of a 32-bit app. tools/rebuild_ios.py brings an older project up to it.
 
@@ -1218,6 +1234,10 @@ def main():
     p.add_argument("--bundle-id", help="iOS bundle identifier (default: local.daisy.<name>)")
     p.add_argument("--team-id", default="", help="Optional Apple Developer Team ID for automatic signing")
     p.add_argument("--steam-appid", type=int, default=None, help="Steam AppID (0 to disable; auto-detected if omitted)")
+    p.add_argument("--steam", choices=["none", "account", "game"],
+                   help="PE32: what answers the game's Steam calls. none: Transplant's stand-in. account: Transplant's "
+                        "Steam support, after checking ownership with Steam on this Mac. game: the game's own "
+                        "steam_api.dll, translated as it is (default: decided by --steam-appid and the module list)")
     p.add_argument("--provision-steam", action="store_true", help="Verify ownership on Mac Steam and embed SteamProfile.plist")
     p.add_argument("--prepare-wifi", action="store_true", help="Generate TLS-pinned WiFiPairing.plist for live LAN verification")
     shader = p.add_mutually_exclusive_group()
@@ -1270,6 +1290,14 @@ def main():
             p.error("Choose a new .ipa outside the game directory")
         if any(os.path.lexists(str(args.ipa) + ext) for ext in ("", ".sha256", ".symbols")):
             p.error("Archive or sidecar already exists. Choose a new --ipa name")
+    if args.steam in ("none", "game"):
+        if args.steam_appid or args.provision_steam or args.prepare_wifi:
+            p.error(f"--steam {args.steam} does not use a Steam account. Leave out --steam-appid, --provision-steam and --prepare-wifi")
+        args.steam_appid = 0
+    elif args.steam == "account":
+        if args.steam_appid == 0:
+            p.error("--steam account needs the game's Steam AppID, not 0")
+        args.provision_steam = not args.prepare_wifi
     if args.sdk == "both" and args.shader_library:
         p.error("Use --shader-recipes for both SDKs or supply one library per invocation")
     if args.sdk == "both" and args.d3d11_shaders:
@@ -1291,6 +1319,8 @@ def main():
             p.error("--sdk maccatalyst supports PE32 only. Use tools/daisy64.py for a 64-bit program on a Mac")
         if args.touch_input != "xinput" or args.touch_menu_escape:
             p.error("DirectInput and keyboard touch modes require a PE32 executable")
+        if args.steam in ("account", "game"):
+            p.error(f"--steam {args.steam} supports PE32 only. A 64-bit iOS app has no Steam (w64/steam_none.c)")
         link_data(outdir, gamedir)
         env, _ = xcode_env("iphoneos")
         dev_dir = env.get("DEVELOPER_DIR", "")
@@ -1365,6 +1395,9 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
         dlls = [d for d in (need + opt) if d.lower() != "steam_api.dll"]
         optional = {daisy_build.prefix(d) for d in opt}
         print("modules:", " ".join(dlls) if dlls else "(exe only)")
+    if args.steam:
+        dlls, answers = steam_choice(args.steam, dlls, "steam_api.dll" in daisy_build.lib_index(gamedir))
+        print(f"Steam: {answers}", flush=True)
 
     jobs, regs, base = [], [], 0x01000000
     exe_lo = exe_hi = 0
@@ -1384,6 +1417,28 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
         jobs.append((path, daisy_build.prefix(name), mb, os.path.join(outdir, daisy_build.prefix(name)), sdk, args.min_ios, dev_dir))
         regs.append((os.path.basename(path), daisy_build.prefix(name), size, os.path.relpath(path, gamedir).replace(os.sep, "/")))
 
+    # Steam first: a missing licence should not wait for the translation
+    steam_appid = args.steam_appid if args.steam_appid is not None else detect_steam_appid(gamedir)
+    if args.steam == "account" and not steam_appid:
+        raise SystemExit("--steam account: no Steam AppID found for this game. Add --steam-appid")
+    helper_dir = os.path.join(outdir, "helper")
+    if steam_appid:
+        print(f"Steam AppID: {steam_appid}")
+        have = [n for n in ("SteamProfile.plist", "WiFiPairing.plist") if os.path.isfile(os.path.join(helper_dir, n))]
+        if not (args.provision_steam or args.prepare_wifi or have):
+            warn(f"this is a Steam game (AppID {steam_appid}) and the build has no Steam profile: Steam calls will "
+                 "fail, and a game that requires Steam will stop at launch with a message saying so. Add "
+                 "--provision-steam (Steam signed in on this Mac) or --prepare-wifi, or --steam-appid 0 if the game "
+                 "runs without Steam.")
+        if args.provision_steam:
+            r = subprocess.run([sys.executable, "-u", os.path.join(HERE, "tools", "steam_ios_helper.py"),
+                                "--app-id", str(steam_appid), "--out-dir", helper_dir, "--provision"])
+            if r.returncode:
+                raise SystemExit("Steam did not confirm that this account owns the game")
+        if args.prepare_wifi:
+            subprocess.run([sys.executable, "-u", os.path.join(HERE, "tools", "steam_ios_helper.py"),
+                            "--app-id", str(steam_appid), "--out-dir", helper_dir, "--prepare-wifi"], check=True)
+
     if base > 0x1e800000:
         raise SystemExit("Modules exceed 32-bit guest address limit (0x1e800000).")
 
@@ -1402,23 +1457,6 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
     subprocess.run(["xcrun", "--sdk", xcrun_sdk(target), "libtool", "-static", "-o", guest_lib] + [j[3] + ".ios.o" for j in jobs],
                    check=True, env=env)
     print(f"Archived guest code: {guest_lib}")
-
-    steam_appid = args.steam_appid if args.steam_appid is not None else detect_steam_appid(gamedir)
-    helper_dir = os.path.join(outdir, "helper")
-    if steam_appid:
-        print(f"Steam AppID: {steam_appid}")
-        have = [n for n in ("SteamProfile.plist", "WiFiPairing.plist") if os.path.isfile(os.path.join(helper_dir, n))]
-        if not (args.provision_steam or args.prepare_wifi or have):
-            warn(f"this is a Steam game (AppID {steam_appid}) and the build has no Steam profile: Steam calls will "
-                 "fail, and a game that requires Steam will stop at launch with a message saying so. Add "
-                 "--provision-steam (Steam signed in on this Mac) or --prepare-wifi, or --steam-appid 0 if the game "
-                 "runs without Steam.")
-        if args.provision_steam:
-            subprocess.run([sys.executable, "-u", os.path.join(HERE, "tools", "steam_ios_helper.py"),
-                            "--app-id", str(steam_appid), "--out-dir", helper_dir, "--provision"], check=True)
-        if args.prepare_wifi:
-            subprocess.run([sys.executable, "-u", os.path.join(HERE, "tools", "steam_ios_helper.py"),
-                            "--app-id", str(steam_appid), "--out-dir", helper_dir, "--prepare-wifi"], check=True)
 
     movies_dir_name = os.path.basename(os.path.abspath(args.movies_dir)) if args.movies_dir else "Films"
     manifest_c = write_manifest(outdir, app_name, bundle_id, exe_basename, regs, jobs, steam_appid, movies_dir_name, args.args)
@@ -1444,7 +1482,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
 
     for plist_name in ("SteamProfile.plist", "WiFiPairing.plist"):
         pfile = os.path.join(helper_dir, plist_name)
-        if os.path.isfile(pfile):
+        if steam_appid and os.path.isfile(pfile):   # a profile left by an earlier build stays out of an app without Steam
             resources.append((pfile, False))
 
     rt_dir, ios_dir = os.path.join(HERE, "runtime"), os.path.join(HERE, "ios")

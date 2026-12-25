@@ -20,7 +20,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from uuid import UUID
 
 SDK = Path.home() / (
     "Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/"
@@ -36,6 +35,8 @@ WarningHook = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p)
 
 
 def make_validator(app_id):
+    from uuid import UUID   # only for Wi-Fi: the Python in DAISY.app, which runs --provision too, has no uuid
+
     def valid_request(doc):
         try:
             return (

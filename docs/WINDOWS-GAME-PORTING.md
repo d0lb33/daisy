@@ -329,6 +329,24 @@ For a **single SDK** the project lives directly in `$out`. For **both SDKs**, PE
 
 Store data, profiles, generated files and DerivedData separately for each title. After the first build, use [`tools/rebuild_ios.py`](IOS.md#building-a-game-again) on it for runtime changes. A new output directory avoids stale objects, helper credentials and resources. The generator rejects an output directory inside the game and a `data` link pointing at another game. Use `--shader-library /path/to/shaders.metallib` only with its matching single SDK. To rebuild a standalone library for Simulator, pass `--sdk iphonesimulator` to `tools/ios_shaderlib.py`.
 
+### Use the Transplant app instead
+
+`app/transplant/build.sh` builds `build/Transplant.app`, a window for the steps above. It runs `tools/port_setup.py` from this checkout with the Python in the installed DAISY app. Add the folder of an installed game, check what it found, and press Build.
+
+- The game folder is only read. If the game lacks Microsoft's C++ libraries, the app adds them to a copy and says so.
+- Settings are in `private/games/<title>/work/app`: `modules.args`, `options.args` and `port.json`. You can use the `.args` files in a terminal. A change in the app writes them again. The zip and the IPAs go to `zips/` and `ipas/` of the same title, and nothing there is replaced.
+- Files are in groups. A web browser and server, editor and crash tools start switched off. A file that is off and that another file asks for says so. When Transplant has its own version of a library and uses that first, the file says that too.
+- The number of compile jobs depends on the memory that is free. `DAISY_JOBS` sets it by hand.
+- 64-bit games build for iPhone and iPad only. The d3d8to9 bridge, shader recipes and Unity shaders still need the commands in this guide.
+
+**Steam** has three choices, for 32-bit games. They are `--steam none`, `account` and `game` of `tools/build_ios.py`.
+
+| Choice | What answers the game's Steam calls |
+|---|---|
+| No Steam | Transplant's stand-in, without an account |
+| My Steam account | Transplant's Steam support, after Steam on this Mac confirms ownership. This runs before translation, so Steam must be open and signed in when the build starts |
+| The game's own Steam files | The `steam_api.dll` in the game folder, translated as it is. Valve's original expects the Steam program, which iOS does not have. Files of the Steam program itself, such as `steamclient.dll`, are listed and stay out unless you switch them on |
+
 ## 5. Run an isolated simulator test
 
 Pick a compatible booted or shutdown simulator. A temporary simulator and an unused bundle ID protect existing saves. Installing over the same ID updates that app. Confirm the target before starting. For the combined command above, use the following paths.

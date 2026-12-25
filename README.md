@@ -107,6 +107,10 @@ py=/Applications/DAISY.app/Contents/Resources/py/arm64/bin/python3
 
 Sign and install `MyGame.ipa`, copy the zip to the device, and choose it when the app first opens. For later builds leave out `--game-zip`; the app keeps the files it has.
 
+**Or use the app**
+
+`app/transplant/build.sh` makes `build/Transplant.app`. Add a game's folder, check the files and options it found, choose how Steam is answered, and build for this Mac or for iPhone and iPad ([more](docs/WINDOWS-GAME-PORTING.md#use-the-transplant-app-instead)). It is new and has been tested with small programs only.
+
 **Then**
 
 - For a game in the list above, use its [tested settings](games/README.md#build-one) instead of these.

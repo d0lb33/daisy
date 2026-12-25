@@ -35,7 +35,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
   -sdk iphoneos CODE_SIGNING_ALLOWED=NO build
 ```
 
-For a Steam game that requires Steam at launch, add `--provision-steam` to verify ownership with Steam running and signed in on your Mac (or `--prepare-wifi` for live verification over Wi-Fi). Without either, Steam calls fail straight away: the build tool warns, and when the game stops the app shows why. Pass `--steam-appid 0` for a Steam game that runs without Steam.
+For a Steam game that requires Steam at launch, add `--provision-steam` to verify ownership with Steam running and signed in on your Mac (or `--prepare-wifi` for live verification over Wi-Fi). Without either, Steam calls fail straight away: the build tool warns, and when the game stops the app shows why. Pass `--steam-appid 0` for a Steam game that runs without Steam. `--steam none`, `account` or `game` picks what answers Steam calls in one option ([the three choices](WINDOWS-GAME-PORTING.md#use-the-transplant-app-instead)).
 
 The build tool's own checks run without Xcode: `python3 -m unittest discover -s tests/ios -v`.
 

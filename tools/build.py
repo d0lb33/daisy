@@ -24,7 +24,7 @@ def lib_index(gamedir):
         if depth >= 3: dirs[:] = []; continue
         dirs[:] = sorted(d for d in dirs if d.lower() not in ('x64', 'linux64', 'osx64', '_commonredist', 'redist', 'sdk'))
         for f in sorted(files):
-            if f.lower().endswith(('.dll', '.exe', '.mfx')) and (f.lower() not in idx or idx[f.lower()][0] > depth):
+            if f.lower().endswith(('.dll', '.exe', '.mfx', '.asi')) and (f.lower() not in idx or idx[f.lower()][0] > depth):
                 idx[f.lower()] = (depth, os.path.join(root, f))
     return {k: v[1] for k, v in idx.items()}
 
@@ -126,6 +126,10 @@ def auto_modules(gamedir, exe):
     for d in sorted(idx):
         if d.endswith('.dll') and d not in seen and d != 'dbghelp.dll' and os.path.dirname(idx[d]) in dirs and is32(idx[d]):
             seen.add(d); opt.append(d)
+    # The Miles sound system scans its folder for *.asi: DLLs that decode MP3 and speech, by another name
+    if any(b'.asi' in open(idx[k], 'rb').read().lower() for k in seen if k in idx):
+        for d in sorted(idx):
+            if d.endswith('.asi') and d not in seen and os.path.dirname(idx[d]) in dirs and is32(idx[d]): seen.add(d); opt.append(d)
     # A plug-in links against the program's own library and is found by scanning a folder while running (VLC:
     # 365 plugins\<kind>\lib*_plugin.dll import libvlccore.dll; none was converted and VLC said "no plugins were
     # found"). A library importing one the program uses is converted with its own imports. Runtime libraries
