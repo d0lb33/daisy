@@ -392,6 +392,12 @@ void w64_main_loop(void) { for (;;) @autoreleasepool { CFRunLoopRunInMode(kCFRun
          (int64_t)((uint64_t)(uint32_t)width << 32 | (uint32_t)height));
 }
 - (void)windowDidResize:(id)n { [self moved]; }
+/* WM_SIZE: SIZE_MINIMIZED, and SIZE_RESTORED with the client size when it comes back. SDL games leave full screen on the
+   first and return to it on the second. */
+- (void)windowDidMiniaturize:(id)n { post(w, 5, 1, 0); }
+- (void)windowDidDeminiaturize:(id)n {
+    NSSize s = [w->win contentRectForFrameRect:w->win.frame].size; CGFloat k = w64_backing_scale();
+    post(w, 5, 0, (int64_t)(s.height * k) << 16 | (int64_t)(s.width * k)); }
 - (void)windowDidMove:(id)n { [self moved]; }
 @end
 /* Mac key code -> {virtual key, scan code}; scan bit 0x100 = extended */
