@@ -29,6 +29,8 @@ def rewrite(job):
     except dxbc.Bad as e:
         r = dxbc.slice_gs(dxbc.Shader(b)) if str(e) == 'geometry shader' else None
         return (n, None, None, r) if r else (n, None, str(e), None)
+    except Exception as e:      # bytes that only look like a shader
+        return n, None, f'cannot be read: {e!r}', None
 
 
 def maths(name):
@@ -56,10 +58,15 @@ def main():
                 if slices: gss.append((n, slices))
                 elif why: bad.append((n, why))
                 else: B[n] = bind; jobs.append(n)
+        vss = []
+        if gss:
+            for f in sorted(glob.glob(glob.escape(a.src) + '/vs_*.dxbc')):
+                b = open(f, 'rb').read()
+                try: vss.append((b, dxbc.Shader(b)))
+                except Exception: pass      # named above
         for gn, (want, reg, comp) in gss:
             B[gn] = {'pass': 1}
-            for f in sorted(glob.glob(glob.escape(a.src) + '/vs_*.dxbc')):
-                b = open(f, 'rb').read(); s = dxbc.Shader(b)
+            for b, s in vss:
                 if not all(any(e['name'] == w['name'] and e['idx'] == w['idx'] and e['reg'] == w['reg'] for e in s.osgn) for w in want): continue
                 n = f'vs_{fnv(b):016x}__{gn}'
                 try: t, bind = dxbc.rewrite(b, n, layer=(reg, comp)); open(f'{tmp}/{n}.metal', 'w').write(t); B[n] = bind; jobs.append(n)
@@ -85,8 +92,9 @@ def main():
             for g, failed in zip(groups, ex.map(batch, groups)):
                 for n, why in failed: bad.append((n, why)); del B[n]
                 done += len(g)
-                if done // 2000 != (done - len(g)) // 2000: print(f'{done}/{len(jobs)} compiled', flush=True)
+                if done // 500 != (done - len(g)) // 500: print(f'{done}/{len(jobs)} compiled', flush=True)
         airs = [f'{n}.air' for n in jobs if n in B]
+        if not airs: sys.exit(f'None of {len(files)} shaders could be built: {bad[:3]}')
         # thousands of shaders overflow one command line: gather them in an archive 500 at a time, then link the archive
         for i in range(0, len(airs), 500): subprocess.run(['xcrun', '-sdk', a.sdk, 'metal-ar', 'q', 'all.metalar'] + airs[i:i + 500], check=True, cwd=tmp)
         out = os.path.abspath(a.out)

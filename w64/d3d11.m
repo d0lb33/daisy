@@ -1,5 +1,6 @@
-/* The Direct3D 11 and DXGI calls of 64-bit programs, written on Metal. Shaders come only from the built library
-   (W64_SHADERS folder or the app's Resources: shaders.metallib + shaders.json); the app cannot make them. */
+/* The Direct3D 11 and DXGI calls of 64-bit programs, written on Metal. Shaders come from the built library (W64_SHADERS
+   folder or the app's Resources: shaders.metallib + shaders.json). One that is not there is made the first time the
+   program draws with it: by a helper on the Mac, by the app itself on iOS. */
 #include "w64.h"
 #include <TargetConditionals.h>
 #if TARGET_OS_IOS
@@ -17,6 +18,11 @@ typedef NSWindow W64NativeWindow;
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+extern char **environ;
 #include "d3d11_vtbl.h"
 #ifdef DAISY_TOUCH_CONTROLLER
 #import "PerfMonitor.h"      /* what the HUD and the log are made from */
@@ -298,14 +304,71 @@ M(ID3D11Device, CreateDepthStencilView, uint32_t, obj *t, obj *r, const uint32_t
     if (!out) return 1; obj *o = view(K_DSV, "ID3D11DepthStencilView", r); o->vfmt = d && d[0] ? d[0] : r->fmt; o->vcount = 1; if (d) { if (d[1] == 3) o->vmip = d[3]; if (d[1] == 4) { o->vmip = d[3]; o->vslice = d[4]; o->vcount = d[5]; } if (d[1] == 6) { o->vslice = d[3]; o->vcount = d[4]; } } o->tex = [r->tex retain]; *out = o; return 0; }
 /* ---- shaders: found by the hash of their bytecode */
 static uint64_t fnv(const uint8_t *p, uint64_t n) { uint64_t h = 0xcbf29ce484222325ull; while (n--) { h ^= *p++; h *= 0x100000001b3ull; } return h; }
+static id<MTLFunction> from_source(const char *name, NSString *src) {
+    MTLCompileOptions *o = [[MTLCompileOptions new] autorelease]; o.fastMathEnabled = NO; NSError *e = nil;
+    if (strncmp(name, "vs_", 3)) if (@available(macOS 15.0, iOS 18.0, *)) { o.mathMode = MTLMathModeRelaxed; o.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast; }   /* as in tools/build_dx11lib.py */
+    id<MTLLibrary> l = [g_dev newLibraryWithSource:src options:o error:&e]; id<MTLFunction> f = [l newFunctionWithName:[NSString stringWithUTF8String:name]]; [l release];
+    if (!f) fprintf(stderr, "d3d11: shader source %s did not compile: %s\n", name, e.localizedDescription.UTF8String ?: "no such function");
+    return f;
+}
+#if TARGET_OS_IOS
+/* iOS starts no helper, so the app rewrites a shader itself (w64/dxbc.c, well under a millisecond) and the system compiles
+   that, which takes a tenth of a second or more the first time: long enough to see at a draw. The system keeps what it
+   compiled, so a later run gets the same source back at once. A shader is therefore made ahead, on threads of their own,
+   from the moment the program creates it: first the ones an earlier run drew with (their names are kept in the app's
+   caches), then others up to a limit, because a program may create thousands it never draws with. */
+#include "dxbc.h"
+enum { AHEAD = 1000 };
+static pthread_mutex_t g_madem = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_madec = PTHREAD_COND_INITIALIZER;
+static NSMutableDictionary *g_made;     /* name: [function or null, bindings], [] when it cannot be made, null while a thread makes it */
+static NSMutableSet *g_drawn; static FILE *g_drawnf; static NSOperationQueue *g_ahead; static int g_others;
+static void drawn_before(void) {       /* with g_madem held */
+    if (g_made) return;
+    g_made = [NSMutableDictionary new]; g_drawn = [NSMutableSet new]; g_ahead = [NSOperationQueue new]; g_ahead.maxConcurrentOperationCount = MAX(2, (NSInteger)NSProcessInfo.processInfo.activeProcessorCount - 2); g_ahead.qualityOfService = NSQualityOfServiceUtility;
+    NSString *p = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"Direct3D 11 shaders.txt"];
+    for (NSString *s in [[NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"]) if (s.length == 19) [g_drawn addObject:s];
+    [NSFileManager.defaultManager createDirectoryAtPath:p.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil]; g_drawnf = fopen(p.fileSystemRepresentation, "a");
+    if (g_drawn.count) fprintf(stderr, "d3d11: %lu shaders of earlier runs are made ahead\n", (unsigned long)g_drawn.count);
+}
+static NSArray *make_here(const char *name, const void *code, uint64_t n, const void *gs, uint64_t gn) {
+    char *metal, *bind, why[200] = "";
+    if (!daisy_dxbc(code, n, name, gs, gn, &metal, &bind, why, sizeof why)) { fprintf(stderr, "d3d11: %s cannot be rewritten: %s\n", name, why); return @[]; }
+    id b = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:bind length:strlen(bind)] options:0 error:nil];
+    id<MTLFunction> f = metal ? [from_source(name, [NSString stringWithUTF8String:metal]) autorelease] : nil; int failed = metal && !f; free(metal);
+    if (failed || !b) return @[];
+    return @[f ?: (id)NSNull.null, b];
+}
+static NSArray *made_here(const char *name, const void *code, uint64_t n, const void *gs, uint64_t gn, int ahead) {
+    double t = CACurrentMediaTime(); NSString *k = [NSString stringWithUTF8String:name]; pthread_mutex_lock(&g_madem); drawn_before(); id m;
+    while ((m = g_made[k]) == NSNull.null) pthread_cond_wait(&g_madec, &g_madem);
+    if (!m) {
+        g_made[k] = NSNull.null; pthread_mutex_unlock(&g_madem);
+        m = make_here(name, code, n, gs, gn);
+        pthread_mutex_lock(&g_madem); g_made[k] = m; pthread_cond_broadcast(&g_madec);
+    }
+    if (!ahead && !gs && ![g_drawn containsObject:k]) { [g_drawn addObject:k]; if (g_drawnf) { fprintf(g_drawnf, "%s\n", name); fflush(g_drawnf); } }
+    pthread_mutex_unlock(&g_madem); t = 1e3 * (CACurrentMediaTime() - t);
+    if (!ahead && t >= 2) fprintf(stderr, "d3d11: the program waited %.0f ms for %s\n", t, name);
+    return m;
+}
+static void make_ahead(obj *o) {
+    pthread_mutex_lock(&g_madem); drawn_before(); NSString *k = [NSString stringWithUTF8String:o->name];
+    int before = [g_drawn containsObject:k], go = !g_made[k] && !strncmp(o->name + 1, "s_", 2) && strchr("vpc", o->name[0]) && (before || g_others++ < AHEAD); pthread_mutex_unlock(&g_madem);
+    if (!go) return;
+    NSData *code = [NSData dataWithBytes:o->code length:o->ncode];     /* the program may let go of its shader first */
+    NSBlockOperation *op = [NSBlockOperation blockOperationWithBlock:^{ @autoreleasepool { made_here(k.UTF8String, code.bytes, code.length, 0, 0, 1); } }];
+    op.queuePriority = before ? NSOperationQueuePriorityHigh : NSOperationQueuePriorityLow; [g_ahead addOperation:op];
+}
+static void made_shader(const char *name, const void *code, uint64_t n, const void *gs, uint64_t gn, const char *gsname, id<MTLFunction> *fn, id *bi) {
+    @autoreleasepool {
+        NSArray *m = made_here(name, code, n, gs, gn, 0); if (!m.count) return;
+        *fn = m[0] == NSNull.null ? nil : [m[0] retain]; *bi = [m[1] retain];
+    }
+}
+#else
 /* A shader the app's library lacks is made the first time the program creates it: its bytecode goes to the learn
    folder beside the app, the converter's shader tool (Contents/Helpers/dxshader, left in the app by the converter)
    rewrites it to Metal source, and the system compiles that. The program holds no shader rewriter. */
-#include <spawn.h>
-#include <sys/wait.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-extern char **environ;
 /* the helper runs once for the whole session (dxone.py --serve): one request line out, one answer line back */
 static pthread_mutex_t g_helper_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *g_helper_in, *g_helper_out; static int g_helper_dead;
@@ -346,11 +409,9 @@ static void made_shader(const char *name, const void *code, uint64_t n, const vo
     NSData *j = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%s.json", base]]; if (!j) return;
     *bi = [[NSJSONSerialization JSONObjectWithData:j options:0 error:nil] retain];
     NSString *src = [NSString stringWithContentsOfFile:[NSString stringWithFormat:@"%s.metal", base] encoding:NSUTF8StringEncoding error:nil]; if (!src) return;
-    MTLCompileOptions *o = [[MTLCompileOptions new] autorelease]; o.fastMathEnabled = NO; NSError *e = nil;
-    if (strncmp(name, "vs_", 3)) if (@available(macOS 15.0, iOS 18.0, *)) { o.mathMode = MTLMathModeRelaxed; o.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast; }   /* as in tools/build_dx11lib.py */
-    id<MTLLibrary> l = [g_dev newLibraryWithSource:src options:o error:&e]; *fn = [l newFunctionWithName:[NSString stringWithUTF8String:name]]; [l release];
-    if (!*fn) fprintf(stderr, "d3d11: shader source %s did not compile: %s\n", name, e.localizedDescription.UTF8String ?: "no such function");
+    *fn = from_source(name, src);
 }
+#endif
 /* A program may create thousands of shaders it never draws with, so one the library lacks is made only when it is
    first bound for drawing. */
 static void need(obj *o) {
@@ -362,7 +423,11 @@ static void need(obj *o) {
 static uint32_t mkshader(const char *k, const char *iface, const void *code, uint64_t n, obj **out) { POOL;
     if (!out) return 1; obj *o = mk(K_SH, iface, "ID3D11DeviceChild"); snprintf(o->name, 40, "%s_%016llx", k, fnv(code, n)); NSString *s = [NSString stringWithUTF8String:o->name];
     o->code = memcpy(malloc(n), code, n); o->ncode = n; o->fn = [g_lib newFunctionWithName:s]; o->bi = [g_bind[s] retain];
-    if (!o->fn && !o->bi) { o->lazy = 1; *out = o; return 0; }   /* not in the library: made when first bound (need) */
+    if (!o->fn && !o->bi) {     /* not in the library: made when first bound (need) */
+#if TARGET_OS_IOS
+        make_ahead(o);
+#endif
+        o->lazy = 1; *out = o; return 0; }
     if (!o->fn && !o->bi) { fprintf(stderr, "d3d11: MISSING SHADER %s\n", o->name); const char *dir = getenv("W64_LEARN_DIR"); if (dir) { char p[1024]; snprintf(p, 1024, "%s/%s.dxbc", dir, o->name); FILE *f = fopen(p, "wb"); if (f) { fwrite(code, 1, n, f); fclose(f); } } }
     else if (o->fn && !strcmp(k, "cs")) { NSError *e = nil; o->cps = [g_dev newComputePipelineStateWithFunction:o->fn error:&e]; if (!o->cps) fprintf(stderr, "d3d11: %s: %s\n", o->name, e.localizedDescription.UTF8String); }
     *out = o; return 0; }

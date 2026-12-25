@@ -139,7 +139,17 @@ Its inputs are the guest archive, `Derived`, and `src64`, `obj64_<sdk>` and `w64
 
 ### Direct3D 11 shaders
 
-A Mac app rewrites a shader it lacks while the game runs. An iOS app cannot, so it must carry every shader, and one that is missing draws nothing and is named in the log. For a Unity game, take them from the game's files:
+A vertex, pixel or compute shader does not have to be in the app. The app rewrites one it lacks as Metal source while the game runs (`w64/dxbc.c`), and iOS compiles that. The system's compiler needs a tenth of a second or more for a new shader and keeps the result for later runs. To hide that, the app starts on a shader in the background when the game creates it, with the ones an earlier run drew first. A shader drawn right after it was created still makes the game wait on the first run, and the log says how long: `d3d11: the program waited 140 ms for ps_…`. `D3DReflect`, which some engines use to lay out their data, is answered from the shader itself (`w64/d3dreflect.c`).
+
+Three things are not made on the device:
+
+- Hull and domain shaders, and geometry shaders that do more than choose a layer. They have to be built in (the third step below). One that is missing draws nothing and is named in the log.
+- Shaders that the game compiles from HLSL text while it runs (`D3DCompile`). That needs a compiler the iOS app does not have.
+- Direct3D 12 shaders.
+
+Shaders built into the app avoid the waits of the first run. `tools/port_setup.py`, and so the Transplant app, does this in every 64-bit build: `tools/find_d3d11_shaders.py` searches the game's files, and what it finds goes in as `shaders11` in the port folder. It searches again when the game folder changes. It finds bytecode that is stored as it is, in a ZIP file, in a zlib stream or in Unity's files. It does not find it in encrypted files or in ones packed another way (Oodle, LZMA, LZX), and it leaves a game with more than 25,000 shaders to the device. Name a `--d3d11-shaders` folder in the port's `options.args` to use your own instead.
+
+By hand, and for the geometry and tessellation stages of a Unity game, which need a Mac run:
 
 ```sh
 python3 tools/unity_shaders.py "/path/to/game/Game_Data" work/dxbc
@@ -150,7 +160,9 @@ python3 tools/build_ios.py ... --sdk iphoneos --d3d11-shaders work/shaders
 
 Pixel and compute shaders are compiled with relaxed maths, which Direct3D 11 allows and which lets the GPU join and drop operations. Vertex shaders keep exact maths: a game often draws a triangle in two passes, and both must put it in the same place.
 
-The third step is for geometry and tessellation stages, which are merged into one vertex shader. A geometry shader is also made into a mesh shader, which runs once per input primitive instead of once per output vertex; devices with an A14, M1 or later use it. Merging needs the vertex layout of the draw, which only a Mac run records in its `learn` folder. With `--stages`, every combination of a recorded shader's programs is made, not only those the run drew with. Skip the step when `stages.json` is an empty list. For another engine, use the `.dxbc` files of a Mac run's `learn` folder in place of the first step. Metal libraries are for one system only: make them again with `--sdk iphonesimulator` for the simulator.
+The third step is for geometry and tessellation stages, which are merged into one vertex shader. A geometry shader is also made into a mesh shader, which runs once per input primitive instead of once per output vertex; devices with an A14, M1 or later use it. Merging needs the vertex layout of the draw, which only a Mac run records in its `learn` folder. With `--stages`, every combination of a recorded shader's programs is made, not only those the run drew with. Skip the step when `stages.json` is an empty list. For another engine, use `tools/find_d3d11_shaders.py`, or the `.dxbc` files of a Mac run's `learn` folder, in place of the first step. Metal libraries are for one system only: make them again with `--sdk iphonesimulator` for the simulator.
+
+`w64/dxbc.c` is `pe2mac/dxbc.py` in C and has to write the same text. After a change in either, run `tests/ios/test_dxbc.py`; `DAISY_DXBC_DIR=<folder of .dxbc>` adds a game's own shaders. `tests/ios/shaders64.sh <booted simulator UDID>` draws and computes in an app that was built without shaders, then in one that has them from the program's file.
 
 ### Steam in 64-bit programs
 

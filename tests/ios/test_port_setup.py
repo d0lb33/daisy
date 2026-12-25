@@ -1,5 +1,6 @@
 """tools/port_setup.py, behind the Transplant Mac app: what it finds in a game folder, the .args files it writes, and that
 the game folder stays as it is. Needs capstone, no Xcode."""
+import io
 import json
 import os
 from pathlib import Path
@@ -494,8 +495,47 @@ class BuildTest(Case):
             self.assertEqual(run.call_count, 2)
             (self.game / "b.pak").write_bytes(b"2")
             port_setup.game_shaders(self.tmp, port)
-            port_setup.game_shaders(self.tmp, {**port, "bits": 64})
             self.assertEqual(run.call_count, 3)
+
+    def test_a_64_bit_game_gets_a_direct3d_11_library(self):
+        port, ran, found, fails = {"title": "My Game", "bits": 64, "folder": str(self.game)}, [], ["ps_1"], []
+
+        def tool(command, **_):
+            name, args = Path(command[3]).name, command[4:]
+            ran.append(name)
+            if name == "find_d3d11_shaders.py":
+                Path(args[1]).mkdir(parents=True)
+                for n in found:
+                    (Path(args[1]) / f"{n}.dxbc").touch()
+            else:
+                self.assertEqual(args[2:4], ["--sdk", "iphoneos"])
+                (Path(args[1]) / "shaders.metallib").write_text(" ".join(found))
+                (Path(args[1]) / "shaders.json").write_text("{}")
+            return mock.Mock(wait=lambda: int(name in fails), stdout=io.StringIO("500/900 compiled\n"))
+        library = self.tmp / "shaders11"
+        with mock.patch.object(port_setup.subprocess, "Popen", tool), mock.patch.object(port_setup, "say") as say:
+            fails.append("build_dx11lib.py")
+            port_setup.game_shaders(self.tmp, port)             # a failure does not end the build, and is tried again
+            self.assertFalse(library.exists())
+            self.assertEqual(say.call_args.args[2], "Prepared 500 of 900 shaders")
+            fails.clear()
+            for _ in range(2):
+                port_setup.game_shaders(self.tmp, port)
+            self.assertEqual(ran, ["find_d3d11_shaders.py", "build_dx11lib.py"] * 2)
+            self.assertEqual({f.name for f in library.iterdir()}, {"shaders.metallib", "shaders.json"})
+            found.append("ps_2")
+            (self.game / "b.pak").write_bytes(b"2")
+            port_setup.game_shaders(self.tmp, port)
+            self.assertEqual((library / "shaders.metallib").read_text(), "ps_1 ps_2")
+            found.clear()
+            (self.game / "b.pak").write_bytes(b"33")
+            port_setup.game_shaders(self.tmp, port)
+            self.assertFalse(library.exists())
+            count = len(ran)
+            (self.tmp / "options.args").write_text("--d3d11-shaders\n/made/by/hand\n")
+            (self.game / "b.pak").write_bytes(b"444")
+            port_setup.game_shaders(self.tmp, port)
+            self.assertEqual(len(ran), count)
 
     def test_ipa_numbers_go_up(self):
         dest = self.tmp / "title" / "work" / "app"
