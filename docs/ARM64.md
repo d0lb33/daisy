@@ -53,7 +53,10 @@ that did not make it.
 
 **Floating point.** The processor's alternate handling (FPCR.AH) gives x86's results for NaNs and denormals without
 extra instructions (A15 and M2 or newer; on an A14 or M1 the sign of a NaN can differ). Setting it is slow, so it changes only around native functions that calculate; the ones known not to
-(`nomaths` in `runtime/loader.c`, the quick calls in `w64/a64glue.c`) run in the program's mode.
+(`nomaths` in `runtime/loader.c`, the quick calls in `w64/a64glue.c`) run in the program's mode. A NaN keeps its sign in
+that mode when it is negated, and clang makes masks such as 0x7fffffffffffffff by negating one. `tools/sign_masks.py`
+compiles translated code and makes those constants with integer instructions instead. Without it `psllq 1; psrlq 1`, which
+Microsoft's C library uses for `fabs` inside its maths functions, left the sign in place.
 
 **Code addresses stay the original guest addresses.** A call pushes the original return address, vtables and callback
 tables keep their values, `push offset func` pushes the original. Every indirect transfer looks its target up in the
@@ -80,11 +83,6 @@ The next 8 MiB hold readable PE headers and exports for runtime DLLs. Dispatch s
 the heap occupies 0x20000000-0x9f000000. Recheck the image range when reusing a cached translation.
 The ARM64 dispatcher accepts a changed slot only if its destination is a loaded, translated guest block.
 The guest window contains data and the host code stays unchanged.
-
-On Catalyst and iOS Simulator, PE32 uses standard floating-point signs and software SSE NaN handling.
-This preserves integer masks that Clang constructs by negating a NaN bit pattern. Use
-`-DPE2_GUEST_STANDARD_SIGNS=1` on other PE32 ARM64 targets that need the same behavior.
-Recompile both the runtime and lifted C files together when changing this setting.
 
 **The runtime sees the same addresses.** `runtime/pe2.h` keeps its two macros: `P(x)` (guest to host) becomes
 `pe2_mem + x`, and `A32(p)` (host to guest) stays a truncation for any pointer into the window, because the window is

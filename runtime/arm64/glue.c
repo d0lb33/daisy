@@ -319,8 +319,8 @@ static void lvl_drop(cpu_t *c, uint32_t t) {
    which a native does not run in (pinned.h) */
 #ifdef A64_PINNED_REGS
 #define KNOWN(t) a64_known(t)
-static inline a64_blk found(uint32_t t, a64_blk f) { a64_way_write(a64_way_of(t), t, f); a64_fpmode(a64_guest_fpcr(a64_fpcr())); return f; }
-#define IN_PROGRAM() a64_fpmode(a64_guest_fpcr(a64_fpcr()))
+static inline a64_blk found(uint32_t t, a64_blk f) { a64_way_write(a64_way_of(t), t, f); a64_fpmode(a64_fpcr() | A64_AH); return f; }
+#define IN_PROGRAM() a64_fpmode(a64_fpcr() | A64_AH)
 #else
 static inline a64_blk found(uint32_t t, a64_blk f) { return f; }
 #define KNOWN(t) 0

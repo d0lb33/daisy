@@ -22,7 +22,7 @@ A successful port should be reproducible from a clean checkout, a private game d
 |---|---|
 | Recommended settings per game, and what was tested | `games/`, `tests/ios/test_games.py` |
 | Intake, dependency discovery and Mac baseline | `tools/intake.py`, `tools/build.py`, `tools/daisy64.py` |
-| Guest translation, imports and memory layout | `pe2mac/`, `runtime/arm64/glue.c`, `runtime/k32_core.c`, `w64/` |
+| Guest translation, imports and memory layout | `pe2mac/`, `tools/sign_masks.py`, `runtime/arm64/glue.c`, `runtime/k32_core.c`, `w64/` |
 | Xcode projects, SDK selection, build identity and export | `tools/build_ios.py`, `tools/rebuild_ios.py`, `tools/ios_shaderlib.py`, `tools/package_ios.py` |
 | Launch, writable data and crash evidence | `ios/AppHost.m`, `ios/AppHost64.m`, `ios/seed_data.m`, `ios/Diagnostics.m` |
 | Asset overrides, profiles and adapters | `docs/IOS-MODS.md`, `runtime/ModFS.h`, `ios/Mods.m`, `ios/ModPackage.m`, `ios/ModsUI.m`, `tests/ios/test_mods.py` |

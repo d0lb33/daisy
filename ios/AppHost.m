@@ -27,6 +27,7 @@
 
 extern void pe2_set_cwd_win(const char *path);
 extern void pe2_set_cmdline(const char *exe_win, int argc, char **argv);
+__attribute__((weak)) const char *pe2_ios_args = NULL;     /* ios_manifest.c has the build's own */
 extern const char *pe2_module_rel(const char *name);
 
 NSString *const DaisyIOSStatusNotification = @"DaisyIOSStatusNotification";
@@ -187,7 +188,12 @@ static void *guestThreadMain(void *arg) {
 
         char exeWin[512];
         snprintf(exeWin, sizeof exeWin, "%s\\%s", pe2_gamedir_win, pe2_module_rel(pe2_program_exe));
-        pe2_set_cmdline(exeWin, 0, NULL);
+        const char *options = getenv("PE2_ARGS") ?: pe2_ios_args;
+        char *copy = options ? strdup(options) : NULL, *rest = copy, *av[64];
+        int ac = 0;
+        for (char *t; ac < 64 && (t = strsep(&rest, ",")); ) if (*t) av[ac++] = t;
+        pe2_set_cmdline(exeWin, ac, av);
+        free(copy);
 
 #ifndef DAISY_GUEST_STEAM_API
         if (pe2_ios_steam_appid) pe2_ios_steam_begin();

@@ -39,6 +39,7 @@ sys.path.insert(0, os.path.join(HERE, "tools"))
 
 import build as daisy_build  # noqa: E402
 import game_data  # noqa: E402
+import sign_masks  # noqa: E402
 
 
 def c_str(s):
@@ -243,15 +244,13 @@ def _compile_shard32(job):
     c, sdk, min_ios, dev_dir = job
     d = os.path.dirname(c)
     obj = c[:-2] + ".ios.o"
-    k = subprocess.run(
+    k = sign_masks.compile(
         _ios_cc(sdk, min_ios) + [
             *GUEST_CPU, "-O2", "-w", "-fno-strict-aliasing",
             "-I", os.path.join(HERE, "runtime", "arm64"),
             "-I", os.path.join(HERE, "runtime"),
-            "-I", d, "-c", c, "-o", obj,
-        ],
-        capture_output=True, text=True, env=_ios_env(dev_dir),
-    )
+            "-I", d,
+        ], c, obj, env=_ios_env(dev_dir))
     return c, obj, k.returncode, k.stderr[:3000]
 
 
@@ -304,7 +303,7 @@ def detect_steam_appid(gamedir):
     return 0
 
 
-def write_manifest(outdir, app_name, bundle_id, exe_name, regs, jobs, steam_appid, movies_dir_name):
+def write_manifest(outdir, app_name, bundle_id, exe_name, regs, jobs, steam_appid, movies_dir_name, launch_args=""):
     manifest_path = os.path.join(outdir, "ios_manifest.c")
     try:
         sizes = json.load(gzip.open(os.path.join(HERE, "tools", "apiargs.json.gz"), "rt"))
@@ -339,6 +338,7 @@ def write_manifest(outdir, app_name, bundle_id, exe_name, regs, jobs, steam_appi
         f.write(f"const uint32_t pe2_ios_steam_appid = {steam_appid}u;\n")
         f.write(f'const char *pe2_ios_movies_dir = {c_str(movies_dir_name)};\n')
         f.write(f'const char *pe2_ios_bundle_id = {c_str(bundle_id)};\n')
+        f.write(f'const char *pe2_ios_args = {c_str(launch_args)};\n')
     return manifest_path
 
 
@@ -756,9 +756,12 @@ def _compile_obj64(job):
     cmd = [
         "xcrun", "--sdk", sdk_name, "clang",
         "-target", target_triple, "-isysroot", sdk_path,
-        "-w", "-c", src, "-o", obj, *GUEST_CPU,
+        "-w", *GUEST_CPU,
     ] + extra_flags
-    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    if os.path.basename(os.path.dirname(src)).endswith("_a64"):         # translated code
+        r = sign_masks.compile(cmd, src, obj, env=env)
+    else:
+        r = subprocess.run(cmd + ["-c", src, "-o", obj], capture_output=True, text=True, env=env)
     return src, r.returncode, r.stderr
 
 
@@ -1239,7 +1242,7 @@ def main():
     p.add_argument("--build", action="store_true", help="Build unsigned Release products for the chosen SDKs")
     p.add_argument("--ipa", type=Path, help="Build and verify an unsigned device IPA, checksum and symbols")
     p.add_argument("--base64", help="Base virtual address for 64-bit modules (default: near the top of the addresses an iPhone has)")
-    p.add_argument("--args", default="", help="Optional comma-separated command-line arguments for 64-bit programs")
+    p.add_argument("--args", default="", help="Command-line options the program starts with, separated by commas")
     p.add_argument("--offline", action="store_true", help="Disable outbound network access for 64-bit programs")
     args = p.parse_args()
 
@@ -1345,7 +1348,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
     dev_dir = env.get("DEVELOPER_DIR", "")
     target, _ = sdk
     ignored = [flag for flag, used in (
-        ("--base64", bool(args.base64)), ("--args", bool(args.args)), ("--offline", args.offline),
+        ("--base64", bool(args.base64)), ("--offline", args.offline),
         ("--d3d11-shaders", bool(args.d3d11_shaders)),
     ) if used]
     if ignored:
@@ -1418,7 +1421,7 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
                             "--app-id", str(steam_appid), "--out-dir", helper_dir, "--prepare-wifi"], check=True)
 
     movies_dir_name = os.path.basename(os.path.abspath(args.movies_dir)) if args.movies_dir else "Films"
-    manifest_c = write_manifest(outdir, app_name, bundle_id, exe_basename, regs, jobs, steam_appid, movies_dir_name)
+    manifest_c = write_manifest(outdir, app_name, bundle_id, exe_basename, regs, jobs, steam_appid, movies_dir_name, args.args)
     write_info_plist(outdir, app_name, bundle_id, steam_appid, args.display_name, args.build_number, args.app_version,
                      touch_input=args.touch_input, menu_escape=args.touch_menu_escape,
                      catalyst=target == "maccatalyst")

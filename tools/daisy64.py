@@ -69,7 +69,7 @@ files = {f.lower(): os.path.join(SYS, f) for f in os.listdir(SYS)}; files.update
 # run-time code generators (tools/codegen.py, docs/CODEGEN.md): LuaJIT 2.1 swapped for the Mac build with its JIT compiled
 # out (its DLL is not built; tools/luajit_bridge.c answers it), CEF named with its version, any other generator named
 # here and stopped by name if it asks for executable memory while running (w64/codegen.c)
-sys.path.insert(0, H + '/tools'); import codegen as _codegen
+sys.path.insert(0, H + '/tools'); import codegen as _codegen, sign_masks
 _cg = _codegen.decide(folder) if os.environ.get('DAISY_LUAJIT', 'swap') != 'off' else dict(luajit=None, cef=None, generic=[])
 _lj = _cg.get('luajit') if (_cg.get('luajit') or {}).get('route') == 'swap' and os.environ.get('DAISY_LUAJIT', 'swap') == 'swap' else None
 if _cg.get('luajit'): print(f'LuaJIT {_cg["luajit"].get("version") or "?"} ({_cg["luajit"]["dll"]}): {_cg["luajit"]["route"]} - {_cg["luajit"]["why"]}', flush=True)
@@ -327,8 +327,8 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
         open('src/mark/z.c', 'w').write('__attribute__((used, aligned(16))) void a64lift_end(void) { __asm__ volatile("nop"); }\n')
         srcs += ['src/mark/a.c'] + sorted(f'src/{d}/{x}' for d in os.listdir('src') if d.endswith('_a64') for x in os.listdir(f'src/{d}') if x.endswith('.c')) + ['src/mark/z.c']
     def one(f):
-        x = ['-O2', '-fno-strict-aliasing', '-I', 'src/w64'] if '_a64/' in f else []
-        return subprocess.run(cc + x + [f, '-o', 'obj/' + f.replace('/', '_') + '.o'], capture_output=True, text=True)
+        if '_a64/' in f: return sign_masks.compile(cc[:-1] + ['-O2', '-fno-strict-aliasing', '-I', 'src/w64'], f, 'obj/' + f.replace('/', '_') + '.o')
+        return subprocess.run(cc + [f, '-o', 'obj/' + f.replace('/', '_') + '.o'], capture_output=True, text=True)
     stot = sum(os.path.getsize(f) for f in srcs); sdone = 0; bad = []
     with cf.ThreadPoolExecutor(JOBS) as ex:
         for f, r in zip(srcs, ex.map(one, srcs)):

@@ -31,6 +31,7 @@ extern const char    *pe2_ios_app_name;
 extern const uint32_t pe2_ios_steam_appid;
 extern const char    *pe2_ios_movies_dir;
 extern const char    *pe2_ios_bundle_id;
+extern const char    *pe2_ios_args;           /* launch options, separated by commas; NULL in older projects */
 
 /* Cross-module UIKit / GDI / Movie / Steam coordination. */
 bool     pe2_ios_client_size(uint32_t handle, int32_t *width, int32_t *height);

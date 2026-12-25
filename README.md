@@ -22,19 +22,22 @@ It is a fork of [NullMoth's DAISY](https://github.com/nullmoth/daisy), focused o
 
 <table>
   <tr>
-    <td align="center" width="33%"><a href="games/README.md"><img src="https://cdn.cloudflare.steamstatic.com/steam/apps/110800/library_600x900.jpg" height="300" alt="L.A. Noire cover"></a></td>
-    <td align="center" width="33%"><a href="games/README.md"><img src="https://cdn.cloudflare.steamstatic.com/steam/apps/1480560/library_600x900.jpg" height="300" alt="Lawn Mowing Simulator cover"></a></td>
-    <td align="center" width="33%"><a href="games/README.md#the-simpsons-hit--run"><img src="https://upload.wikimedia.org/wikipedia/en/5/5f/The_Simpsons_Hit_and_Run_cover.png" height="300" alt="The Simpsons: Hit &amp; Run cover"></a></td>
+    <td align="center" width="25%"><a href="games/README.md"><img src="https://cdn.cloudflare.steamstatic.com/steam/apps/110800/library_600x900.jpg" height="230" alt="L.A. Noire cover"></a></td>
+    <td align="center" width="25%"><a href="games/README.md"><img src="https://cdn.cloudflare.steamstatic.com/steam/apps/1480560/library_600x900.jpg" height="230" alt="Lawn Mowing Simulator cover"></a></td>
+    <td align="center" width="25%"><a href="games/README.md#the-simpsons-hit--run"><img src="https://upload.wikimedia.org/wikipedia/en/5/5f/The_Simpsons_Hit_and_Run_cover.png" height="230" alt="The Simpsons: Hit &amp; Run cover"></a></td>
+    <td align="center" width="25%"><a href="games/README.md#portal-2"><img src="https://cdn.cloudflare.steamstatic.com/steam/apps/620/library_600x900.jpg" height="230" alt="Portal 2 cover"></a></td>
   </tr>
   <tr>
     <td align="center"><b>L.A. Noire</b><br>32-bit · DirectX 9</td>
     <td align="center"><b>Lawn Mowing Simulator</b><br>64-bit · Unity · DirectX 11</td>
     <td align="center"><b>The Simpsons: Hit &amp; Run</b><br>32-bit · DirectX 8</td>
+    <td align="center"><b>Portal 2</b><br>32-bit · Source · DirectX 9</td>
   </tr>
   <tr>
     <td align="center"><b>Plays on iPhone</b><br>28 to 30 fps in busy streets<br>(the game stops at 30)</td>
     <td align="center"><b>Plays on iPhone</b><br>53 to 60 fps at 720p<br>30 fps at 1080p</td>
     <td align="center"><b>Plays on iPhone</b><br>59 fps on average at 800×600<br>(limit 60, lowest 54)</td>
+    <td align="center"><b>Runs on Mac</b><br>60 fps in the first level<br>iPhone build not tested yet</td>
   </tr>
 </table>
 
@@ -60,7 +63,7 @@ flowchart LR
 | DirectX | Programs | Status |
 |---|---|---|
 | **DirectX&nbsp;8** | 32-bit | Through a [d3d8to9](https://github.com/crosire/d3d8to9) bridge you supply ([guide](docs/WINDOWS-GAME-PORTING.md#direct3d-8-on-pe32)). Tested with Hit & Run on iPhone |
-| **DirectX&nbsp;9** | 32-bit and 64-bit | Tested with L.A. Noire (32-bit) on iPhone |
+| **DirectX&nbsp;9** | 32-bit and 64-bit | Tested with L.A. Noire (32-bit) on iPhone, and Portal 2 (32-bit) on Mac |
 | **DirectX&nbsp;11** | 64-bit | Tested with Lawn Mowing Simulator on iPhone |
 | **DirectX&nbsp;12** | 64-bit | Included for Mac and iOS. No DirectX 12 game has been tested on a device yet |
 

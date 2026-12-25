@@ -8,8 +8,9 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CC = ['clang', '-target', 'x86_64-apple-macos13']
 CC_A64 = ['clang', '-target', 'arm64-apple-macos13']
+sys.path.insert(0, os.path.join(HERE, 'tools'))
 
-import functools
+import functools, sign_masks
 
 
 @functools.lru_cache(maxsize=8)
@@ -57,8 +58,7 @@ def one_a64(job):
         return f'LIFT FAILED {path}\n{r.stderr[-3000:]}'
     cs = sorted(os.path.join(d, f) for f in os.listdir(d) if f.startswith(pfx + '_') and f.endswith('.c'))
     def shard(c):
-        return subprocess.run(CC_A64 + ['-O2', '-w', '-fno-strict-aliasing', '-I', os.path.join(HERE, 'runtime', 'arm64'), '-I', os.path.join(HERE, 'runtime'), '-I', d, '-c', c, '-o', c[:-2] + '.o'],
-                              capture_output=True, text=True)
+        return sign_masks.compile(CC_A64 + ['-O2', '-w', '-fno-strict-aliasing', '-I', os.path.join(HERE, 'runtime', 'arm64'), '-I', os.path.join(HERE, 'runtime'), '-I', d], c, c[:-2] + '.o')
     with ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as ex:     # a big program has hundreds of files
         for c, k in zip(cs, ex.map(shard, cs)):
             if k.returncode: return f'COMPILE FAILED {c}\n{k.stderr[:3000]}'

@@ -54,14 +54,6 @@ static uint64_t invoke(void){
     return pe2_call_game(PE2_STUBS,&arg,1,0x200000,0,(uintptr_t)pe2_teb);
 }
 int main(void){
-#ifdef A64_PINNED_REGS
-#if PE2_GUEST_STANDARD_SIGNS
-    assert(a64_guest_fpcr(A64_AH | 0x400000) == 0x400000);
-    assert(!A64_NANS);
-#else
-    assert(a64_guest_fpcr(0) == A64_AH);
-#endif
-#endif
     pe2_mem=mmap(0,RECORD+4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
     assert(pe2_mem!=MAP_FAILED);
     pe2_teb=P(0x11000);
