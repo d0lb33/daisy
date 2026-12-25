@@ -612,8 +612,10 @@ class Lifter:
             return self.trap(rva, 0), True
         if self.bits == 32 and i.prefix[3] == 0x67:
             raise Unlifted('16-bit addressing')
-        if any((op.type == X.X86_OP_REG and self.reg(op.reg).startswith('zmm')) or
-               (op.type == X.X86_OP_MEM and op.size == 64) for op in ops):
+        if (i.bytes and i.bytes[0] == 0x62) or any(
+                (op.type == X.X86_OP_REG and (self.reg(op.reg).startswith('zmm') or
+                                              (self.reg(op.reg).startswith('k') and self.reg(op.reg)[1:].isdigit()))) or
+                (op.type == X.X86_OP_MEM and op.size == 64) for op in ops):
             raise Unlifted(f'{m}: AVX-512')
         # Windows x64 codecs can still use MMX alongside SSE.
         if self.bits == 32 and m in THREEDNOW: raise Unlifted(f'3DNow! {m}')
@@ -3143,6 +3145,21 @@ class Disc64:
         self.entries.update(b for b, _ in funcs)
         for b, e in funcs:
             self.decode(b, e)
+        # A function's unwind range can end immediately before its final return: MSVC emits a two-byte `repz ret`
+        # after the epilogue, outside .pdata. If the last instruction inside the range falls through to such a
+        # return, it is part of the function and must be decoded too; otherwise the dispatcher reaches its address
+        # with no block (Farming Simulator 2019 stopped at 0x1400606de this way).
+        order = sorted(self.insns); starts = {b for b, _ in funcs}; tail = []
+        for _, e in funcs:
+            if e in starts or e in self.insns or not self.in_code(e): continue
+            k = bisect.bisect_left(order, e) - 1
+            if k < 0: continue
+            prev = self.insns[order[k]]
+            if order[k] + prev.size != e or flow_mn(prev.mnemonic) in ('ret', 'jmp'): continue
+            try: i = next(self.cs.disasm(bytes(self.pe.img[e:e + 16]), e + self.pe.base, 1))
+            except StopIteration: continue
+            if flow_mn(i.mnemonic) == 'ret': tail.append(e)
+        for e in tail: self.decode(e)
         # exception scopes (__C_specific_handler's table in each function's unwind data): the filter and the place
         # an __except continues are reached only through the table, so they are entries too
         for b, e, u in ([struct.unpack_from('<III', pe.img, pr + 12 * k) for k in range(psz // 12)] if pr else []):
