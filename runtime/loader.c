@@ -349,17 +349,14 @@ pe2_fn pe2_native_fn(const char *dll, const char *name) {
 }
 /* the C entry behind a native's stub address (a COM method of ours a 32-bit vtable holds), 0 for any other address */
 pe2_fn pe2_native_at(uint32_t addr) {
+#ifdef __aarch64__
+    extern uint32_t pe2_guest_destination(uint32_t);
+    if (pe2_guest_destination(addr)) return 0;
+#endif
     for (uint32_t i = 0; i < g_nnat; i++) if (native_stub(i) == addr) return (g_nat[i].flags & (PE2_DATA | PE2_ST0 | PE2_ST1 | 32)) ? 0 : g_nat[i].fn;   /* data, x87 and xmm natives need their stub */
     return 0;
 }
-/* pseudo HMODULEs for native DLLs: unique non-zero values in the stub page that no code is placed at */
-static const char *g_natdlls[128]; static uint32_t g_nnatdlls;
-static uint32_t native_hmod(const char *dll) {
-    for (uint32_t i = 0; i < g_nnatdlls; i++) if (!strcasecmp(g_natdlls[i], dll)) return PE2_STUBS + 0xf0000 + 0x100 * i;
-    if (!native_dll_known(dll)) return 0;
-    g_natdlls[g_nnatdlls] = strdup(dll);
-    return PE2_STUBS + 0xf0000 + 0x100 * g_nnatdlls++;
-}
+#include "native_images.inc"
 
 /* LuaJIT writes machine code while it runs, and DAISY only runs code it rewrote ahead of time. LuaJIT asks for that
    memory with MEM_TOP_DOWN; refusing it makes LuaJIT drop the trace and keep running Lua in its interpreter. */
@@ -381,7 +378,8 @@ uint32_t pe2_module_by_name(const char *name) {
 const char *pe2_module_name(uint32_t h) {
     module *m = mod_by_base(h);
     if (m) return m->name;
-    if (h >= PE2_STUBS + 0xf0000 && (h - PE2_STUBS - 0xf0000) / 0x100 < g_nnatdlls) return g_natdlls[(h - PE2_STUBS - 0xf0000) / 0x100];
+    int slot=native_slot(h);
+    if (slot>=0) return g_natdlls[slot];
     return 0;
 }
 
@@ -515,7 +513,29 @@ static char *read_file(const char *path, long *n) {
     return b;
 }
 
+/* Resolve the complete static import graph before running DLL initializers.
+   Queue dependencies before their importers. A LoadLibrary call from DllMain
+   starts a separate batch and finishes before that call returns. */
+typedef struct { module *order[PE2_MAXMODS]; unsigned count; } attach_batch;
+static __thread attach_batch *binding;
+static uint32_t map_and_bind(const char *name);
 static uint32_t load_module(const char *name) {
+    if (binding) return map_and_bind(name);
+    attach_batch *batch = calloc(1, sizeof *batch);
+    if (!batch) fatal("out of memory loading %s", name);
+    binding = batch;
+    uint32_t base = map_and_bind(name);
+    binding = NULL;
+    for (unsigned i = 0; i < batch->count; i++) {
+        module *m = batch->order[i];
+        dll_attach(m);
+        if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: loaded %s at %#x\n", m->name, m->base);
+    }
+    free(batch);
+    return base;
+}
+
+static uint32_t map_and_bind(const char *name) {
     pthread_mutex_lock(&g_ldr);
     const pe2_modreg *r = find_reg(name);
     if (!r) fatal("no rewritten module %s", name);
@@ -555,6 +575,10 @@ static uint32_t load_module(const char *name) {
     snprintf(m->name, sizeof m->name, "%s", r->name);
     m->base = base; m->size = size; m->entry_rva = rd32(img + opt + 16); m->is_dll = (chars & 0x2000) != 0;
     { uint32_t ce = clr_native_entry(img, opt); if (ce) m->entry_rva = ce; }
+    /* Publish the mapping before binding dependencies. Their initializers can
+       enumerate the parent image and take references to it while it loads. */
+    m->refs = 1;
+    if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: mapped %s at %#x from %s\n", m->name, base, r->rel);
     /* Reserve static TLS in image order, before loading dependencies. The
        executable can use slot zero directly (FS:[0x2c] followed by [0]),
        even if an imported DLL also has a TLS directory. DLL initialization
@@ -577,6 +601,7 @@ static uint32_t load_module(const char *name) {
         uint32_t oft = rd32(img + d), ft = rd32(img + d + 16);
         uint32_t h = find_reg(dll) ? pe2_load_library(dll) : 0;
         if (!strcasecmp(dll, "msvcrt.dll") && !h) h = pe2_load_library("msvcr71.dll");
+        if (!h) (void)native_hmod(dll);  /* account for static imports as well as LoadLibrary */
         if (h) { module *dm = mod_by_base(h); if (dm) dm->refs += 1000000; }   /* static imports are never unloaded */
         for (uint32_t k = 0;; k++) {
             uint32_t e = rd32(img + (oft ? oft : ft) + 4 * k);
@@ -596,16 +621,15 @@ static uint32_t load_module(const char *name) {
         for (uint32_t i = m_missing0; i < g_nmissing; i++) fprintf(stderr, " %s", g_missing[i]);
         fprintf(stderr, "\n");
     }
-    m->refs = 1;
     if (m->is_dll) { m->pristine = malloc(m->size); memcpy(m->pristine, img, m->size); }
-    dll_attach(m);
-    if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: loaded %s at %#x\n", m->name, base);
+    binding->order[binding->count++] = m;
     return base;
 }
 
 static void dll_attach(module *m) {
     if (!m->is_dll || !m->entry_rva) return;
     uint32_t args[3] = {m->base, 1 /* DLL_PROCESS_ATTACH */, 0};
+    if (getenv("PE2_TRACE")) fprintf(stderr, "pe2: entering %s DLL_PROCESS_ATTACH at %#x\n", m->name, m->base + m->entry_rva);
     uint32_t ok = (uint32_t)pe2_callback(m->base + m->entry_rva, args, 3);
     if (!ok) fprintf(stderr, "pe2: DllMain of %s returned FALSE\n", m->name);
     m->attached = 1;
@@ -756,11 +780,20 @@ fixres pe2_fix_target(uint32_t orig, uint64_t from) {
     pe2_fixcache[(orig >> 2) & 0xffff] = (uint64_t)orig << 32 | neu;
     return (fixres){neu, 0};
 }
+static int is_guest_service(uint32_t orig) {
+#ifdef __aarch64__
+    uint32_t i=(orig-PE2_STUBS)/16u;
+    return i<g_nnat && !(orig&15u) && !(g_nat[i].flags&PE2_DATA);
+#else
+    return 0;
+#endif
+}
 uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n) {
     uint32_t neu = orig >= g_text_lo && orig < g_text_hi ? orig : code_at(orig), ecx = 0, self = 0;
     uint32_t a2[16];
     if (!neu && (neu = thunk_target(orig, &ecx, &self)) && self && n >= 1 && n <= 16) { memcpy(a2, args, 4 * n); a2[0] = self; args = a2; }
-    if (neu && !(neu >= g_text_lo && neu < g_text_hi)) neu = code_at(neu);
+    if (is_guest_service(orig)) neu=orig;
+    else if (neu && !(neu >= g_text_lo && neu < g_text_hi)) neu = code_at(neu);
     if (!neu) { fprintf(stderr, "pe2: callback to %#x has no rewritten code\n", orig); _exit(73); }
     volatile char here;
     uint64_t sp = ((uint64_t)(uintptr_t)&here - 512) & ~15ull;
@@ -781,7 +814,8 @@ long double pe2_callback_fp(uint32_t orig, const uint32_t *args, uint32_t n) {
     uint32_t neu = orig >= g_text_lo && orig < g_text_hi ? orig : code_at(orig), ecx = 0, self = 0;
     uint32_t a2[16];
     if (!neu && (neu = thunk_target(orig, &ecx, &self)) && self && n >= 1 && n <= 16) { memcpy(a2, args, 4 * n); a2[0] = self; args = a2; }
-    if (neu && !(neu >= g_text_lo && neu < g_text_hi)) neu = code_at(neu);
+    if (is_guest_service(orig)) neu=orig;
+    else if (neu && !(neu >= g_text_lo && neu < g_text_hi)) neu = code_at(neu);
     if (!neu) { fprintf(stderr, "pe2: callback to %#x has no rewritten code\n", orig); _exit(73); }
     volatile char here;
     uint64_t sp = ((uint64_t)(uintptr_t)&here - 512) & ~15ull;
@@ -887,12 +921,18 @@ void pe2_init(int argc, char **argv) {
     g_nat = (const pe2_native *)getsectiondata(&_mh_execute_header, "__DATA", "pe2nat", &sz);
     g_nnat = sz / sizeof(pe2_native);
     if (g_nnat > 16384) fatal("%s", "too many natives");
+    for (const pe2_modreg *r=pe2_modules;r->name;r++)
+        if (r->desc->base < PE2_HEAP_HI && (uint64_t)r->desc->base+r->size>NAT_FIRST) fatal("guest address overlap: %s",r->name);
+    /* The guest heap and thread support are in use before the executable attaches. */
+#ifdef __aarch64__
+    init_guest_slots();
+#endif
     /* claim the low regions first: with a 4 KB page zero, the kernel is free to place other mappings below 4 GB */
     lo_free(lo_alloc(16, 0));
 #ifndef __aarch64__   /* arm64: the whole guest window is one mapping made before main (runtime/arm64/glue.c) */
     pe2_claim(0x00010000, PE2_STUBS + PE2_STUBS_SZ);    /* module window + stubs */
-    vm_address_t a = PE2_STUBS;
-    if (vm_allocate(mach_task_self(), &a, PE2_STUBS_SZ, VM_FLAGS_FIXED) != KERN_SUCCESS) fatal("%s", "cannot map stubs");
+    vm_address_t a = NAT_FIRST;
+    if (vm_allocate(mach_task_self(), &a, PE2_STUBS + PE2_STUBS_SZ - NAT_FIRST, VM_FLAGS_FIXED) != KERN_SUCCESS) fatal("%s", "cannot map stubs");
     /* reserve every module's range now: system frameworks loaded later must not land where a DLL goes */
     for (const pe2_modreg *r = pe2_modules; r->name; r++) {
         uint32_t sz = (r->size + 0xfff) & ~0xfffu; vm_address_t va = r->desc->base;
@@ -900,6 +940,9 @@ void pe2_init(int argc, char **argv) {
         if (vm_allocate(mach_task_self(), &va, sz, VM_FLAGS_FIXED) != KERN_SUCCESS) fatal("cannot reserve the range of %s", r->name);
     }
 #endif
+    native_hmod("ntdll.dll");
+    native_hmod("kernel32.dll");
+    native_hmod("kernelbase.dll");
     for (uint32_t i = 0; i < g_nnat; i++) { pe2_argbytes[i] = g_nat[i].argbytes | (g_nat[i].flags & PE2_ST0 ? 1u << 31 : 0)
                                                         | (g_nat[i].flags & PE2_ST1 ? 1u << 30 : 0) | (g_nat[i].flags & PE2_SSE ? 1u << 29 : 0); pe2_nomaths[i] = nomaths(&g_nat[i]); }
 #ifndef __aarch64__
@@ -966,8 +1009,20 @@ void pe2_run(const char *exe) {
    uncaught exception" on its first, normally caught, throw) */
 uint32_t pe2_module_bases(uint32_t *out, uint32_t max) {
     uint32_t n = 0; for (uint32_t i = 0; i < g_nmods; i++) if (g_mods[i].refs || !g_mods[i].is_dll) { if (n < max) out[n] = g_mods[i].base; n++; }
+    /* Include the runtime libraries already bound into this process. API
+       set names describe contracts, not additional loaded images. */
+    const uint32_t count=g_nnatdlls;
+    for (uint32_t i=0; i<count; i++) {
+        const char *name=g_natdlls[i];
+        if (!strncasecmp(name,"api-ms-",7) || !strncasecmp(name,"ext-ms-",7)) continue;
+        if (n<max) out[n]=native_base(i);
+        ++n;
+    }
     return n;
 }
 int pe2_module_info(uint32_t base, uint32_t *size, uint32_t *entry) {
+    if (native_slot(base)>=0) { *size=NAT_SIZE; *entry=0; return 1; }
     module *m = mod_by_base(base); if (!m) return 0; *size = m->size; *entry = m->entry_rva ? m->base + m->entry_rva : 0; return 1;
 }
+
+int pe2_is_system_image(uint32_t h) { return native_slot(h)>=0; }

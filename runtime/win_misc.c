@@ -555,7 +555,6 @@ NATIVE(psapi, GetModuleBaseNameA, 4) { const char *n = pe2_module_name(a[1] ? a[
 /* the system image list belongs to the full window layer (runtime/w32glue.m); a game built with the classic runtime
    has none, and without this default its link failed (Dungeon Crawl's console build: symbol not found) */
 __attribute__((weak)) uint32_t pe2_sys_imagelist(int small) { (void)small; return 0; }
-NATIVE(psapi, GetModuleFileNameExA, 4) { snprintf(P(a[2]), a[3], "%s\\%s", pe2_gamedir_win, pe2_program_exe); return strlen(P(a[2])); }
 /* File info for the shell: no icons; the display name is the file's own name */
 static uint32_t shfi(uint32_t path, uint32_t out, uint32_t cb, uint32_t fl, int wide) {
     if (!out) { if (fl & 0x4000) return pe2_sys_imagelist(fl & 1); return path ? 1 : 0; } memset(P(out), 0, cb);

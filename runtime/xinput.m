@@ -8,7 +8,20 @@ static uint32_t xi_state(uint32_t *a, int guide) {
     return xstate(a[0], P(a[1]), P(a[1] + 4), guide);
 }
 
+static uint32_t xi_caps(uint32_t *a) {
+    if (!a[2] || a[0] >= 4 || (a[1] & ~1u)) return 87;
+    uint32_t status = xstate(a[0], NULL, NULL, 0);
+    if (status) return status;
+    uint8_t *caps = P(a[2]);
+    memset(caps,0,20);
+    caps[0] = caps[1] = 1;
+    const uint16_t pad[] = {0xf3ff,0xffff,0x7fff,0x7fff,0x7fff,0x7fff};
+    memcpy(caps+4,pad,sizeof pad);
+    return 0;
+}
+
 #define XI(D) \
+NATIVE_ORD(D, XInputGetCapabilities, 4, 3) { return xi_caps(a); } \
 NATIVE_ORD(D, XInputGetState, 2, 2) { return xi_state(a, 0); } \
 NATIVE_ORD(D, XInputSetState, 3, 2) { return xstate(a[0], 0, 0, 0); } \
 NATIVE_ORD(D, XInputGetStateEx, 100, 2) { return xi_state(a, 1); }

@@ -1553,3 +1553,7 @@ NATIVE(gdi32, SetMapMode, 2) { return 1; }      /* one mapping mode, MM_TEXT; th
 /* network adapters are not listed: ERROR_NO_DATA (the old missing-function answer, 0, meant "done" with the caller's
    buffer untouched; TrackMania's network check walks that buffer) */
 NATIVE(iphlpapi, GetAdaptersInfo, 2) { return 232; }
+
+NATIVE(ntdll, RtlGetVersion, 1) {
+    return a[0] && n_kernel32_GetVersionExW(a) ? 0 : 0xc000000du;
+}

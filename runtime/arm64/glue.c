@@ -319,8 +319,8 @@ static void lvl_drop(cpu_t *c, uint32_t t) {
    which a native does not run in (pinned.h) */
 #ifdef A64_PINNED_REGS
 #define KNOWN(t) a64_known(t)
-static inline a64_blk found(uint32_t t, a64_blk f) { a64_way_write(a64_way_of(t), t, f); a64_fpmode(a64_fpcr() | A64_AH); return f; }
-#define IN_PROGRAM() a64_fpmode(a64_fpcr() | A64_AH)
+static inline a64_blk found(uint32_t t, a64_blk f) { a64_way_write(a64_way_of(t), t, f); a64_fpmode(a64_guest_fpcr(a64_fpcr())); return f; }
+#define IN_PROGRAM() a64_fpmode(a64_guest_fpcr(a64_fpcr()))
 #else
 static inline a64_blk found(uint32_t t, a64_blk f) { return f; }
 #define KNOWN(t) 0
@@ -338,6 +338,25 @@ static a64_blk a64_next(cpu_t *c) {
         if (!f) f = lookup(t);
         if (f) return found(t, f);
         if (ended(t)) { if (lvl_dead(c)) lvl_drop(c, t); return 0; }   /* the end of a native -> guest call */
+        if (t >= PE2_HEAP_LO && t < PE2_HEAP_HI) {
+            extern uint32_t pe2_saved_entry(uint32_t);
+            uint32_t resume=pe2_saved_entry(t);
+            if (resume) c->eip=t=resume;
+        }
+        if (t - PE2_STUBS < STUB_NATIVE_END && !(t&15u)) {
+            extern uint32_t pe2_guest_destination(uint32_t);
+            uint32_t dest=pe2_guest_destination(t);
+            if (dest) {
+                if (lvl_dead(c)) lvl_drop(c,t);
+                a64_blk target=dest==UINT32_MAX ? NULL : lookup(dest);
+                if (!target) { fprintf(stderr,"pe2: unavailable translated guest destination\n"); _exit(73); }
+                if (getenv("PE2_TRACE_MODULES"))
+                    fprintf(stderr,"pe2: entered translated guest callback from %#x\n",t);
+                /* Cache only the actual block. The slot may be restored. */
+                c->eip=dest;
+                return found(dest,target);
+            }
+        }
         if (t - PE2_STUBS < STUB_END) { if (lvl_dead(c)) lvl_drop(c, t); c->eip = call_native(c, t); IN_PROGRAM(); return 0; }
         /* not a block start: a thunk the program built (Delphi, ATL), or a target that was never found as code */
         fixres r = pe2_fix_target(t, 0);

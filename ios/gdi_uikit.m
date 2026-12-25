@@ -27,8 +27,8 @@ typedef struct {
     bool dirty;
 } GdiScreenSurface;
 
-static GdiBitmap g_bitmaps[512];
-static GdiMemDC g_dcs[128];
+static GdiBitmap g_bitmaps[2048];
+static GdiMemDC g_dcs[2048];
 static GdiScreenSurface g_surfaces[64];
 static uint32_t g_brush_next = brushBase;
 static pthread_mutex_t g_surface_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -369,8 +369,7 @@ NATIVE(gdi32, SetTextAlign, 2) { GdiMemDC *dc = contextFor(a[0]); uint32_t old =
 NATIVE(gdi32, SetMapMode, 2) { GdiMemDC *dc = contextFor(a[0]); uint32_t old = dc ? dc->mapMode : 1; if (dc) dc->mapMode = a[1]; return old; }
 NATIVE(gdi32, SetStretchBltMode, 2) { GdiMemDC *dc = contextFor(a[0]); uint32_t old = dc ? dc->stretchMode : 1; if (dc) dc->stretchMode = a[1]; return old; }
 NATIVE(gdi32, MoveToEx, 4) { return 1; }
-NATIVE(gdi32, ExtTextOutA, 8) { return 1; }
-NATIVE(gdi32, ExtTextOutW, 8) { return 1; }
+#include "GdiFonts.inc"
 NATIVE(gdi32, SetPixel, 4) { return a[3]; }
 NATIVE(gdi32, GetPixel, 3) { return 0; }
 NATIVE(gdi32, SetBitmapBits, 3) {
@@ -393,12 +392,7 @@ NATIVE(gdi32, GetObjectA, 3) {
     return a[1];
 }
 NATIVE(gdi32, GetObjectW, 3) { return n_gdi32_GetObjectA(a); }
-static void fillTextMetrics(uint32_t *t) { memset(t, 0, 56); t[0] = 16; t[1] = 13; t[2] = 3; t[5] = 8; t[6] = 16; t[7] = 400; }
-NATIVE(gdi32, GetTextMetricsA, 2) { if (a[1]) fillTextMetrics(P(a[1])); return 1; }
-NATIVE(gdi32, GetTextMetricsW, 2) { if (a[1]) fillTextMetrics(P(a[1])); return 1; }
 NATIVE(gdi32, GetOutlineTextMetricsA, 3) { return 0; }
-NATIVE(gdi32, GetGlyphOutlineA, 7) { return 0xffffffff; }
-NATIVE(gdi32, GetGlyphOutlineW, 7) { return 0xffffffff; }
 NATIVE(gdi32, GetCharacterPlacementA, 6) { return 0; }
 NATIVE(gdi32, GetCharacterPlacementW, 6) { return 0; }
 NATIVE(gdi32, GetFontLanguageInfo, 1) { return 0; }

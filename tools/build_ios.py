@@ -1381,8 +1381,8 @@ def build_ios_32(args, gamedir, outdir, app_name, bundle_id, env, sdk, exe_path)
         jobs.append((path, daisy_build.prefix(name), mb, os.path.join(outdir, daisy_build.prefix(name)), sdk, args.min_ios, dev_dir))
         regs.append((os.path.basename(path), daisy_build.prefix(name), size, os.path.relpath(path, gamedir).replace(os.sep, "/")))
 
-    if base > 0x1f000000:
-        raise SystemExit("Modules exceed 32-bit guest address limit (0x1f000000).")
+    if base > 0x1e800000:
+        raise SystemExit("Modules exceed 32-bit guest address limit (0x1e800000).")
 
     lift_and_compile_all_32(jobs)
 

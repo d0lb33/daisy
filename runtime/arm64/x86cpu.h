@@ -15,7 +15,7 @@
 #define MUSTTAIL __attribute__((musttail))
 
 typedef union { uint8_t b[16]; uint16_t w[8]; uint32_t d[4]; uint64_t q[2]; float f[4]; double g[2];
-                int8_t sb[16]; int16_t sw[8]; int32_t sd[4]; int64_t sq[2]; 
+                int8_t sb[16]; int16_t sw[8]; int32_t sd[4]; int64_t sq[2];
 #define A64_VEC __attribute__((vector_size(16)))
                 /* the same lanes as vectors: packed operations are written on these (lift_a64.py xbin) */
                 uint8_t v A64_VEC, vb A64_VEC; uint16_t vw A64_VEC; uint32_t vd A64_VEC; uint64_t vq A64_VEC; float vf A64_VEC; double vg A64_VEC;
@@ -64,7 +64,18 @@ void a64_unimpl(cpu_t *c, greg_t addr, const char *what) __attribute__((noreturn
 void a64_trap(cpu_t *c, greg_t addr, int kind) __attribute__((noreturn));
 /* a block of lifted code, in the form its module was made in */
 #ifdef A64_PINNED_REGS
+/* Clang can materialize integer sign masks using MOVI followed by FNEG.
+   FPCR.AH preserves the sign of NaNs, which corrupts those masks. Use the
+   existing software SSE NaN fixes when running with standard signs. */
+#if defined(__APPLE__) && !defined(GUEST64) && !defined(PE2_GUEST_STANDARD_SIGNS)
+#include <TargetConditionals.h>
+#if TARGET_OS_MACCATALYST || TARGET_OS_SIMULATOR
+#define PE2_GUEST_STANDARD_SIGNS 1
+#endif
+#endif
+#if !defined(PE2_GUEST_STANDARD_SIGNS) || !PE2_GUEST_STANDARD_SIGNS
 #define A64_AFP 1
+#endif
 #include "pinned.h"
 #else
 typedef void (*a64_blk)(cpu_t *);
@@ -201,9 +212,16 @@ static inline uint32_t f_all(uint32_t op, fv_t res, fv_t a, fv_t b, uint32_t cf)
            f_sf(op, res) << 7 | f_of(op, res, a, b, cf) << 11;
 }
 #ifdef A64_PINNED_REGS
+static inline uint64_t a64_guest_fpcr(uint64_t fp) {
+#ifdef A64_AFP
+    return fp | A64_AH;
+#else
+    return fp & ~A64_AH;
+#endif
+}
 /* from our code into the program's, until it returns to an address that is not its own */
 static inline void a64_enter(cpu_t *c, a64_blk f) {
-    uint64_t fp = a64_fpcr(); a64_fpmode(fp | A64_AH);
+    uint64_t fp = a64_fpcr(); a64_fpmode(a64_guest_fpcr(fp));
 #ifndef GUEST64
     uint8_t *M = pe2_mem;
 #endif

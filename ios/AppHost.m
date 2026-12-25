@@ -88,7 +88,10 @@ static NSURL *prepareWritableGameRoot(NSError **error) {
 @property(nonatomic, copy) dispatch_block_t onRelaunch;
 @end
 
+extern BOOL pe2_ios_wants_mouse_lock(void);
+
 @implementation DaisyRootViewController
+- (BOOL)prefersPointerLocked { return pe2_ios_wants_mouse_lock(); }
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.blackColor;

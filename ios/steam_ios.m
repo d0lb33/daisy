@@ -129,6 +129,7 @@
 
 /* ---- Steam session state & Keychain persistence ---- */
 static uint32_t g_generation, g_warning_hook;
+static void resetProxyCache(void);
 static uint32_t g_client_obj, g_user_obj, g_apps_obj, g_input_obj, g_utils_obj, g_generic_obj;
 static int32_t  g_user_handle, g_pipe_handle;
 static NSString *g_session_id;
@@ -226,6 +227,7 @@ static NSDictionary *offlineReply(NSString *op) {
 }
 
 void pe2_ios_steam_begin(void) {
+    resetProxyCache();
     g_warning_hook = g_client_obj = g_user_obj = g_apps_obj = g_input_obj = g_utils_obj = g_generic_obj = 0;
     g_user_handle = g_pipe_handle = 0;
     g_generation = 0;
@@ -320,6 +322,9 @@ void pe2_ios_steam_finish(void) {
 }
 
 /* ---- Guest COM/vtable proxy builders ---- */
+#if __has_include("../w64/steam_widths.h")
+#include "../w64/steam_widths.h"
+#endif
 NATIVE(daisy_steam, Nop0, 0) { return 0; }
 NATIVE(daisy_steam, True0, 0) { return 1; }
 
@@ -472,17 +477,24 @@ static uint32_t getAppsInterface(void) {
         steamExchange(@"apps");
         g_apps_obj = buildProxy(40);
         setProxySlot(g_apps_obj, 0, "BIsSubscribed");
+        setProxySlot(g_apps_obj, 4, "GetCurrentGameLanguage"); // ISteamApps::GetCurrentGameLanguage
         setProxySlot(g_apps_obj, 5, "GetCurrentGameLanguage");
         setProxySlot(g_apps_obj, 6, "BIsSubscribedApp");
         setProxySlot(g_apps_obj, 26, "GetLaunchCommandLine");
     }
     return g_apps_obj;
 }
+/* The host routes local controllers through XInput. Steam Input has no
+   devices here. SteamInput006 slots 3 and 6 each consume one stack word. */
+NATIVE(daisy_steam, InputRunFrame, 1) { return 0; }
+NATIVE(daisy_steam, GetConnectedControllers, 1) { return 0; }
 static uint32_t getInputInterface(void) {
     if (!g_input_obj) {
         steamExchange(@"input");
         g_input_obj = buildProxy(56);
         setProxySlot(g_input_obj, 0, "InputInit");
+        setProxySlot(g_input_obj, 3, "InputRunFrame");
+        setProxySlot(g_input_obj, 6, "GetConnectedControllers");
     }
     return g_input_obj;
 }
@@ -498,7 +510,7 @@ static uint32_t getGenericInterface(void) {
     return g_generic_obj;
 }
 
-static uint32_t resolveInterfaceByName(const char *ver) {
+static uint32_t resolveBase(const char *ver) {
     if (!strncasecmp(ver, "SteamClient", 11)) return getClientInterface();
     if (!strncasecmp(ver, "SteamUserStats", 14)) return getGenericInterface();
     if (!strncasecmp(ver, "SteamUser", 9)) return getUserInterface();
@@ -509,6 +521,53 @@ static uint32_t resolveInterfaceByName(const char *ver) {
     return getGenericInterface();
 }
 
+static uint32_t emptyPersona;
+static void resetProxyCache(void) {
+    emptyPersona = 0;
+#if __has_include("../w64/steam_widths.h")
+    for (size_t i = 0; i < sizeof(shapes)/sizeof(shapes[0]); ++i) shapes[i].obj = 0;
+#endif
+}
+#if __has_include("../w64/steam_widths.h")
+// Return a guest string when no persona is available.
+static uint32_t absentName(void) {
+    if (!emptyPersona) emptyPersona = A32(lo_strdup(""));
+    return emptyPersona;
+}
+NATIVE(daisy_steam, NoLocalName, 0) { return absentName(); }
+NATIVE(daisy_steam, NoFriendName, 2) { return absentName(); }
+#endif
+static uint32_t resolveInterfaceByName(const char *ver) {
+    uint32_t obj = resolveBase(ver);
+    if (!obj) return 0;
+#if __has_include("../w64/steam_widths.h")
+    for (unsigned k=0; k<sizeof(shapes)/sizeof(shapes[0]); ++k) {
+        struct CallShape *shape = &shapes[k];
+        if (strcasecmp(ver,shape->name)) continue;
+        if (shape->obj) return shape->obj;
+        unsigned count = shape->count;
+        // Versions can have different stack layouts. Keep the base proxy
+        // immutable and provide a separate vtable for each requested version.
+        unsigned slots = obj == g_generic_obj ? 64 : obj == g_input_obj ? 56 :
+                         (obj == g_client_obj || obj == g_utils_obj) ? 48 : 40;
+        uint32_t base = obj;
+        obj = buildProxy(MAX(count,slots));
+        if (!obj) return 0;
+        uint32_t *vt = P(*(uint32_t *)P(obj));
+        memcpy(vt, P(*(uint32_t *)P(base)), slots * sizeof(*vt));
+        uint32_t nop = pe2_native_addr("daisy_steam.dll", "Nop0");
+        for (unsigned i=0; i<count; ++i)
+            if (vt[i] == nop && shape->words[i]) setProxySlot(obj,i,emptyName[shape->words[i]]);
+        if (!strcmp(ver,"SteamFriends017")) {
+            setProxySlot(obj,0,"NoLocalName");
+            setProxySlot(obj,7,"NoFriendName");
+        }
+        return shape->obj = obj;
+    }
+#endif
+    return obj;
+}
+
 CDECL(steam_api, SteamInternal_CreateInterface) {
     return resolveInterfaceByName(readInterfaceVersion(a[0]));
 }
@@ -516,7 +575,8 @@ CDECL(steam_api, SteamInternal_FindOrCreateUserInterface) {
     return resolveInterfaceByName(readInterfaceVersion(a[1]));
 }
 CDECL(steam_api, SteamInternal_FindOrCreateGameServerInterface) {
-    return getGenericInterface();
+    // The client-only bridge has no game server interfaces.
+    return 0;
 }
 CDECL(steam_api, SteamClient) { return getClientInterface(); }
 CDECL(steam_api, SteamUser) { return getUserInterface(); }
@@ -526,3 +586,22 @@ CDECL(steam_api, SteamInput) { return getInputInterface(); }
 CDECL(steam_api, SteamUserStats) { return getGenericInterface(); }
 CDECL(steam_api, SteamFriends) { return getGenericInterface(); }
 CDECL(steam_api, SteamRemoteStorage) { return getGenericInterface(); }
+
+
+/* No Windows Steam directory is accessible on the device. */
+CDECL(steam_api, SteamAPI_GetSteamInstallPath) { return 0; }
+
+/* The app uses the iOS crash reporter. No Windows Breakpad or callback SEH. */
+CDECL(steam_api, SteamAPI_SetTryCatchCallbacks) { return 0; }
+CDECL(steam_api, SteamAPI_SetMiniDumpComment) { return 0; }
+CDECL(steam_api, SteamAPI_UseBreakpadCrashHandler) { return 0; }
+CDECL(steam_api, SteamAPI_WriteMiniDump) { return 0; }
+
+/* A client-only build cannot start a Steam game server. Fail initialization
+   and return invalid handles, without touching the Steam client session. */
+CDECL(steam_api, SteamInternal_GameServer_Init) { return 0; }
+CDECL(steam_api, SteamGameServer_GetHSteamUser) { return 0; }
+CDECL(steam_api, SteamGameServer_GetHSteamPipe) { return 0; }
+CDECL(steam_api, SteamGameServer_GetIPCCallCount) { return 0; }
+CDECL(steam_api, SteamGameServer_RunCallbacks) { return 0; }
+CDECL(steam_api, SteamGameServer_Shutdown) { return 0; }

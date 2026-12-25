@@ -72,7 +72,7 @@ typedef struct {
 static WindowClass g_classes[64];
 static unsigned g_class_count;
 static GuestWindow g_windows[64];
-static UIFont *g_fonts[256];
+static UIFont *g_fonts[2048];
 static NSUInteger g_font_count;
 static uint32_t g_screen_w = 1024, g_screen_h = 768;
 static uint32_t g_display_w = 1024, g_display_h = 768;
@@ -96,16 +96,18 @@ static CADisplayLink *g_display_link;
 static void postMessage(GuestMessage msg);
 static void updatePointer(uint32_t handle, CGPoint point, uint32_t msg);
 static void turnPointer(uint32_t handle, double dx, double dy);
+#include "RawMouse32.inc"
+#include "CatalystMouse.inc"
 static bool pointerLocked(void) {
     pthread_mutex_lock(&g_qlock);
     g_seen.hidden = g_cursor_show_count < 0;
-    bool locked = pointer_mode(&g_seen) == PointerLocked;
+    bool locked = (raw_enabled && !cursorShape && g_seen.count>=4) || pointer_mode(&g_seen) == PointerLocked;
     pthread_mutex_unlock(&g_qlock);
     return locked;
 }
 
 /* ---- UIKit views: CAMetalLayer-backed canvas supports GDI, DirectDraw, and D3D9 ---- */
-@interface DaisyGuestCanvas : UIView
+@interface DaisyGuestCanvas : UIView <UIPointerInteractionDelegate>
 @property(nonatomic) uint32_t guestHandle;
 - (int)tapAt:(CGPoint)point right:(int)right;
 - (int)second:(int)on;
@@ -114,9 +116,10 @@ static bool pointerLocked(void) {
 static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on it
 
 @implementation DaisyGuestCanvas {
-    FingerMouse _finger; BOOL _rightDown;
+    FingerMouse _finger; BOOL _rightDown, _indirectDown;
     UITouch *_first;          // the finger that is the mouse
-    BOOL _ticking;
+    BOOL _ticking, _havePoint;
+    CGPoint _lastPoint;
 }
 + (Class)layerClass { return CAMetalLayer.class; }
 
@@ -126,14 +129,38 @@ static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on
         self.backgroundColor = UIColor.blackColor;
         UIHoverGestureRecognizer *hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(handleHover:)];
         [self addGestureRecognizer:hover];
+        [self addInteraction:[[UIPointerInteraction alloc] initWithDelegate:self]];
     }
     return self;
 }
 
+- (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)interaction styleForRegion:(UIPointerRegion *)region {
+    return mouseLock && self.guestHandle==pointerWindow ? UIPointerStyle.hiddenPointerStyle : nil;
+}
+- (void)physicalMove:(CGPoint)p {
+    if (mouseIsLocked()) { _havePoint=NO; return; }
+    CGPoint last=_lastPoint;
+    BOOL have=_havePoint;
+    _lastPoint=p; _havePoint=YES;
+    if (relativeMouse()) {
+        if (!have || !mouseActive) return;
+        if (!mouseLock) { turnPointer(self.guestHandle,p.x-last.x,p.y-last.y); return; }
+        // A windowed scene may deny lock yet deliver both hover and GCMouse.
+        // Prefer the hardware deltas, using hover only when that stream is idle.
+        CFTimeInterval now=CACurrentMediaTime();
+        if (now-lastGameMotion<0.04) return;
+        unsigned generation=mouseGeneration;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,16000000),dispatch_get_main_queue(),^{
+            if (generation==mouseGeneration && !mouseIsLocked() && lastGameMotion<now)
+                turnPointer(self.guestHandle,p.x-last.x,p.y-last.y);
+        });
+    } else updatePointer(self.guestHandle,p,WM_MOUSEMOVE);
+}
 - (void)handleHover:(UIHoverGestureRecognizer *)rec {
-    if (rec.state == UIGestureRecognizerStateBegan || rec.state == UIGestureRecognizerStateChanged) {
-        updatePointer(self.guestHandle, [rec locationInView:self], WM_MOUSEMOVE);
-    }
+    if (rec.state==UIGestureRecognizerStateBegan) _havePoint=NO;
+    if (rec.state==UIGestureRecognizerStateBegan || rec.state==UIGestureRecognizerStateChanged)
+        [self physicalMove:[rec locationInView:self]];
+    else _havePoint=NO;
 }
 
 /* w64/pointer_state.h decides what fingers do, this carries it out. */
@@ -173,6 +200,9 @@ static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on
     for (UITouch *t in touches) {
         CGPoint p = [t locationInView:self];
         if (t.type == UITouchTypeIndirectPointer) {     // a real mouse is already there
+            if (mouseIsLocked()) continue;
+            if (relativeMouse()) p=CGPointMake(g_cursor_x,g_cursor_y);
+            _indirectDown=YES;
             _rightDown = (event.buttonMask & UIEventButtonMaskSecondary) != 0;
             updatePointer(self.guestHandle, p, _rightDown ? WM_RBUTTONDOWN : WM_LBUTTONDOWN);
         }
@@ -183,14 +213,20 @@ static __weak DaisyGuestCanvas *g_touched;      // the last one with a finger on
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     for (UITouch *t in touches) {
         CGPoint p = [t locationInView:self];
-        if (t.type == UITouchTypeIndirectPointer) updatePointer(self.guestHandle, p, WM_MOUSEMOVE);
+        if (t.type == UITouchTypeIndirectPointer) [self physicalMove:p];
         else if (t == _first) finger_move(&_finger, p.x, p.y);
     }
     [self act];
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     for (UITouch *t in touches) {
-        if (t.type == UITouchTypeIndirectPointer) updatePointer(self.guestHandle, [t locationInView:self], _rightDown ? WM_RBUTTONUP : WM_LBUTTONUP);
+        if (t.type == UITouchTypeIndirectPointer) {
+            // A menu click can enter capture before UIKit sends the release.
+            if (!_indirectDown) continue;
+            _indirectDown=NO;
+            CGPoint pt=relativeMouse()?CGPointMake(g_cursor_x,g_cursor_y):[t locationInView:self];
+            updatePointer(self.guestHandle,pt,_rightDown?WM_RBUTTONUP:WM_LBUTTONUP);
+        }
         else if (t == _first) { _first = nil; finger_end(&_finger, CACurrentMediaTime()); }
     }
     [self act];
@@ -317,6 +353,16 @@ CAMetalLayer *pe2_window_layer(gp h) {
     __block CAMetalLayer *ly = nil;
     void (^get)(void) = ^{
         if ([v.layer isKindOfClass:CAMetalLayer.class]) {
+            DaisyGuestPanel *panel = (DaisyGuestPanel *)v.superview;
+            if ([panel isKindOfClass:DaisyGuestPanel.class]) {
+                panel.hidden = NO;
+                GuestWindow *w = windowFor(panel.guestHandle);
+                if (w) { w->visible = true; w->style |= visibleStyle; }
+                [panel setNeedsLayout];
+                [panel layoutIfNeeded];
+            }
+            pointerWindow=h;
+            setupGameMouse();
             ly = (CAMetalLayer *)v.layer;
             ly.contentsScale = 1.0;
         }
@@ -342,6 +388,8 @@ void pe2_ios_attach_windows(UIView *root) {
 UIView *pe2_ios_window_container(void) { return g_root_view; }
 
 void pe2_ios_remove_windows(void) {
+    mouseFocus(NO);
+    pointerWindow=0;
     [g_display_link invalidate];
     g_display_link = nil;
     pe2_ios_close_movie();
@@ -353,6 +401,8 @@ void pe2_ios_remove_windows(void) {
     g_active_hwnd = 0;
     pthread_mutex_lock(&g_qlock);
     g_qcount = 0;
+    raw_enabled=false; raw_target=raw_flags=0;
+    cursorShape=0x30000+32512; g_seen=(PointerSeen){0};
     pthread_mutex_unlock(&g_qlock);
 }
 
@@ -508,6 +558,8 @@ static bool validatePaint(uint32_t handle) {
 
 static void updatePointer(uint32_t handle, CGPoint point, uint32_t msg) {
     int32_t x = (int32_t)point.x, y = (int32_t)point.y;
+    uint16_t button = msg==WM_LBUTTONDOWN?1:msg==WM_LBUTTONUP?2:msg==WM_RBUTTONDOWN?4:msg==WM_RBUTTONUP?8:0;
+    if (button) mousePacket(handle,0,0,button,0);
     pthread_mutex_lock(&g_qlock);
     pe2_mouse_dx += x - g_cursor_x;
     pe2_mouse_dy += y - g_cursor_y;
@@ -517,9 +569,10 @@ static void updatePointer(uint32_t handle, CGPoint point, uint32_t msg) {
     if (msg == WM_LBUTTONUP)   { g_lbtn_down = false; pe2_mouse_btn[0] = 0; pe2_vk[1] = 0; }
     if (msg == WM_RBUTTONDOWN) { g_rbtn_down = g_rbtn_pressed = true; pe2_mouse_btn[1] = pe2_mouse_press[1] = 0x80; pe2_vk[2] = 0x80; }
     if (msg == WM_RBUTTONUP)   { g_rbtn_down = false; pe2_mouse_btn[1] = 0; pe2_vk[2] = 0; }
+    bool suppressLegacy=raw_enabled && (raw_flags&0x30)==0x30;
     uint32_t buttons = (g_lbtn_down ? 1u : 0u) | (g_rbtn_down ? 2u : 0u);
     pthread_mutex_unlock(&g_qlock);
-    postMessage((GuestMessage){
+    if (!suppressLegacy) postMessage((GuestMessage){
         .window = handle, .message = msg, .wparam = buttons,
         .lparam = (uint16_t)x | ((uint32_t)(uint16_t)y << 16), .x = x, .y = y
     });
@@ -531,9 +584,12 @@ static void turnPointer(uint32_t handle, double dx, double dy) {      // movemen
     int x = (int)fx, y = (int)fy;
     if (!x && !y) return;
     fx -= x; fy -= y;
+    mousePacket(handle,x,y,0,0);
     pthread_mutex_lock(&g_qlock);
-    int held = pointer_point(&g_seen);
+    int held = pointer_point(&g_seen) || (raw_enabled && !cursorShape);
+    bool wasRecentering=g_seen.count>=4;
     pointer_moved(&g_seen, CACurrentMediaTime());
+    if (wasRecentering && g_seen.count<4) requestMouseMode();
     int32_t cx = g_cursor_x, cy = g_cursor_y;
     if (held) { pe2_mouse_dx += x; pe2_mouse_dy += y; }                // the pointer stays, DirectInput still sees movement
     else { cx += x; cy += y; }
@@ -563,9 +619,17 @@ static bool readMessage(GuestMessage *out, const uint32_t *args, bool remove, bo
     return false;
 }
 
+/* RegisterClass may take the imported default procedure itself. These two
+   addresses are native import thunks, outside the guest modules. */
+static uint64_t n_user32_DefWindowProcA(uint32_t *a);
+static bool isDefaultProc(uint32_t proc) {
+    return proc && (proc == pe2_native_addr("user32.dll", "DefWindowProcA") ||
+                    proc == pe2_native_addr("user32.dll", "DefWindowProcW"));
+}
 static uint32_t sendWindowMessage(GuestWindow *w, uint32_t msg, uint32_t wp, uint32_t lp) {
     if (!w || !w->proc) return 0;
     uint32_t args[4] = {w->handle, msg, wp, lp};
+    if (isDefaultProc(w->proc)) return (uint32_t)n_user32_DefWindowProcA(args);
     return (uint32_t)pe2_callback(w->proc, args, 4);
 }
 
@@ -590,6 +654,10 @@ static NSString *wideText(uint32_t addr, int32_t len) {
 }
 
 /* ---- Fonts (shared with ios/gdi_uikit.m) ---- */
+UIFont *pe2_font_for_handle(uint32_t handle) {
+    uint32_t idx=handle-fontBase;
+    return (idx < g_font_count ? g_fonts[idx] : nil) ?: [UIFont systemFontOfSize:12];
+}
 uint32_t pe2_ios_create_font(int32_t height, const char *face) {
     NSUInteger limit = sizeof(g_fonts) / sizeof(*g_fonts);
     NSUInteger slot = 0;
@@ -598,6 +666,12 @@ uint32_t pe2_ios_create_font(int32_t height, const char *face) {
     double sz = fabs((double)height);
     NSString *name = face && face[0] ? [NSString stringWithUTF8String:face] : nil;
     g_fonts[slot] = (name ? [UIFont fontWithName:name size:sz ?: 12] : nil) ?: [UIFont systemFontOfSize:sz ?: 12];
+    // A positive LOGFONT height specifies the whole cell, including leading.
+    if (height > 0) {
+        UIFont *f = g_fonts[slot];
+        CGFloat cell = f.ascender-f.descender;
+        if (cell > 0) g_fonts[slot] = [f fontWithSize:height*f.pointSize/cell];
+    }
     if (slot == g_font_count) ++g_font_count;
     return fontBase + (uint32_t)slot;
 }
@@ -634,7 +708,8 @@ static bool classMatches(unsigned idx, uint32_t ident, NSString *name) {
 }
 
 static uint32_t registerClassImpl(uint32_t proc, uint32_t instance, uint32_t style, uint32_t cursor, NSString *name) {
-    if (!proc || !pe2_is_program_code(proc) || !name.length) { set_last_error(87); return 0; }
+    if (getenv("PE2_TRACE")) fprintf(stderr, "UIKit RegisterClass %s proc=%#x default=%d instance=%#x\n", name.UTF8String, proc, isDefaultProc(proc), instance);
+    if (!proc || (!pe2_is_program_code(proc) && !isDefaultProc(proc)) || !name.length) { set_last_error(87); return 0; }
     for (unsigned i = 0; i < g_class_count; ++i) {
         if ([g_classes[i].name caseInsensitiveCompare:name] == NSOrderedSame && g_classes[i].instance == instance) {
             set_last_error(1410);
@@ -805,9 +880,18 @@ NATIVE(user32, ClipCursor, 1) {
     g_seen.clipped = a[0] != 0;
     if (a[0]) memcpy(g_seen.clip, P(a[0]), sizeof g_seen.clip);
     pthread_mutex_unlock(&g_qlock);
+    requestMouseMode();
     return 1;
 }
-NATIVE(user32, SetCursor, 1) { return a[0]; }
+NATIVE(user32, SetCursor, 1) {
+    pthread_mutex_lock(&g_qlock);
+    uint32_t prev=cursorShape;
+    cursorShape=a[0];
+    pthread_mutex_unlock(&g_qlock);
+    if (prev!=a[0] && getenv("PE2_TRACE_MOUSE")) fprintf(stderr,"mouse: cursor shape=%#x\n",a[0]);
+    if (prev!=a[0]) requestMouseMode();
+    return prev;
+}
 NATIVE(user32, SystemParametersInfoA, 4) { return 1; }
 
 static uint32_t getWindowLongImpl(uint32_t hwnd, int32_t idx) {
@@ -937,7 +1021,9 @@ NATIVE(user32, GetCursorPos, 1) {
 NATIVE(user32, SetCursorPos, 2) {
     pthread_mutex_lock(&g_qlock);
     g_cursor_x = (int32_t)a[0]; g_cursor_y = (int32_t)a[1];
+    bool wasRecentering=g_seen.count>=4;
     pointer_set(&g_seen, g_cursor_x, g_cursor_y, CACurrentMediaTime());
+    if (wasRecentering!=(g_seen.count>=4)) requestMouseMode();
     pthread_mutex_unlock(&g_qlock);
     return 1;
 }
@@ -945,12 +1031,17 @@ NATIVE(user32, GetInputState, 0) {
     pthread_mutex_lock(&g_qlock);
     bool any = false;
     for (size_t i = 0; i < g_qcount; ++i)
-        if ((g_queue[i].message >= 0x200 && g_queue[i].message <= 0x20e) ||
+        if (g_queue[i].message == 0xff || (g_queue[i].message >= 0x200 && g_queue[i].message <= 0x20e) ||
             (g_queue[i].message >= 0x100 && g_queue[i].message <= 0x108)) { any = true; break; }
     pthread_mutex_unlock(&g_qlock);
     return any;
 }
-NATIVE(user32, ShowCursor, 1) { g_cursor_show_count += a[0] ? 1 : -1; return (uint32_t)g_cursor_show_count; }
+NATIVE(user32, ShowCursor, 1) {
+    pthread_mutex_lock(&g_qlock);
+    int n=(g_cursor_show_count+=a[0]?1:-1);
+    pthread_mutex_unlock(&g_qlock);
+    requestMouseMode(); return (uint32_t)n;
+}
 NATIVE(user32, ChangeDisplaySettingsA, 2) {
     if (!a[0]) { g_display_w = g_screen_w; g_display_h = g_screen_h; return 0; }
     const uint8_t *mode = P(a[0]);
@@ -985,6 +1076,7 @@ NATIVE(user32, FindWindowA, 2) {
 NATIVE(user32, FindWindowW, 2) { return a[1] ? 0 : n_user32_FindWindowA(a); }
 
 static uint32_t showMessageBox(NSString *title, NSString *message, uint32_t flags) {
+    if (getenv("PE2_TRACE")) fprintf(stderr,"UIKit MessageBox: %s | %s\n", title.UTF8String, message.UTF8String);
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block uint32_t choice = 1;
     unsigned style = flags & 0xfu;
@@ -1049,8 +1141,7 @@ NATIVE(user32, DefWindowProcA, 4) {
    mouse movement) to the previous guest procedure, just as on the Mac. */
 NATIVE(user32, CallWindowProcA, 5) {
     if (!a[0]) return 0;
-    if (a[0] == pe2_native_addr("user32.dll", "DefWindowProcA") ||
-        a[0] == pe2_native_addr("user32.dll", "DefWindowProcW"))
+    if (isDefaultProc(a[0]))
         return n_user32_DefWindowProcA(a + 1);
     return (uint32_t)pe2_callback(a[0], a + 1, 4);
 }

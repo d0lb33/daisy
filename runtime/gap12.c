@@ -56,7 +56,14 @@ NATIVE(kernel32, HeapSetInformation, 4) { return 1; }
 NATIVE(kernel32, SetThreadPriorityBoost, 2) { return 1; }
 NATIVE(kernel32, SetSearchPathMode, 1) { return 1; }
 NATIVE(kernel32, SetProcessDEPPolicy, 1) { return 1; }
-NATIVE(kernel32, FlushInstructionCache, 3) { return 1; }
+NATIVE(kernel32, FlushInstructionCache, 3) {
+#ifdef __aarch64__
+    extern int pe2_slot_flush(uint32_t,uint32_t);
+    int e=pe2_slot_flush(a[1],a[2]);
+    if (e) { set_last_error(e); return 0; }
+#endif
+    return 1;
+}
 NATIVE(kernel32, SetThreadExecutionState, 1) { return 0x80000000u; }   /* the previous state: ES_CONTINUOUS */
 NATIVE(kernel32, AttachConsole, 1) { set_last_error(6); return 0; }     /* a program started from the Mac has no parent console */
 /* win.ini: none exists, so every value is the caller's default */
@@ -227,12 +234,16 @@ NATIVE(shlwapi, PathFindExtensionW, 1) { if (!a[0]) return 0; const uint16_t *p 
     for (; *q; q++) { if (psep(*q) || *q == ' ') d = 0; else if (*q == '.') d = q; } return a[0] + 2 * (uint32_t)((d ? d : q) - p); }
 NATIVE(shlwapi, PathFindExtensionA, 1) { if (!a[0]) return 0; const char *p = P(a[0]), *q = p, *d = 0;
     for (; *q; q++) { if (psep((uint8_t)*q) || *q == ' ') d = 0; else if (*q == '.') d = q; } return a[0] + (uint32_t)((d ? d : q) - p); }
-/* the module list a program asks for itself (luanti): the main program only */
+/* PSAPI enumerates guest images and the Windows API providers in this process. */
 extern uint32_t pe2_exe_base;
 uint32_t pe2_k32_enummods(const uint32_t *a) {   /* (process, modules, bytes, bytes needed) */
-    uint32_t pe2_module_bases(uint32_t *, uint32_t); uint32_t b[64], n = pe2_module_bases(b, 64);
-    if (a[3]) *(uint32_t *)P(a[3]) = 4 * n; if (a[1]) for (uint32_t i = 0; i < n && 4 * (i + 1) <= a[2]; i++) ((uint32_t *)P(a[1]))[i] = b[i];
-    return 1; }
+    uint32_t pe2_module_bases(uint32_t *, uint32_t);
+    if (a[0]!=0xffffffffu) { set_last_error(6); return 0; }
+    if (!a[3] || (a[2] && !a[1])) { set_last_error(87); return 0; }
+    uint32_t n=pe2_module_bases(a[1] ? P(a[1]) : NULL, a[2]/4);
+    *(uint32_t *)P(a[3])=4*n;
+    return 1;
+}
 uint32_t pe2_k32_modinfo(const uint32_t *a) {      /* (process, module, MODULEINFO {base, size, entry}, cb) */
     int pe2_module_info(uint32_t, uint32_t *, uint32_t *); uint32_t sz, en, h = a[1] ? a[1] : pe2_exe_base;
     if (a[3] < 12 || !pe2_module_info(h, &sz, &en)) { set_last_error(6); return 0; }

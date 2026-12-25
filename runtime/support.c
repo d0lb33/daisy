@@ -33,14 +33,15 @@ int h_close(uint32_t h) { hslot *s = slot(h); if (!s) return 0; s->type = 0; s->
 uint32_t wlen(const uint16_t *w) { uint32_t n = 0; while (w[n]) n++; return n; }
 char *w2u(const uint16_t *w) {
     if (!w) return 0;
-    uint32_t n = wlen(w); char *o = malloc(n * 3 + 1), *p = o;
+    uint32_t n = wlen(w); char *o = malloc((size_t)n * 3 + 1), *p = o;
+    if (!o) return NULL;
     for (uint32_t i = 0; i < n; i++) {
         uint32_t c = w[i];
         if (c >= 0xd800 && c < 0xdc00 && i + 1 < n) { c = 0x10000 + ((c - 0xd800) << 10) + (w[++i] - 0xdc00); }
         if (c < 0x80) *p++ = c;
         else if (c < 0x800) { *p++ = 0xc0 | c >> 6; *p++ = 0x80 | (c & 63); }
         else if (c < 0x10000) { *p++ = 0xe0 | c >> 12; *p++ = 0x80 | (c >> 6 & 63); *p++ = 0x80 | (c & 63); }
-        else { o = realloc(o, n * 4 + 8); *p++ = 0xf0 | c >> 18; *p++ = 0x80 | (c >> 12 & 63); *p++ = 0x80 | (c >> 6 & 63); *p++ = 0x80 | (c & 63); }
+        else { /* A surrogate pair needs four of its six reserved bytes. */ *p++ = 0xf0 | c >> 18; *p++ = 0x80 | (c >> 12 & 63); *p++ = 0x80 | (c >> 6 & 63); *p++ = 0x80 | (c & 63); }
     }
     *p = 0; return o;
 }

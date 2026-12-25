@@ -35,7 +35,7 @@ def build_arm64():
         if min(va for _, va, _, _, _ in segs0) < 0x1000:
             span = max(va + vs for _, va, vs, _, _ in segs0)
             slide, next_base = next_base, next_base + max(0x1000000, (span + 0xffffff) & ~0xffffff)
-            if next_base > 0x1f000000: sys.exit('the images do not fit below the stub area (0x1f000000)')
+            if next_base > 0x1e800000: sys.exit('the images do not fit below the stub area (0x1e800000)')
         r = subprocess.run([sys.executable, '-I', '-B', H + '/pe2mac/macho32.py', path, f'm{k}', f'{out}/m{k}.s'] + (['--slide', hex(slide)] if slide else []), capture_output=True, text=True)
         print(r.stdout.strip() or r.stderr.strip())
         if r.returncode: sys.exit(1)
@@ -49,7 +49,7 @@ def build_arm64():
         for seg, va, vs, fo, fs in img.segments:
             if not vs: continue
             if any(va < b and a < va + vs for a, b in used): sys.exit(f'{os.path.basename(path)}: its segment {seg} overlaps another image')
-            if va < 0xa0000000 and va + vs > 0x1f000000: sys.exit(f'{os.path.basename(path)}: its segment {seg} is in the window\'s stubs or heap ({va:#x}): not supported yet')
+            if va < 0xa0000000 and va + vs > 0x1e800000: sys.exit(f'{os.path.basename(path)}: its segment {seg} is in the window\'s stubs or heap ({va:#x}): not supported yet')
             used.append((va, va + vs))
         rw = MRewriter(img, f'm{k}'); rw.discover()
         lf = lift_a64.Lifter(rw, 32); d = f'{out}/lift{k}'; os.makedirs(d, exist_ok=True)

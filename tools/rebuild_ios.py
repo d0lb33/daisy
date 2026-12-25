@@ -42,7 +42,7 @@ ABI = [HERE / "runtime/arm64" / h for h in ("x86cpu.h", "pinned.h")]   # the hea
 
 STATE32 = "guest32.json"
 ABI32 = ABI + [HERE / "runtime/pe2.h"]
-TOP32 = 0x1f000000   # tools/build_ios.py puts 32-bit modules below this
+TOP32 = 0x1e800000   # tools/build_ios.py puts 32-bit modules below this
 
 FULL = "build again with tools/build_ios.py"
 

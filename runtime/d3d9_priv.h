@@ -98,6 +98,7 @@ typedef struct {
     dstate s; sblock *rec; d9_light_entry *lights;
     uint32_t pp[14]; gp hwnd;
     res *bb, *ds_auto, *rt[4], *ds;
+    id<MTLTexture> clearTile;
     float clear_color[4]; float clear_z; uint32_t clear_stencil; int clear_flags;
     int in_scene;
     NSMutableDictionary *libs, *pipes, *dss, *samplers, *fvfdecls;

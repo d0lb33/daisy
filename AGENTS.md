@@ -40,6 +40,12 @@ Fix shared sources or the generator. Regenerate projects in a fresh output direc
 
 `private/` holds everything about a game that must not be published: installers, game folders, zips, IPAs with their symbols, logs, mods and port work folders. Git ignores it. Keep one folder per title, `private/games/<title>`, named like its file in `games/`, and keep the table of current builds in `private/README.md` up to date. Put new game files there and not in Downloads. Never change what is in `original/` or `source/`. Git does not back this folder up: do not run `git clean -x` here, and do not remove this checkout while the folder has files in it.
 
+### Game files and DLL compatibility
+
+- Preserve all user-supplied game files in private staging directories under `private/games/<title>/work/`. Keep a complete, byte-for-byte baseline with the supplied filenames and relative paths. Use separate working copies for test variants.
+- Support compatibility testing with original, modified, and user-provided DLLs. Do not silently exclude, replace, or substitute supplied libraries during staging, translation, packaging, or loading. Disclose any change and its reason, including when automatic discovery skips a DLL or a native runtime implementation takes precedence.
+- Record technical incompatibilities in the private port record. Identify the build, the DLL variant tested, which implementation actually loaded, and the observed failure. Label previous exclusions, substitutions, and workarounds as decisions for those tests. Document permanent project requirements separately and explain their basis.
+
 ## Build and test
 
 Use Apple silicon, Xcode and Python with Capstone. IPA export needs Python 3.11+. The installed DAISY app includes a compatible interpreter. A trusted `port.args` contains one argument per line, starting with the EXE and either the complete DLL list or `--auto`. Run from the checkout root.
@@ -54,7 +60,7 @@ PYTHON="$py" tests/ios/ports.sh
 The SDK smoke test builds both PE formats for both SDKs, checks the device archives and rejects simulator packaging. Use `tests/ios/touch_ui.sh <booted-UDID>` for UIKit routing, simultaneous input and log recovery. For shared PE32 runtime changes run the Mac fixtures listed at the end of the porting guide. Use the bundled 64-bit Counter demo for a standalone GUI check.
 
 - Compile with the correct SDK for each target. PE32 `--sdk both` emits separate projects. PE32+ emits one dual-SDK project. `--device-family universal` controls phone and tablet support.
-- After a change in `ios/`, `runtime/` or `w64/`, use `tools/rebuild_ios.py <project folder> build` on the existing project, 32-bit or 64-bit. It takes seconds and keeps the translated game. Translate again only when the translator or a CPU header changed. The tool says so.
+- After a change in `ios/`, `runtime/` or `w64/`, use `tools/rebuild_ios.py <project folder> build` on the existing project, 32-bit or 64-bit. It keeps the translated game. When switching DLL variants, verify that cached translations match the selected files. Retranslate affected modules when guest code, the translator, or a CPU header changes.
 - Use `--external-data` for repeated device installs of a large game. Keep the bundle ID, signing team and `--name` so the imported files survive.
 - Use `--shader-recipes` for captured PE32 D3D9 workloads. Keep on-demand compilation for unseen variants. Preserve the encoder and earlier transient allocations when a draw fills a buffer.
 - Preserve XInput player one when the overlay fades. Route touches between controls to the game. Confirm the guest reads input and changes state. Test a physical controller separately.

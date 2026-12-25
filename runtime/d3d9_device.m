@@ -717,6 +717,7 @@ COM(IDirect3DDevice9, Reset, 2) {
     @autoreleasepool { DEV; uint32_t ppv[14]; pp_in(ppv, P(a[1])); uint32_t *pp = ppv;
     fprintf(stderr, "d3d: Reset %ux%u fmt %u windowed %u\n", pp[0], pp[1], pp[2], pp[8]);
     cmd_commit(d, 1);
+    [d->clearTile release]; d->clearTile=nil;
     memcpy(d->pp, pp, 56);
     cmd_begin(d);
     for (int i = 1; i < 4; i++) d->rt[i] = 0;
@@ -902,8 +903,21 @@ COM(IDirect3DDevice9, GetRenderTargetData, 3) {
     return 0; }
 }
 COM(IDirect3DDevice9, GetFrontBufferData, 3) { return D3D_OK; }
+#include "d3d9_rect_clear.inc"
 COM(IDirect3DDevice9, ColorFill, 4) {
     @autoreleasepool { DEV; res *s = R(a[1]); uint32_t c = a[3];
+    if (!s || !s->parent) return D3DERR_INVALIDCALL;
+    if (a[2]) {
+        d9_box box; memcpy(&box,P(a[2]),sizeof box);
+        box=d9_intersect(box,d9_clip_clear(s->w,s->h,NULL,NULL));
+        if (d9_empty(box)) return D3D_OK;
+        if (box.l || box.t || box.r!=s->w || box.b!=s->h) {
+            enc_end(d); cmd_begin(d);
+            if (!d9_fill_box(d->cmd,s->parent->tex,s->face,s->level,&d->clearTile,box,c)) return D3DERR_INVALIDCALL;
+            s->parent->gpu_dirty=1;
+            return D3D_OK;
+        }
+    }
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = s->parent->tex; rp.colorAttachments[0].level = s->level; rp.colorAttachments[0].slice = s->face;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -957,12 +971,49 @@ COM(IDirect3DDevice9, Clear, 7) {
     @autoreleasepool { DEV;
     uint32_t flags = a[3], c = a[4];
     if (!d->ds) flags &= 1; else if (!d->ds->fi->stencil) flags &= 3;
+    if (a[1] && !a[2]) return D3DERR_INVALIDCALL;
+#ifndef DAISY_W64
+    if (a[2]+(uint64_t)a[1]*sizeof(d9_box) > (1ull<<32)) return D3DERR_INVALIDCALL;
+#else
+    if (a[1] > UINT32_MAX || a[1] > (UINT64_MAX-a[2])/sizeof(d9_box)) return D3DERR_INVALIDCALL;
+#endif
+    res *rt=d->rt[0];
+    if ((flags&1) && rt) {
+        d9_box clip=d9_clip_clear(rt->w,rt->h,d->s.vp,d->s.rs[174]?d->s.scissor:NULL);
+        if (d9_empty(clip)) return D3D_OK;
+        uint32_t n=a[1]?a[1]:1;
+        d9_box first=clip;
+        if (a[1]) {
+            d9_box rect; memcpy(&rect,P(a[2]),sizeof rect);
+            first=d9_intersect(clip,rect);
+        }
+        if (first.l || first.t || first.r!=rt->w || first.b!=rt->h) {
+            enc_end(d); cmd_begin(d);
+            for (uint32_t j=0;j<n;++j) {
+                d9_box box=first;
+                if (j) {
+                    d9_box rect; memcpy(&rect,(const uint8_t*)P(a[2])+sizeof rect*j,sizeof rect);
+                    box=d9_intersect(clip,rect);
+                }
+                if (d9_empty(box)) continue;
+                for (int i=0;i<4;++i) if (d->rt[i]) {
+                    res *t=d->rt[i];
+                    d9_box region=d9_intersect(box,d9_clip_clear(t->w,t->h,NULL,NULL));
+                    if (!d9_fill_box(d->cmd,t->parent->tex,t->face,t->level,&d->clearTile,region,c)) return D3DERR_INVALIDCALL;
+                    t->parent->gpu_dirty=1;
+                }
+                static int logged;
+                if (!logged && getenv("PE2_TRACE")) { logged=1; fprintf(stderr,"d3d: clipped colour clear [%d,%d,%d,%d] on %ux%u\n",box.l,box.t,box.r,box.b,rt->w,rt->h); }
+            }
+            flags &= ~1u;
+            if (!flags) return D3D_OK;
+        }
+    }
     enc_end(d);
     d->clear_flags |= flags & 7;
     if (flags & 1) { d->clear_color[0] = ((c >> 16) & 255) / 255.0f; d->clear_color[1] = ((c >> 8) & 255) / 255.0f; d->clear_color[2] = (c & 255) / 255.0f; d->clear_color[3] = (c >> 24) / 255.0f; }
     if (flags & 2) d->clear_z = f_of(a[5]);
     if (flags & 4) d->clear_stencil = a[6];
-    if (a[1]) { static int w; if (!w++) fprintf(stderr, "d3d: Clear with %u rects treated as a full clear\n", a[1]); }
     { extern uint64_t pe2_frame_no(void); static long dl = -2; if (dl == -2) dl = getenv("PE2_DRAWLOG_FRAME") ? atol(getenv("PE2_DRAWLOG_FRAME")) : -1;
       if (dl >= 0 && pe2_frame_no() == (uint64_t)dl) fprintf(stderr, "clear: flags %u color %08x rt %s %ux%u\n", a[3], c, d->rt[0] == d->bb ? "BB" : "offscreen", d->rt[0]->w, d->rt[0]->h); }
     begin_pass(d);

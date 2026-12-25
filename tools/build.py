@@ -320,7 +320,7 @@ def main():
             mb = base; base = (base + size + 0xffff) & ~0xffff
         jobs.append((path, prefix(name), mb, os.path.join(outdir, prefix(name))))
         regs.append((os.path.basename(path), prefix(name), size, os.path.relpath(path, gamedir).replace(os.sep, '/')))
-    if base > 0x1f000000: raise SystemExit('modules do not fit below 0x1f000000')
+    if base > 0x1e800000: raise SystemExit('modules do not fit below 0x1e800000')
     # Each rewriter holds about 400 bytes of memory per byte of the module it rewrites (measured: a 16.6 MB program
     # peaked at 6.5 GB). One worker per core on a big game used more memory than the Mac has and froze it, so the
     # workers together are kept under half the Mac's memory, and the biggest module may run alone.

@@ -14,12 +14,17 @@
 #include <poll.h>
 #include "ZipFS.h"
 
-typedef struct { int fd; int isdir; char *path; char *wpath; } fobj;   /* wpath: the full Windows name it was opened by */
+typedef struct { int fd; int isdir; char *path; char *wpath; struct nt_scan *scan; } fobj;   /* wpath: the full Windows name it was opened by */
 static uint32_t g_std[3];
 static int trace(void) { static int t = -1; if (t < 0) t = getenv("PE2_TRACE") != 0; return t; }
 
 int file_fd(uint32_t h) { fobj *f = h_get(h, H_FILE); return f ? f->fd : -1; }
-void file_close(uint32_t h) { fobj *f = h_get(h, H_FILE); if (f && f->fd > 2) close(f->fd); }
+static void nt_scan_close(fobj *);
+void file_close(uint32_t h) {
+    fobj *f=h_get(h,H_FILE);
+    if (f && f->isdir) nt_scan_close(f);
+    if (f && f->fd>2) close(f->fd);
+}
 static uint32_t std_handle(int i) {
     if (!g_std[i]) { fobj *f = calloc(1, sizeof *f); f->fd = i; g_std[i] = h_new(H_FILE, f); }
     return g_std[i];
@@ -204,6 +209,9 @@ static uint32_t attrs_of(struct stat *s, const char *name) {
     if (name && name[0] == '.' && name[1] && name[1] != '.') r |= 2;
     return r;
 }
+#include "nt_file_attributes.inc"
+#include "nt_file_open.inc"
+#include "nt_guest_loader.inc"
 NATIVE(kernel32, GetFileInformationByHandle, 2) {
     fobj *f = h_get(a[0], H_FILE); struct stat s; if (!f || fstat(f->fd, &s)) return 0;
     uint32_t *o = P(a[1]); memset(o, 0, 52);
@@ -308,6 +316,7 @@ static int wild(const char *p, const char *s) {
     }
     return !*s;
 }
+#include "nt_directory.inc"
 static int find_next(findobj *fo, uint8_t *out, int wide) {
     struct dirent *e;
     while ((e = daisy_mod_next(fo->d))) {

@@ -1,4 +1,4 @@
-"""steam_sdk.py <kit folder>: makes the Steam bridge's tables (w64/steam_gen.h, w64/steam_structs.h) on this Mac.
+"""steam_sdk.py <kit folder>: makes the Steam bridge's tables (w64/steam_gen.h, w64/steam_structs.h, w64/steam_widths.h) on this Mac.
 
 DAISY does not include Valve's files. The interface tables the bridge is generated from are part of Valve's Proton
 (lsteamclient), which Valve publishes under its own Steamworks license, so they are downloaded here, from Valve's own
@@ -52,7 +52,7 @@ FILES = {
     'winISteamUtils.c': '3d780dc345a9bad9ed35c535b1877a0b78d917168c745efe8f69d71c7689db87',
     'winISteamVideo.c': 'b04c7fcfdf023e02488d53ce5c9acf1c3f7ec1a913f7a6c4871be14d8ed17265',
 }
-OUTS = ('steam_gen.h', 'steam_structs.h')
+OUTS = ('steam_gen.h', 'steam_structs.h', 'steam_widths.h')
 
 
 def main():

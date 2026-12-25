@@ -59,14 +59,14 @@ class MacSteam:
         self.initialized = False
         self.restart = self.bind("SteamAPI_RestartAppIfNecessary", ctypes.c_bool, ctypes.c_uint32)
         self.init = self.bind("SteamAPI_InitFlat", ctypes.c_int, ctypes.c_void_p)
-        self.utils = self.bind("SteamAPI_SteamUtils_v011", ctypes.c_void_p)
+        self.utils = self.bind("SteamAPI_SteamUtils_v011" if hasattr(self.lib, "SteamAPI_SteamUtils_v011") else "SteamAPI_SteamUtils_v010", ctypes.c_void_p)
         self.get_id = self.bind("SteamAPI_ISteamUtils_GetAppID", ctypes.c_uint32, ctypes.c_void_p)
         self.create_interface = self.bind("SteamInternal_CreateInterface", ctypes.c_void_p, ctypes.c_char_p)
         self.get_user = self.bind("SteamAPI_GetHSteamUser", ctypes.c_int32)
         self.find_user = self.bind("SteamInternal_FindOrCreateUserInterface", ctypes.c_void_p, ctypes.c_int32, ctypes.c_char_p)
         self.client = self.user = self.apps = self.input = None
         self.input_started = False
-        self.current_user = self.bind("SteamAPI_SteamUser_v024", ctypes.c_void_p)
+        self.current_user = self.bind("SteamAPI_SteamUser_v024" if hasattr(self.lib, "SteamAPI_SteamUser_v024") else "SteamAPI_SteamUser_v023", ctypes.c_void_p)
         self.get_steam_id = self.bind("SteamAPI_ISteamUser_GetSteamID", ctypes.c_uint64, ctypes.c_void_p)
         self.subscribed_app = self.bind("SteamAPI_ISteamApps_BIsSubscribedApp", ctypes.c_bool, ctypes.c_void_p, ctypes.c_uint32)
         self.app_owner = self.bind("SteamAPI_ISteamApps_GetAppOwner", ctypes.c_uint64, ctypes.c_void_p)

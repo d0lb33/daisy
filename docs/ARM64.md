@@ -75,8 +75,16 @@ at exec, and with the normal page zero nothing can be mapped below 4 GB (`mmap` 
 The x86-64 path's identity mapping is impossible natively. So guest memory is a 4 GB window at `pe2_mem`, 4 GB aligned
 (guest address `x` is host `pe2_mem + x`). Generated code addresses memory as `M + (uint32_t)addr`, which arm64 encodes
 as one `ldr w, [xM, wA, uxtw]`, and 32-bit wraparound is exact. The first 64 KB of the window is inaccessible, so a null
-pointer faults as on Windows. The layout inside the window is the x86-64 path's: modules from 0x01000000, stubs at
-0x1f000000, the heap 0x20000000-0x9f000000.
+pointer faults as on Windows. PE32 translated modules must fit below 0x1e800000.
+The next 8 MiB hold readable PE headers and exports for runtime DLLs. Dispatch slots start at 0x1f000000 and
+the heap occupies 0x20000000-0x9f000000. Recheck the image range when reusing a cached translation.
+The ARM64 dispatcher accepts a changed slot only if its destination is a loaded, translated guest block.
+The guest window contains data and the host code stays unchanged.
+
+On Catalyst and iOS Simulator, PE32 uses standard floating-point signs and software SSE NaN handling.
+This preserves integer masks that Clang constructs by negating a NaN bit pattern. Use
+`-DPE2_GUEST_STANDARD_SIGNS=1` on other PE32 ARM64 targets that need the same behavior.
+Recompile both the runtime and lifted C files together when changing this setting.
 
 **The runtime sees the same addresses.** `runtime/pe2.h` keeps its two macros: `P(x)` (guest to host) becomes
 `pe2_mem + x`, and `A32(p)` (host to guest) stays a truncation for any pointer into the window, because the window is

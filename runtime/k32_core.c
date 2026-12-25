@@ -50,12 +50,22 @@ NATIVE(kernel32, GlobalFree, 1) { lo_free(P(a[0])); return 0; }
 NATIVE(kernel32, GlobalLock, 1) { return a[0]; }
 NATIVE(kernel32, GlobalUnlock, 1) { return 1; }
 
-typedef struct { uint32_t base, size; } resv;
+typedef struct { uint32_t base, size, protect; } resv;
 static resv g_resv[16384]; static uint32_t g_nresv;
 static pthread_mutex_t g_vl = PTHREAD_MUTEX_INITIALIZER;
 static resv *resv_find(uint32_t addr) {
     for (uint32_t i = 0; i < g_nresv; i++) if (addr >= g_resv[i].base && addr < g_resv[i].base + g_resv[i].size) return &g_resv[i];
     return 0;
+}
+/* Only recognize saved guest entry records inside a live allocation.
+   Read under the reservation lock so VirtualFree cannot race the copy. */
+int pe2_read_guest_record(uint32_t addr, uint8_t record[10]) {
+    pthread_mutex_lock(&g_vl);
+    resv *r=resv_find(addr);
+    int ok=r && (r->protect&0xf0u) && r->size-(addr-r->base)>=10;
+    if (ok) memcpy(record,P(addr),10);
+    pthread_mutex_unlock(&g_vl);
+    return ok;
 }
 NATIVE(kernel32, VirtualAlloc, 4) {
     if (a[1] == 0 || a[1] > 0x7fff0000u) { set_last_error(8); return 0; }
@@ -75,7 +85,7 @@ NATIVE(kernel32, VirtualAlloc, 4) {
     uint32_t base = pages_alloc(size);
     if (!base) { set_last_error(8); return 0; }
     pthread_mutex_lock(&g_vl);
-    if (g_nresv < 16384) g_resv[g_nresv++] = (resv){base, size};
+    if (g_nresv < 16384) g_resv[g_nresv++] = (resv){base, size, a[3]};
     pthread_mutex_unlock(&g_vl);
     return base;
 }
@@ -108,7 +118,18 @@ static int in_own_code(uint32_t a, uint32_t n) {
     }
     return a >= g_txt_lo && (uintptr_t)a + n <= g_txt_hi;
 }
+extern int pe2_dispatch_overlap(uint32_t, uint32_t);
+extern int pe2_native_region(uint32_t, uint32_t *);
 NATIVE(kernel32, VirtualProtect, 4) {
+    if (pe2_dispatch_overlap(a[0],a[1]) || (!a[1] && pe2_dispatch_overlap(a[0],1))) {
+        extern int pe2_slot_protect(uint32_t,uint32_t,uint32_t,uint32_t *);
+        if (a[3]<65536 || a[3]>PE2_HEAP_HI-4) { set_last_error(87); return 0; }
+        uint32_t old;
+        int e=pe2_slot_protect(a[0],a[1],a[2],&old);
+        if (e) { set_last_error(e); return 0; }
+        memcpy(P(a[3]),&old,4);
+        return 1;
+    }
     uint32_t addr = a[0], len = a[1], np = a[2];
     if (len && len <= 0x10000 && in_own_code(addr, len)) {
         uint32_t lo = addr & ~0xfffu, hi = (addr + len + 0xfff) & ~0xfffu;
@@ -154,6 +175,8 @@ NATIVE(kernel32, VirtualProtect, 4) {
     if (a[3]) *(uint32_t *)P(a[3]) = 4; return 1;
 }
 NATIVE(kernel32, VirtualQuery, 3) {
+    if (!a[1] || a[2] < 28) { set_last_error(87); return 0; }
+    if (pe2_native_region(a[0], P(a[1]))) return 28;
     uint32_t *m = P(a[1]); uint32_t page = a[0] & ~0xfffu;
     pthread_mutex_lock(&g_vl); resv *r = resv_find(a[0]); pthread_mutex_unlock(&g_vl);
     m[0] = page; m[1] = r ? r->base : page; m[2] = 4;
@@ -566,7 +589,9 @@ NATIVE(kernel32, DuplicateHandle, 7) {
     if (a[3]) *(uint32_t *)P(a[3]) = src;
     return 1;
 }
+#include "guest_imports.inc"
 NATIVE(kernel32, CloseHandle, 1) {
+    if (h_type(a[0])==H_THREAD_SNAPSHOT) free(h_get(a[0],H_THREAD_SNAPSHOT));
     int t = h_type(a[0]);
     if (t == H_FILE) { extern void file_close(uint32_t); file_close(a[0]); }
     if (!h_close(a[0])) { set_last_error(6); return 0; }
@@ -704,10 +729,19 @@ static uint32_t modfilename(uint32_t h, char *out, uint32_t cap) {
     const char *n = pe2_module_name(h ? h : pe2_exe_base);
     if (!n) { set_last_error(126); return 0; }
     char tmp[300]; int k = snprintf(tmp, sizeof tmp, "%s\\%s", pe2_gamedir_win, pe2_module_rel(n));
-    if (strcasecmp(n + strlen(n) - 4, ".exe") && strcasecmp(n + strlen(n) - 4, ".dll")) k = snprintf(tmp, sizeof tmp, "C:\\WINDOWS\\system32\\%s", n);
+    extern int pe2_is_system_image(uint32_t);
+    if (pe2_is_system_image(h)) k = snprintf(tmp, sizeof tmp, "C:\\WINDOWS\\system32\\%s", n);
     if (!cap) return 0;
     snprintf(out, cap, "%s", tmp);
     return (uint32_t)k < cap ? (uint32_t)k : cap;
+}
+/* Only the current process can be opened. Use the requested module's guest path. */
+NATIVE(psapi, GetModuleFileNameExA, 4) {
+    if (a[0] != 0xffffffffu) { set_last_error(6); return 0; }
+    if (!a[2] || !a[3]) { set_last_error(87); return 0; }
+    uint32_t len=modfilename(a[1], P(a[2]), a[3]);
+    if (getenv("PE2_TRACE_MODULES") && len) fprintf(stderr,"psapi: %#x %s\n",a[1],(char*)P(a[2]));
+    return len;
 }
 NATIVE(kernel32, GetModuleFileNameA, 3) { return modfilename(a[0], P(a[1]), a[2]); }
 NATIVE(kernel32, GetModuleFileNameW, 3) { char t[300]; uint32_t n = modfilename(a[0], t, sizeof t); if (!n) return 0; return u2w(t, P(a[1]), a[2]); }
@@ -1117,3 +1151,13 @@ NATIVE(kernel32, DeleteTimerQueueTimer, 3) {
     pthread_mutex_lock(&g_mmt_l); mmt *t = g_mmt; while (t && t->id != a[1]) t = t->next; if (t) t->stop = 1; pthread_mutex_unlock(&g_mmt_l);
     return t != 0;
 }
+
+/* ntdll and kernel32 share the same guest heap, thread environment and errors. */
+NATIVE(ntdll, RtlGetProcessHeap, 0) { return n_kernel32_GetProcessHeap(a); }
+NATIVE(ntdll, RtlAllocateHeap, 3) { return n_kernel32_HeapAlloc(a); }
+NATIVE(ntdll, RtlReAllocateHeap, 4) { return n_kernel32_HeapReAlloc(a); }
+NATIVE(ntdll, RtlFreeHeap, 3) { return n_kernel32_HeapFree(a); }
+NATIVE(ntdll, RtlSizeHeap, 3) { return n_kernel32_HeapSize(a); }
+NATIVE(ntdll, RtlGetLastWin32Error, 0) { return n_kernel32_GetLastError(a); }
+NATIVE(ntdll, RtlSetLastWin32Error, 1) { return n_kernel32_SetLastError(a); }
+NATIVE(ntdll, RtlUnwind, 4) { return n_kernel32_RtlUnwind(a); }
