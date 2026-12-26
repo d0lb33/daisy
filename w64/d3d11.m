@@ -293,17 +293,26 @@ static id<MTLTexture> tview(obj *r, uint32_t fmt, MTLTextureType ty, uint32_t m,
     return [r->tex newTextureViewWithPixelFormat:pf textureType:ty levels:NSMakeRange(m, nm) slices:NSMakeRange(s, ns)]; }
 /* what a view made without a description describes: the whole resource */
 static void defdesc(obj *o, obj *r, uint32_t f, int srv) { o->desc[0] = f; if (r->kind == K_BUF) { o->desc[1] = 1; o->desc[3] = r->size / (r->stride ? r->stride : 4); return; } int ms = r->samples > 1, ar = r->arr > 1; uint32_t ds = r->dim; if (srv) { o->desc[1] = r->dim == 3 ? 8 : r->misc & 4 ? (r->arr > 6 ? 10 : 9) : r->dim == 1 ? 2 + ar : ms ? 6 + ar : 4 + ar; o->desc[2] = 0; o->desc[3] = r->mips; o->desc[5] = r->misc & 4 ? r->arr / 6 : r->arr; } else { o->desc[1] = r->dim == 3 ? 8 : r->dim == 1 ? 2 + ar : ms ? 6 + ar : 4 + ar; o->desc[4] = r->dim == 3 ? r->d : r->arr; } }
+/* A typed view of a buffer is a texture over the memory the buffer had when it was made. Map with DISCARD and a whole
+   UpdateSubresource give the buffer other memory, and the view then has to follow: a shader read what the buffer held at
+   first (the light lists Farming Simulator 2019 fills for every frame). */
+static id<MTLTexture> buftex(obj *o) {
+    fmtinfo q = fi(o->vfmt, 0); MTLTextureDescriptor *td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:q.pf width:o->num resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead | (o->kind == K_UAV ? MTLTextureUsageShaderWrite : 0)];
+    return [o->res->buf newTextureWithDescriptor:td offset:(NSUInteger)o->first * q.bpp bytesPerRow:((NSUInteger)o->num * q.bpp + 255) & ~255ul]; }
+static id<MTLTexture> viewtex(obj *o) {
+    if (o->res->kind == K_BUF && o->tex && o->tex.buffer != o->res->buf) { [o->tex release]; o->tex = buftex(o); }
+    return o->tex; }
 M(ID3D11Device, CreateShaderResourceView, uint32_t, obj *t, obj *r, const uint32_t *d, obj **out) { POOL;
     if (!out) return 1; obj *o = view(K_SRV, "ID3D11ShaderResourceView", r); uint32_t dim = d ? d[1] : 0, f = d && d[0] ? d[0] : r->fmt; o->vfmt = f; if (d) memcpy(o->desc, d, 24); else defdesc(o, r, f, 1);
     if (r->kind == K_BUF) { o->first = d ? d[2] : 0; o->num = d ? d[3] : r->size / (r->stride ? r->stride : 4); o->vdim = 1;
-        if (f && !(r->misc & 0x60)) { fmtinfo q = fi(f, 0); MTLTextureDescriptor *td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:q.pf width:o->num resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead]; o->tex = [r->buf newTextureWithDescriptor:td offset:(NSUInteger)o->first * q.bpp bytesPerRow:((NSUInteger)o->num * q.bpp + 255) & ~255ul]; }
+        if (f && !(r->misc & 0x60)) o->tex = buftex(o);
         *out = o; return 0; }
     uint32_t m = 0, nm = r->mips, s = 0, ns = r->arr; MTLTextureType ty = r->tex.textureType;
     if (d) { m = d[2]; nm = d[3]; switch (dim) { case 2: case 4: ty = MTLTextureType2D; ns = 1; break; case 3: case 5: ty = MTLTextureType2DArray; s = d[4]; ns = d[5]; break; case 6: m = 0; nm = 1; break; case 7: m = 0; nm = 1; s = d[2]; ns = d[3]; break; case 8: ty = MTLTextureType3D; ns = 1; break; case 9: ty = MTLTextureTypeCube; ns = 6; break; case 10: ty = MTLTextureTypeCubeArray; s = d[4]; ns = d[5] == ~0u ? ~0u : d[5] * 6; break; } }
     if (nm == ~0u) nm = r->mips - m; if (ns == ~0u) ns = r->arr - s; o->vmip = m; o->vdim = dim; o->tex = tview(r, f, ty, m, nm, s, ns); if (!o->tex) return E_FAIL; *out = o; return 0; }
 M(ID3D11Device, CreateUnorderedAccessView, uint32_t, obj *t, obj *r, const uint32_t *d, obj **out) { POOL;
     if (!out) return 1; obj *o = view(K_UAV, "ID3D11UnorderedAccessView", r); uint32_t f = d && d[0] ? d[0] : r->fmt; o->vfmt = f; if (d) memcpy(o->desc, d, 20); else defdesc(o, r, f, 0);
-    if (r->kind == K_BUF) { o->first = d ? d[2] : 0; o->num = d ? d[3] : r->size / (r->stride ? r->stride : 4); if (f && !(r->misc & 0x60)) { fmtinfo q = fi(f, 0); MTLTextureDescriptor *td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:q.pf width:o->num resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite]; o->tex = [r->buf newTextureWithDescriptor:td offset:(NSUInteger)o->first * q.bpp bytesPerRow:((NSUInteger)o->num * q.bpp + 255) & ~255ul]; } *out = o; return 0; }
+    if (r->kind == K_BUF) { o->first = d ? d[2] : 0; o->num = d ? d[3] : r->size / (r->stride ? r->stride : 4); if (f && !(r->misc & 0x60)) o->tex = buftex(o); *out = o; return 0; }
     uint32_t m = d ? d[2] : 0, s = 0, ns = r->arr; MTLTextureType ty = r->tex.textureType; if (d && d[1] == 4) { ty = MTLTextureType2D; ns = 1; } if (d && d[1] == 5) { ty = MTLTextureType2DArray; s = d[3]; ns = d[4]; } o->vmip = m; o->tex = tview(r, f, ty, m, 1, s, ns); *out = o; return o->tex ? 0 : E_FAIL; }
 M(ID3D11Device, CreateRenderTargetView, uint32_t, obj *t, obj *r, const uint32_t *d, obj **out) { POOL;
     if (!out) return 1; obj *o = view(K_RTV, "ID3D11RenderTargetView", r); o->vfmt = d && d[0] ? d[0] : r->fmt; o->vcount = r->arr; if (d) memcpy(o->desc, d, 20); else defdesc(o, r, o->vfmt, 0);
@@ -630,7 +639,7 @@ static void bindstage(int s, id enc) {
     static id<MTLBuffer> zero; if (!zero) zero = [g_dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
     for (bnd *q = t->of[0], *z = q + t->n[0]; q < z; q++) { obj *o = g->cb[q->slot]; usebuf(s, enc, o ? o->buf : zero, o ? (NSUInteger)g->cbo[q->slot] * 16 : 0, q->at); }   /* SetConstantBuffers1 offsets count 16-byte constants */
     for (int k = 1; k < 3; k++) for (bnd *q = t->of[k], *z = q + t->n[k]; q < z; q++) { obj *o = k == 1 ? g->srv[q->slot] : (s == CS ? C.uav : C.ouav)[q->slot];
-        if (q->tex) usetex(s, enc, o ? o->tex : nil, q->at); else if (o) { usebuf(s, enc, o->res->buf, (NSUInteger)o->first * q->unit, q->at); lens[q->at] = o->num * q->unit; } }
+        if (q->tex) usetex(s, enc, o ? viewtex(o) : nil, q->at); else if (o) { usebuf(s, enc, o->res->buf, (NSUInteger)o->first * q->unit, q->at); lens[q->at] = o->num * q->unit; } }
     for (bnd *q = t->of[3], *z = q + t->n[3]; q < z; q++) { obj *o = g->samp[q->slot]; id<MTLSamplerState> ss = o ? o->ss : g_defsamp; int ix = q->at; if (E.smp[s][ix] == ss && ss) continue; E.smp[s][ix] = ss; ON(s, setVertexSamplerState:ss atIndex:ix, setFragmentSamplerState:ss atIndex:ix, setSamplerState:ss atIndex:ix); }
     int li = t->lens; if (li >= 0 && (E.lensat[s] != li + 1 || memcmp(lens, E.lens[s], sizeof lens))) { memcpy(E.lens[s], lens, sizeof lens); E.lensat[s] = li + 1; E.buf[s][li] = nil; ON(s, setVertexBytes:lens length:sizeof lens atIndex:li, setFragmentBytes:lens length:sizeof lens atIndex:li, setBytes:lens length:sizeof lens atIndex:li); } }
 /* a geometry shader that only passes vertices on and picks the slice is built into a second form of each vertex shader it fits */

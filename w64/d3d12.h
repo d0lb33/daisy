@@ -759,7 +759,7 @@ static void d11x(int indexed, uint32_t n, uint32_t ni, uint32_t first, int32_t b
     uint8_t *m = (uint8_t *)ring.contents + at; uint64_t ga = ring.gpuAddress + at; at += 20480; memset(m, 0, 20480); d11use(e, ring); uint64_t *ent = (uint64_t *)(m + 256); uint32_t ne = 0; uint8_t rt[1024] = {0};
     for (int j = 0; j < 5; j++) { stage *g = &C.s[d11st[j]]; uint64_t ta = ga + 256 + 24 * ne; memcpy(rt + rs->rp[2 * j].off, &ta, 8); int ms = 0; for (int i = 0; i < 128; i++) if (g->srv[i]) ms = i + 1;
         for (int i = 0; i < 14; i++) { obj *o = g->cb[i]; if (!o || !o->buf) continue; uint64_t off = (uint64_t)g->cbo[i] * 16, *v = ent + 3 * (ne + i); v[0] = o->buf.gpuAddress + off; v[2] = o->buf.length > off ? o->buf.length - off : 0; d11use(e, o->buf); }
-        for (int i = 0; i < ms; i++) { obj *o = g->srv[i], *rr = o ? o->res : 0; uint64_t *v = ent + 3 * (ne + 14 + i); if (!o) continue;
+        for (int i = 0; i < ms; i++) { obj *o = g->srv[i], *rr = o ? o->res : 0; uint64_t *v = ent + 3 * (ne + 14 + i); if (!o) continue; viewtex(o);
             if (rr && rr->kind == K_BUF) { uint32_t el = o->tex ? fi(o->vfmt, 0).bpp : rr->misc & 0x40 ? rr->stride : 4; if (!el) el = 4; uint64_t off = (uint64_t)o->first * el; v[0] = rr->buf.gpuAddress + off; v[2] = ((uint64_t)o->num * el) & 0xffffffff; d11use(e, rr->buf); if (o->tex) { MTLResourceID id_ = o->tex.gpuResourceID; memcpy(&v[1], &id_, 8); v[2] |= 1ull << 63; d11use(e, o->tex); } }
             else if (o->tex) { MTLResourceID id_ = o->tex.gpuResourceID; memcpy(&v[1], &id_, 8); d11use(e, o->tex); } }
         ne += 14 + ms; ta = ga + 256 + 24 * ne; memcpy(rt + rs->rp[2 * j + 1].off, &ta, 8);
