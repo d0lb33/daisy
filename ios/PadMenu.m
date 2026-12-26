@@ -1,0 +1,392 @@
+#import "PadMenu.h"
+#import "TouchController.h"
+#import <GameController/GameController.h>
+#include <stdatomic.h>
+
+// ---------------------------------------------------------------- what is pressed
+
+static _Atomic int inMenu;
+int daisy_pad_menu(void) { return inMenu; }
+
+#if TARGET_OS_SIMULATOR
+/* A simulator has no controller. A test writes the pressed buttons to a file, as bits of DaisyPress. */
+static GCExtendedGamepad *testPad(void) {
+    static GCController *c;
+    const char *path = getenv("PE2_PAD");
+    if (!path) return nil;
+    c = c ?: [GCController controllerWithExtendedGamepad];
+    unsigned bits = (unsigned)strtoul([NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:nil].UTF8String ?: "0", NULL, 16);
+    GCExtendedGamepad *g = c.extendedGamepad;
+    [g.dpad setValueForXAxis:(bits >> PressRight & 1) - (float)(bits >> PressLeft & 1) yAxis:(bits >> PressUp & 1) - (float)(bits >> PressDown & 1)];
+    struct { GCControllerButtonInput *b; DaisyPress p; } all[] = {{g.buttonA, PressA}, {g.buttonB, PressB}, {g.buttonX, PressX}, {g.buttonY, PressY},
+        {g.leftShoulder, PressLB}, {g.rightShoulder, PressRB}, {g.buttonMenu, PressMenu}, {g.buttonOptions, PressView}};
+    for (int i = 0; i < 8; i++) [all[i].b setValue:bits >> all[i].p & 1];
+    return g;
+}
+#endif
+static NSArray<GCExtendedGamepad *> *pads(void) {
+    NSMutableArray *all = [NSMutableArray array];
+    for (GCController *c in GCController.controllers) if (c.extendedGamepad) [all addObject:c.extendedGamepad];
+#if TARGET_OS_SIMULATOR
+    if (testPad()) [all addObject:testPad()];
+#endif
+    return all;
+}
+static unsigned bitsOf(GCExtendedGamepad *g) {
+    float x = g.leftThumbstick.xAxis.value, y = g.leftThumbstick.yAxis.value;
+    BOOL wide = fabsf(x) > fabsf(y);                          // a stick pushed at an angle means one way
+    BOOL on[PressCount] = {
+        [PressUp] = g.dpad.up.pressed || (!wide && y > .55f), [PressDown] = g.dpad.down.pressed || (!wide && y < -.55f),
+        [PressLeft] = g.dpad.left.pressed || (wide && x < -.55f), [PressRight] = g.dpad.right.pressed || (wide && x > .55f),
+        [PressA] = g.buttonA.pressed, [PressB] = g.buttonB.pressed, [PressX] = g.buttonX.pressed, [PressY] = g.buttonY.pressed,
+        [PressLB] = g.leftShoulder.pressed, [PressRB] = g.rightShoulder.pressed, [PressMenu] = g.buttonMenu.pressed, [PressView] = g.buttonOptions.pressed};
+    unsigned bits = 0;
+    for (int i = 0; i < PressCount; i++) if (on[i]) bits |= 1u << i;
+    return bits;
+}
+BOOL daisy_pad_here(void) { return pads().count > 0; }
+NSString *daisy_pad_name(void) {
+    GCExtendedGamepad *g = pads().firstObject;
+    return g ? g.controller.vendorName ?: @"Game controller" : nil;
+}
+UIImage *daisy_pad_glyph(DaisyPress press) {
+    GCExtendedGamepad *g = pads().firstObject;
+    GCControllerElement *e = press == PressA ? g.buttonA : press == PressB ? g.buttonB : press == PressX ? g.buttonX : press == PressY ? g.buttonY :
+        press == PressMenu ? g.buttonMenu : press == PressView ? g.buttonOptions : press == PressLB ? g.leftShoulder : press == PressRB ? g.rightShoulder : (GCControllerElement *)g.dpad;
+    static NSString *const usual[PressCount] = {@"dpad.fill", @"dpad.fill", @"dpad.fill", @"dpad.fill", @"a.circle.fill", @"b.circle.fill", @"x.circle.fill", @"y.circle.fill",
+        @"lb.button.roundedbottom.horizontal.fill", @"rb.button.roundedbottom.horizontal.fill", @"line.3.horizontal.circle.fill", @"rectangle.fill.on.rectangle.fill.circle.fill"};
+    NSString *name = e.sfSymbolsName;
+    UIImage *own = name ? [UIImage systemImageNamed:[name stringByAppendingString:@".fill"]] ?: [UIImage systemImageNamed:name] : nil;
+    return own ?: [UIImage systemImageNamed:usual[press]] ?: [UIImage systemImageNamed:@"gamecontroller.fill"];
+}
+
+// ---------------------------------------------------------------- whose it is
+
+/* The view controller in front, or nil when that is the game. iOS keeps windows of its own kind over the app's. */
+static UIViewController *inFront(void) {
+    UIWindow *top = nil;
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class])
+        for (UIWindow *w in ((UIWindowScene *)s).windows)
+            if (w.class == UIWindow.class && !w.hidden && w.alpha > .5 && w.rootViewController && w.windowLevel <= UIWindowLevelAlert && (!top || w.windowLevel >= top.windowLevel)) top = w;
+    UIViewController *c = top.rootViewController, *root = c;
+    while (c.presentedViewController && !c.presentedViewController.isBeingDismissed) c = c.presentedViewController;
+    if ([c isKindOfClass:UINavigationController.class]) c = ((UINavigationController *)c).topViewController;
+    return c == root && ![c conformsToProtocol:@protocol(DaisyPadMenu)] ? nil : c;
+}
+
+@interface DaisyPadReader : NSObject
+@end
+@implementation DaisyPadReader {
+    NSTimer *_timer;
+    unsigned _was;
+    DaisyPress _held;
+    double _again, _both;
+    BOOL _fast;
+}
+- (void)pace:(BOOL)fast {                                     // a menu answers at once; a game only has to be asked for the settings
+    if (_timer && _fast == fast) return;
+    [_timer invalidate];
+    _fast = fast;
+    _timer = [NSTimer timerWithTimeInterval:fast ? 1 / 60. : .1 target:self selector:@selector(tick) userInfo:nil repeats:YES];
+    [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
+}
+- (void)tick {
+    UIViewController *front = inFront();
+    inMenu = front != nil;
+    [self pace:front != nil];
+    unsigned now = 0;
+    for (GCExtendedGamepad *g in pads()) now |= bitsOf(g);
+    unsigned fresh = now & ~_was;
+    double time = CACurrentMediaTime();
+    _was = now;
+    unsigned both = 1u << PressMenu | 1u << PressView;
+    if (!front) {
+        if ((now & both) != both) _both = 0;
+        else if (!_both) _both = time;
+        else if (_both > 0 && time - _both > .35) { _both = -1; [NSNotificationCenter.defaultCenter postNotificationName:@"DaisyOpenSettings" object:nil]; }
+        return;
+    }
+    if (![front conformsToProtocol:@protocol(DaisyPadMenu)]) return;       // the system's own, such as the file picker
+    id<DaisyPadMenu> menu = (id<DaisyPadMenu>)front;
+    for (int i = 0; i < PressCount; i++) if (fresh >> i & 1) {
+        if (i <= PressRight) { _held = i; _again = time + .38; }
+        [menu padPress:i];
+        return;                                               // one at a time: the first may have closed this menu
+    }
+    if (_held <= PressRight && now >> _held & 1 && time > _again) { _again = time + .11; [menu padPress:_held]; }
+}
+- (void)changed { [NSNotificationCenter.defaultCenter postNotificationName:@"DaisyPadsChanged" object:nil]; }
+@end
+
+void daisy_pad_start(void) {
+    static DaisyPadReader *reader;
+    if (reader) return;
+    reader = [DaisyPadReader new];
+    for (NSString *n in @[GCControllerDidConnectNotification, GCControllerDidDisconnectNotification])
+        [NSNotificationCenter.defaultCenter addObserver:reader selector:@selector(changed) name:n object:nil];
+    [reader pace:YES];
+}
+
+@implementation UIViewController (DaisyPadKeys)
+- (void)daisyKey:(UIKeyCommand *)key {
+    if ([self conformsToProtocol:@protocol(DaisyPadMenu)]) [(id<DaisyPadMenu>)self padPress:[key.propertyList intValue]];
+}
+@end
+NSArray<UIKeyCommand *> *daisy_pad_keys(void) {
+    NSArray *keys = @[@[UIKeyInputUpArrow, @(PressUp)], @[UIKeyInputDownArrow, @(PressDown)], @[UIKeyInputLeftArrow, @(PressLeft)], @[UIKeyInputRightArrow, @(PressRight)],
+                      @[@"\r", @(PressA)], @[UIKeyInputEscape, @(PressB)]];
+    NSMutableArray *all = [NSMutableArray array];
+    for (NSArray *k in keys) {
+        UIKeyCommand *c = [UIKeyCommand commandWithTitle:@"" image:nil action:@selector(daisyKey:) input:k[0] modifierFlags:0 propertyList:k[1]];
+        c.wantsPriorityOverSystemBehavior = YES;
+        [all addObject:c];
+    }
+    return all;
+}
+
+@implementation DaisyPadHints
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    self.spacing = 18;
+    self.isAccessibilityElement = NO;
+    self.accessibilityElementsHidden = YES;                   // VoiceOver reads the buttons themselves
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(draw) name:@"DaisyPadsChanged" object:nil];
+    return self;
+}
+- (void)setHints:(NSArray<NSArray *> *)hints { _hints = hints; [self draw]; }
+- (void)draw {
+    for (UIView *v in self.arrangedSubviews) [v removeFromSuperview];
+    self.hidden = !daisy_pad_here();
+    if (self.hidden) return;
+    for (NSArray *h in _hints) {
+        UIImageView *g = [[UIImageView alloc] initWithImage:[daisy_pad_glyph([h[0] intValue]) imageByApplyingSymbolConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:17]]];
+        UILabel *l = [UILabel new];
+        l.text = h[1];
+        l.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+        l.textColor = g.tintColor = _ink ?: UIColor.labelColor;
+        UIStackView *one = [[UIStackView alloc] initWithArrangedSubviews:@[g, l]];
+        one.spacing = 6;
+        one.alignment = UIStackViewAlignmentCenter;
+        [self addArrangedSubview:one];
+    }
+}
+@end
+
+// ---------------------------------------------------------------- a question
+
+@implementation DaisyAnswer {
+@public
+    NSString *_title;
+    DaisyAnswerKind _kind;
+    dispatch_block_t _does;
+}
++ (instancetype)named:(NSString *)title kind:(DaisyAnswerKind)kind does:(dispatch_block_t)does {
+    DaisyAnswer *a = [DaisyAnswer new];
+    a->_title = title;
+    a->_kind = kind;
+    a->_does = [does copy];
+    return a;
+}
+@end
+
+@interface DaisyAsk : UIViewController <DaisyPadMenu>
+@property(nonatomic) NSString *heading, *message;
+@property(nonatomic) NSArray<DaisyAnswer *> *answers;
+@end
+@implementation DaisyAsk {
+    NSMutableArray<UIButton *> *_buttons;
+    NSInteger _at;
+    BOOL _ring;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithWhite:0 alpha:.45];
+    self.view.accessibilityViewIsModal = YES;
+    UIVisualEffectView *card = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterial]];
+    card.layer.cornerRadius = 28;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    card.clipsToBounds = YES;
+    UILabel *title = [UILabel new], *text = [UILabel new];
+    title.text = _heading;
+    BOOL number = [_heading rangeOfCharacterFromSet:NSCharacterSet.letterCharacterSet].location == NSNotFound;       // one to compare with another
+    title.font = number ? [UIFont monospacedDigitSystemFontOfSize:40 weight:UIFontWeightBold] : [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    title.accessibilityTraits = UIAccessibilityTraitHeader;
+    text.text = _message;
+    text.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    text.textColor = UIColor.secondaryLabelColor;
+    text.hidden = !_message.length;
+    for (UILabel *l in @[title, text]) { l.numberOfLines = 0; l.adjustsFontForContentSizeCategory = YES; }
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title, text]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 8;
+    [stack setCustomSpacing:20 afterView:_message.length ? text : title];
+    _buttons = [NSMutableArray array];
+    _at = -1;
+    for (NSUInteger i = 0; i < _answers.count; i++) {
+        DaisyAnswer *a = _answers[i];
+        BOOL lead = _at < 0 && a->_kind != AnswerRemoves;
+        if (lead) _at = (NSInteger)i;
+        UIButtonConfiguration *c = lead ? UIButtonConfiguration.filledButtonConfiguration : UIButtonConfiguration.grayButtonConfiguration;
+        c.title = a->_title;
+        c.buttonSize = UIButtonConfigurationSizeLarge;
+        c.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+        if (lead) { c.baseBackgroundColor = UIColor.labelColor; c.baseForegroundColor = UIColor.systemBackgroundColor; }
+        else c.baseForegroundColor = a->_kind == AnswerRemoves ? UIColor.systemRedColor : UIColor.labelColor;
+        UIButton *b = [UIButton buttonWithConfiguration:c primaryAction:nil];
+        b.tag = (NSInteger)i;
+        b.preferredBehavioralStyle = UIBehavioralStylePad;
+        [b addTarget:self action:@selector(tapped:) forControlEvents:UIControlEventTouchUpInside];
+        [_buttons addObject:b];
+        [stack addArrangedSubview:b];
+    }
+    if (_at < 0) _at = 0;
+    [self.view addSubview:card];
+    UIScrollView *scroll = [UIScrollView new];                // large text on a phone held sideways
+    scroll.alwaysBounceVertical = NO;
+    [card.contentView addSubview:scroll];
+    [scroll addSubview:stack];
+    for (UIView *v in @[card, scroll, stack]) v.translatesAutoresizingMaskIntoConstraints = NO;
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide, *in = scroll.contentLayoutGuide;
+    NSLayoutConstraint *natural = [scroll.heightAnchor constraintEqualToAnchor:in.heightAnchor], *wide = [card.widthAnchor constraintEqualToConstant:380];
+    natural.priority = wide.priority = UILayoutPriorityDefaultHigh;
+    [NSLayoutConstraint activateConstraints:@[natural, wide,
+        [card.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor], [card.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
+        [card.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:20], [card.topAnchor constraintGreaterThanOrEqualToAnchor:safe.topAnchor constant:12],
+        [scroll.topAnchor constraintEqualToAnchor:card.topAnchor], [scroll.bottomAnchor constraintEqualToAnchor:card.bottomAnchor],
+        [scroll.leadingAnchor constraintEqualToAnchor:card.leadingAnchor], [scroll.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
+        [stack.topAnchor constraintEqualToAnchor:in.topAnchor constant:26], [stack.bottomAnchor constraintEqualToAnchor:in.bottomAnchor constant:-22],
+        [stack.leadingAnchor constraintEqualToAnchor:in.leadingAnchor constant:24], [stack.trailingAnchor constraintEqualToAnchor:in.trailingAnchor constant:-24],
+        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-48]]];
+    _ring = daisy_pad_here();
+    [self mark];
+}
+- (void)mark {
+    for (UIButton *b in _buttons) {
+        BOOL on = _ring && b.tag == _at;
+        UIButtonConfiguration *c = b.configuration;
+        c.background.strokeWidth = on ? 3 : 0;
+        c.background.strokeColor = UIColor.tintColor;
+        c.background.strokeOutset = on ? 3 : 0;
+        b.configuration = c;
+    }
+}
+- (BOOL)canBecomeFirstResponder { return YES; }
+- (void)viewDidAppear:(BOOL)animated { [super viewDidAppear:animated]; [self becomeFirstResponder]; }
+- (NSArray<UIKeyCommand *> *)keyCommands { return daisy_pad_keys(); }
+- (void)tapped:(UIButton *)b { [self end:b.tag]; }
+- (void)end:(NSInteger)i {
+    if (self.isBeingDismissed) return;
+    dispatch_block_t does = i >= 0 ? _answers[(NSUInteger)i]->_does : nil;
+    [self.presentingViewController dismissViewControllerAnimated:YES completion:does];
+}
+- (void)padPress:(DaisyPress)press {
+    NSInteger n = (NSInteger)_buttons.count;
+    if (press == PressUp || press == PressDown) {
+        if (_ring) _at = MIN(MAX(_at + (press == PressDown ? 1 : -1), 0), n - 1);
+        _ring = YES;
+        [self mark];
+        UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, _buttons[(NSUInteger)_at]);
+    } else if (press == PressA) [self end:_at];
+    else if (press == PressB) {                               // only where there is a way out that changes nothing
+        for (NSInteger i = 0; i < n; i++) if (_answers[(NSUInteger)i]->_kind == AnswerCancel) { [self end:i]; return; }
+        if (n == 1) [self end:0];
+    }
+}
+@end
+
+void daisy_ask(UIViewController *over, NSString *title, NSString *message, NSArray<DaisyAnswer *> *answers) {
+    DaisyAsk *a = [DaisyAsk new];
+    a.heading = title;
+    a.message = message;
+    a.answers = answers;
+    a.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    a.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+    [over presentViewController:a animated:YES completion:nil];
+}
+void daisy_tell(UIViewController *over, NSString *title, NSString *message) { daisy_ask(over, title, message, @[[DaisyAnswer named:@"OK" kind:AnswerPlain does:nil]]); }
+
+// ---------------------------------------------------------------- a table
+
+static id find(UIView *v, Class kind) {
+    if ([v isKindOfClass:kind]) return v;
+    for (UIView *s in v.subviews) { id found = find(s, kind); if (found) return found; }
+    return nil;
+}
+@implementation DaisyPadTable { UIView *_ring; }
+- (BOOL)canBecomeFirstResponder { return YES; }
+- (void)viewDidAppear:(BOOL)animated { [super viewDidAppear:animated]; [self becomeFirstResponder]; [self mark:NO]; }
+- (NSArray<UIKeyCommand *> *)keyCommands { return daisy_pad_keys(); }
+- (void)scrollViewWillBeginDragging:(UIScrollView *)s { (void)s; _at = nil; [self mark:NO]; }
+- (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; if (_at) [self mark:NO]; }
+- (void)setAt:(NSIndexPath *)at { _at = at; [self mark:NO]; }
+- (void)mark:(BOOL)moved {
+    UITableView *t = self.tableView;
+    if (_at && (_at.section >= t.numberOfSections || _at.row >= [t numberOfRowsInSection:_at.section])) _at = nil;
+    _ring.hidden = !_at;
+    if (!_at) return;
+    if (!_ring) {
+        _ring = [UIView new];
+        _ring.userInteractionEnabled = NO;
+        _ring.layer.borderWidth = 3;
+        _ring.layer.cornerRadius = 20;
+        _ring.layer.cornerCurve = kCACornerCurveContinuous;
+        [t addSubview:_ring];
+    }
+    if (moved) [t scrollToRowAtIndexPath:_at atScrollPosition:UITableViewScrollPositionNone animated:NO];
+    UITableViewCell *cell = [t cellForRowAtIndexPath:_at];
+    _ring.layer.borderColor = [t.tintColor resolvedColorWithTraitCollection:self.traitCollection].CGColor;
+    _ring.frame = cell ? CGRectInset([t convertRect:cell.bounds fromView:cell], -2, -1) : CGRectZero;
+    [t bringSubviewToFront:_ring];
+    if (moved && cell) UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, cell);
+}
+- (void)goBack {
+    if (self.navigationController.viewControllers.count > 1) { [self.navigationController popViewControllerAnimated:YES]; return; }
+    UIBarButtonItem *done = self.navigationItem.rightBarButtonItem;
+    if (done.primaryAction) [done.primaryAction performWithSender:done target:nil];
+    else if (done.action) [UIApplication.sharedApplication sendAction:done.action to:done.target from:done forEvent:nil];
+    else [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)padPress:(DaisyPress)press {
+    UITableView *t = self.tableView;
+    if (press == PressB || press == PressMenu) { [self goBack]; return; }
+    if (!_at) {
+        if (_above && _above(press)) return;
+        for (NSInteger s = 0; s < t.numberOfSections && !_at; s++) if ([t numberOfRowsInSection:s]) _at = [NSIndexPath indexPathForRow:0 inSection:s];
+        [self mark:YES];
+        return;
+    }
+    NSInteger s = _at.section, r = _at.row;
+    if (press == PressDown) {
+        r++;
+        while (s < t.numberOfSections && r >= [t numberOfRowsInSection:s]) { s++; r = 0; }
+        if (s < t.numberOfSections) _at = [NSIndexPath indexPathForRow:r inSection:s];
+        [self mark:YES];
+    } else if (press == PressUp) {
+        r--;
+        while (s >= 0 && r < 0) if (--s >= 0) r = [t numberOfRowsInSection:s] - 1;
+        if (s >= 0) _at = [NSIndexPath indexPathForRow:r inSection:s];
+        else {
+            [t setContentOffset:CGPointMake(0, -t.adjustedContentInset.top) animated:YES];       // what is over the first row
+            if (_above) { _at = nil; _above(PressUp); }
+        }
+        [self mark:s >= 0];
+    } else if (press == PressA || press == PressLeft || press == PressRight) {
+        UITableViewCell *cell = [t cellForRowAtIndexPath:_at];
+        UIView *in = cell.accessoryView ?: cell.contentView;
+        UISwitch *onOff = find(in, UISwitch.class);
+        UISegmentedControl *choice = find(in, UISegmentedControl.class);
+        UISlider *slider = find(in, UISlider.class);
+        int way = press == PressRight ? 1 : press == PressLeft ? -1 : 0;
+        if (onOff && !way) { if (onOff.enabled) { [onOff setOn:!onOff.on animated:YES]; [onOff sendActionsForControlEvents:UIControlEventValueChanged]; } }
+        else if (choice) {
+            NSInteger n = (NSInteger)choice.numberOfSegments, i = choice.selectedSegmentIndex + (way ?: 1);
+            if (!way) i %= n;
+            if (choice.enabled && i >= 0 && i < n) { choice.selectedSegmentIndex = i; [choice sendActionsForControlEvents:UIControlEventValueChanged]; }
+        } else if (slider && way && slider.enabled) {
+            [slider setValue:slider.value + (float)way * (slider.maximumValue - slider.minimumValue) / 16 animated:YES];
+            [slider sendActionsForControlEvents:UIControlEventValueChanged];
+        } else if (!way && !onOff && cell.selectionStyle != UITableViewCellSelectionStyleNone && cell.userInteractionEnabled)
+            [t.delegate tableView:t didSelectRowAtIndexPath:_at];
+    }
+}
+@end

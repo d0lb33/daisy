@@ -32,16 +32,36 @@ extern void w64_ios_host_sized(UIView *host);
 extern void w64_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down);
 extern int w64_ios_wants_lock(void);
 
+#ifdef DAISY_LIBRARY_HOST
+#import "Engine64.h"
+#undef exit
+#undef _exit
+// ---------------------------------------------------------------- what the loaded game says of itself (runtime/game_library.h)
+static const w64_mod *const noModules[1];
+static const void *const nothing[4];
+static const char *noText = "";
+static const int online;
+const w64_mod *const (*daisy64_mods_at)[] = (const void *)&noModules;
+const void *daisy64_a64_at = nothing, *daisy64_standins_at = nothing, *daisy64_late_at = nothing;
+const char **daisy64_sub_at = &noText;
+const int *daisy64_offline_at = &online;
+const void *daisy64_code[2];
+void (*daisy64_drop_lock)(void);
+extern const char *daisy64_ios_app_name, *daisy64_ios_args;
+extern NSString *const DaisyIOSStatusNotification;
+#define Daisy64StatusNotification DaisyIOSStatusNotification
+#else
 __attribute__((weak)) const char *daisy64_ios_app_name = NULL;
 __attribute__((weak)) const char *daisy64_ios_sub = NULL;
 __attribute__((weak)) const char *daisy64_ios_args = NULL;
 __attribute__((weak)) const uint32_t pe2_ios_steam_appid = 0;     // a project made before 64-bit games had Steam
 const char *daisy_built_options(void) { return daisy64_ios_args ?: ""; }
 __attribute__((weak)) int w64_offline = 0;
+static NSString *const Daisy64StatusNotification = @"Daisy64StatusNotification";
+#endif
 
 static UIView *g_host_view = nil;
 static UIViewController *g_root_vc = nil;
-static NSString *const Daisy64StatusNotification = @"Daisy64StatusNotification";
 
 UIView *w64_ios_host_view(void) { return g_host_view; }
 UIViewController *w64_ios_root_vc(void) { return g_root_vc; }
@@ -63,15 +83,12 @@ static void reportStatus(NSString *msg) {
     });
 }
 
+#ifndef DAISY_LIBRARY_HOST
 /* Writable program folder: Application Support/<AppName>/data, kept up to date by ios/seed_data.m. */
 static NSURL *gameRoot(void) {
     NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
                                                           inDomains:NSUserDomainMask].firstObject;
     return [support URLByAppendingPathComponent:appDisplayName() isDirectory:YES];
-}
-
-static NSURL *prepareWritableDataDir(NSError **error) {
-    return daisy_seed_writable_data(gameRoot(), NO, ^(NSString *m) { reportStatus(m); }, error);
 }
 
 @interface Daisy64RootViewController : UIViewController
@@ -135,19 +152,16 @@ static NSURL *prepareWritableDataDir(NSError **error) {
 }
 @end
 
-static void *guest64ThreadMain(void *arg) {
-    pthread_setname_np("game main");
-    (void)arg;
+#endif
+
+/* The program from its files to its end, on this thread. Says how it ended, or why it did not start. */
+static NSString *runProgram(NSURL *root) {
     @autoreleasepool {
         NSError *err = nil;
-        NSURL *dataDir = prepareWritableDataDir(&err);
-        if (!dataDir) {
-            reportStatus([NSString stringWithFormat:@"Failed to prepare data folder:\n%@",
-                          err.localizedDescription ?: @"unknown error"]);
-            return NULL;
-        }
+        NSURL *dataDir = daisy_seed_writable_data(root, NO, ^(NSString *m) { reportStatus(m); }, &err);
+        if (!dataDir) return [NSString stringWithFormat:@"Failed to prepare data folder:\n%@", err.localizedDescription ?: @"unknown error"];
 #ifdef DAISY_MODS
-        daisy_mod_start(gameRoot());
+        daisy_mod_start(root);
 #endif
         setenv("W64_ROOT", dataDir.fileSystemRepresentation, 1);
         if (daisy64_ios_sub && daisy64_ios_sub[0]) setenv("W64_SUB", daisy64_ios_sub, 0);
@@ -165,9 +179,8 @@ static void *guest64ThreadMain(void *arg) {
         int last = 0;
         while (app_mods[last] && app_mods[last + 1]) last++;
         if (!app_mods[last]) {
-            reportStatus(@"No 64-bit Windows modules linked.");
             free(copy);
-            return NULL;
+            return @"No 64-bit Windows modules linked.";
         }
 
         char mapErr[2048] = {0};
@@ -179,26 +192,91 @@ static void *guest64ThreadMain(void *arg) {
             NSString *hint = isMainExe
                 ? @"This is the main executable's own address, which --base64 does not move."
                 : @"Rebuild with --base64 set to the start of a free range. The log has the details.";
-            reportStatus([NSString stringWithFormat:@"Memory mapping failed:\n%s\n\n%@",
-                          mapErr[0] ? mapErr : "unable to map 64-bit Windows image", hint]);
             free(copy);
-            return NULL;
+            return [NSString stringWithFormat:@"Memory mapping failed:\n%s\n\n%@",
+                          mapErr[0] ? mapErr : "unable to map 64-bit Windows image", hint];
         }
 
         w64_init();
         w64_prepare(app_mods[last], ac, av);
         for (int i = 0; i < last; i++) {
             if (w64_load(app_mods[i])) {
-                reportStatus([NSString stringWithFormat:@"Failed to load DLL %s", app_mods[i]->name]);
                 free(copy);
-                return NULL;
+                return [NSString stringWithFormat:@"Failed to load DLL %s", app_mods[i]->name];
             }
         }
         int r = w64_run(app_mods[last], ac, av);
         fflush(NULL);
         free(copy);
-        reportStatus([NSString stringWithFormat:@"%@ exited (code %d).", appDisplayName(), r]);
+        return [NSString stringWithFormat:@"%@ exited (code %d).", appDisplayName(), r];
     }
+}
+
+#ifdef DAISY_LIBRARY_HOST
+extern void w64_let_go(void);
+extern int w64_quiet(double seconds);
+extern void daisy_key(int vk, int down, int ch), pe2_spin_times(double t[3]);
+extern int daisy_tap(UIWindow *from, CGPoint point, int right), daisy_second(int on), daisy_scroll(UIWindow *from, CGPoint point, double by);
+extern int pe2_spin_rest(int on), pe2_resting(int which);
+
+static void (^whenEnded)(NSString *);
+static void over(NSString *summary) {
+    static _Atomic int told;
+    if (told++) return;
+    /* The app stays open. The game's threads and windows do too, but nothing of it runs, plays or shows any more. */
+    dispatch_async(dispatch_get_main_queue(), ^{ g_host_view.hidden = YES; g_host_view.userInteractionEnabled = NO; });
+    NSLog(@"[DAISY64 iOS] %d threads of the program were stopped", w64_quiet(.4));
+    whenEnded(summary);
+}
+/* ExitProcess and everything else that ends a program (w64/w64.h), on any of its threads. */
+void w64_ended(int code) {
+    fflush(NULL);
+    if (pthread_main_np()) {        // called back by a window: the main queue has to go on
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ over([NSString stringWithFormat:@"%@ exited (code %d).", appDisplayName(), code]); });
+        for (;;) [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode beforeDate:NSDate.distantFuture];
+    }
+    over([NSString stringWithFormat:@"%@ exited (code %d).", appDisplayName(), code]);
+    for (;;) pause();
+}
+static void *firstThread(void *root) {
+    pthread_setname_np("game main");
+    over(runProgram(CFBridgingRelease(root)));
+    return NULL;
+}
+static void use(const daisy_game64 *g) {
+    daisy64_mods_at = g->mods;
+    daisy64_a64_at = g->a64;
+    daisy64_standins_at = g->standins;
+    daisy64_late_at = g->late;
+    daisy64_sub_at = g->sub;
+    daisy64_offline_at = g->offline;
+    daisy64_code[0] = g->code;
+    daisy64_code[1] = g->code_end;
+    daisy64_drop_lock = g->drop_lock;
+    daisy_ways_at = g->ways;
+}
+static void host(UIView *view, UIViewController *root) { g_host_view = view; g_root_vc = root; }
+static void run(NSURL *root, void (^ended)(NSString *)) {
+    whenEnded = ended;
+    pthread_t t;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 8 << 20);
+    pthread_attr_set_qos_class_np(&at, QOS_CLASS_USER_INTERACTIVE, 0);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    CFTypeRef where = CFBridgingRetain(root);
+    if (pthread_create(&t, &at, firstThread, (void *)where)) { CFRelease(where); ended(@"Could not create the game's thread."); }
+    pthread_attr_destroy(&at);
+}
+__attribute__((visibility("default"))) const DaisyEngine64 daisy_engine64 = {
+    {(void *)a64_leave, NULL /* only 32-bit code stops there */, (void *)a64_spin, (void *)a64_unimpl, (void *)a64_trap, (void *)a64_cpuid, (void *)a64_rdtsc}, use, w64_let_go, host, run,
+    w64_ios_host_sized, w64_ios_handle_presses, w64_ios_wants_lock, daisy_key, daisy_tap, daisy_second, daisy_scroll,
+    pe2_spin_rest, pe2_resting, pe2_spin_times};
+#else
+static void *guest64ThreadMain(void *arg) {
+    pthread_setname_np("game main");
+    (void)arg;
+    reportStatus(runProgram(gameRoot()));
     return NULL;
 }
 
@@ -275,3 +353,4 @@ int main(int argc, char **argv) {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass(Daisy64AppDelegate.class));
     }
 }
+#endif

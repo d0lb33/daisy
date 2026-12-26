@@ -6,6 +6,9 @@
 #import "TouchController.h"
 #import "TouchState.h"
 #import "PerfMonitor.h"
+#import "PadMenu.h"
+#import "Launcher.h"
+#include "../runtime/Background.h"
 #include "../w64/pointer_state.h"
 #ifdef DAISY_IOS_DIAGNOSTICS
 #import "Diagnostics.h"
@@ -21,6 +24,13 @@ static double recentTime;
 uint32_t daisy_touch_poll(xpad physical, uint32_t *packet, xpad *out) {
     if (!out) return 0; // capability and vibration queries must not consume taps
     os_unfair_lock_lock(&padLock);
+    // A menu has the controller. What was pressed to leave it stays unseen until every button is up. View and Menu together
+    // open the settings (ios/PadMenu.m), so the game gets neither.
+    static BOOL menus;
+    if (daisy_pad_menu()) menus = YES;
+    else if (menus && !touch_bits(physical)) menus = NO;
+    if (menus) physical = (xpad){0};
+    else if ((physical.b & 0x30) == 0x30) physical.b &= (uint16_t)~0x30;
     uint32_t before = state.packet;
     xpad p = touch_sample(&state, physical, CACurrentMediaTime());
     uint32_t number = state.packet;
@@ -72,6 +82,13 @@ __attribute__((weak)) void daisy_key(int vk, int down, int ch) { (void)vk; (void
 __attribute__((weak)) int daisy_tap(UIWindow *from, CGPoint point, int right) { (void)from; (void)point; (void)right; return 0; }
 __attribute__((weak)) int daisy_second(int on) { (void)on; return 0; }
 __attribute__((weak)) int daisy_scroll(UIWindow *from, CGPoint point, double by) { (void)from; (void)point; (void)by; return 0; }
+#ifdef DAISY_LIBRARY_HOST       // the app has the runtimes of 32-bit and 64-bit games
+#import "Engine64.h"
+#define daisy_key(vk, down, ch) (daisy_wide ? daisy_engine64.key(vk, down, ch) : daisy_key(vk, down, ch))
+#define daisy_tap(from, point, right) (daisy_wide ? daisy_engine64.tap(from, point, right) : daisy_tap(from, point, right))
+#define daisy_second(on) (daisy_wide ? daisy_engine64.second(on) : daisy_second(on))
+#define daisy_scroll(from, point, by) (daisy_wide ? daisy_engine64.scroll(from, point, by) : daisy_scroll(from, point, by))
+#endif
 
 typedef NS_ENUM(NSInteger, PadPart) {
     Left, Right, Cross, AKey, BKey, XKey, YKey, LT, LB, RB, RT, Back, Start, Count
@@ -397,6 +414,10 @@ static const int rateChoices[] = {0, 30, 40, 60};
 // loop (arm64/spin.h), can be given rests.
 __attribute__((weak)) int pe2_clock_rest(int on) { (void)on; return 0; }
 __attribute__((weak)) int pe2_spin_rest(int on) { (void)on; return 0; }
+#ifdef DAISY_LIBRARY_HOST
+#define pe2_clock_rest(on) (daisy_wide ? 0 : pe2_clock_rest(on))
+#define pe2_spin_rest(on) (daisy_wide ? daisy_engine64.spin_rest(on) : pe2_spin_rest(on))
+#endif
 
 // The app has a program, with the options of its build (AppHost.m, AppHost64.m).
 __attribute__((weak)) const char *daisy_built_options(void) { return NULL; }
@@ -671,10 +692,10 @@ static const int modifierKeys[] = {0x11, 0x10, 0x12};
 #import "Mods.h"
 #import "ModsUI.h"
 #endif
-@interface DaisySettings : UITableViewController
+@interface DaisySettings : DaisyPadTable
 @property NSArray<NSArray *> *groups;
-@property UITableViewCell *share, *mods, *layout, *reset;
-@property(copy) void (^edit)(void), (^restore)(void);
+@property UITableViewCell *share, *mods, *layout, *reset, *home, *resume;
+@property(copy) void (^edit)(void), (^restore)(void), (^leave)(BOOL home);
 @end
 @implementation DaisySettings
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)table { return self.groups.count; }
@@ -684,6 +705,8 @@ static const int modifierKeys[] = {0x11, 0x10, 0x12};
 - (NSString *)tableView:(UITableView *)table titleForFooterInSection:(NSInteger)section { return [self.groups[section][2] length] ? self.groups[section][2] : nil; }
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {
     [table deselectRowAtIndexPath:path animated:YES];
+    UITableViewCell *cell = [table cellForRowAtIndexPath:path];
+    if (cell && (cell == self.home || cell == self.resume)) { self.leave(cell == self.home); return; }
     if (self.layout && [table cellForRowAtIndexPath:path] == self.layout) self.edit();
     if (self.reset && [table cellForRowAtIndexPath:path] == self.reset) self.restore();
 #ifdef DAISY_MODS
@@ -732,6 +755,7 @@ static const CGFloat smallest = .6, largest = 1.6;
     UISwitch *_float, *_debug, *_counter, *_haptics, *_rest, *_spin, *_stats, *_metal;
     UISlider *_opacity;
     UISegmentedControl *_mode, *_lines, *_rate;
+    BOOL _held;                      // the game waits while the settings are open
     BOOL _asleep, _dim, _open, _pad, _touchKeys, _menuEscape, _menuDown;
     Place _places[2][Pieces];
     BOOL _narrow;
@@ -904,6 +928,25 @@ static const CGFloat smallest = .6, largest = 1.6;
     DaisySettings *list = [[DaisySettings alloc] initWithStyle:UITableViewStyleInsetGrouped];
     list.title = @"Settings";
     NSMutableArray *groups = [NSMutableArray array];
+    if (daisy_launch_home) {                         // one of many games: the way back to them comes first
+        UITableViewCell *(^does)(NSString *, NSString *) = ^(NSString *name, NSString *icon) {
+            UITableViewCell *cell = [self row:name with:nil];
+            UIListContentConfiguration *item = (UIListContentConfiguration *)cell.contentConfiguration;
+            item.image = [UIImage systemImageNamed:icon];
+            item.textProperties.color = UIColor.tintColor;
+            cell.contentConfiguration = item;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.accessibilityTraits = UIAccessibilityTraitButton;
+            return cell;
+        };
+        list.home = does(@"Back to Library", @"square.grid.2x2.fill");
+        NSMutableArray *rows = [NSMutableArray arrayWithObject:list.home];
+        if (!self.hidden) [rows insertObject:list.resume = does(@"Resume Game", @"play.fill") atIndex:0];
+        __weak typeof(self) weak = self;
+        list.leave = ^(BOOL home) { [weak closeSettings:home ? daisy_launch_home : nil]; };
+        [groups addObject:@[[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: @"Game", rows,
+            self.hidden ? @"" : @"The game waits where it is while you are in the library. With a controller, hold View and Menu together to open this."]];
+    }
     if (self.hidden && daisy_built_options()) [groups addObject:[self optionsFor:list]];
     if (_pad) {
         NSMutableArray *rows = [NSMutableArray arrayWithArray:@[[self row:@"Show" with:_mode], [self row:@"Floating Sticks" with:_float],
@@ -1396,6 +1439,12 @@ static const CGFloat smallest = .6, largest = 1.6;
     [self cover:YES];
     _over = root;
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[self settings]];
+    if (daisy_launch_home && !self.hidden) {             // it is this game's menu in the library: the game waits meanwhile
+        nav.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+        nav.viewControllers.firstObject.view.backgroundColor = ink(0x15171c,1);   // a clear sheet over a bright game cannot be read
+        _held = YES;
+        daisy_hold(1);
+    }
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
     nav.preferredContentSize = CGSizeMake(480,560);
     UISheetPresentationController *sheet = nav.sheetPresentationController;
@@ -1414,12 +1463,18 @@ static const CGFloat smallest = .6, largest = 1.6;
     [root presentViewController:nav animated:YES completion:raise];
     raise();
 }
-- (void)closeSettings {
-    [_over dismissViewControllerAnimated:YES completion:^{ [self settingsClosed]; }];
+- (void)closeSettings { [self closeSettings:nil]; }
+- (void)closeSettings:(dispatch_block_t)then {
+    [_over dismissViewControllerAnimated:YES completion:^{
+        if (then) self->_held = NO;                       // it stays held in the library
+        [self settingsClosed];
+        if (then) then();
+    }];
 }
 - (void)presentationControllerDidDismiss:(UIPresentationController *)controller { [self settingsClosed]; }
 - (void)settingsClosed {
     _open = NO;
+    if (_held) { _held = NO; daisy_hold(0); }
     self.userInteractionEnabled = YES;
     if (_editing) return;
     [self cover:NO];

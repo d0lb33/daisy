@@ -66,7 +66,16 @@ struct Settings: Codable, Equatable {
 struct Finished: Codable {
     var app: String, ipa: String, zip: String, steam: String, added: [String]
     var zipBytes: Int64, gameFiles: String
-    enum CodingKeys: String, CodingKey { case app, ipa, zip, steam, added, zipBytes = "zip_bytes", gameFiles = "game_files" }
+    // Optional: only in a build for the Transplant app
+    var package: String?, packageBytes: Int64?, packageID: String?, packageVersion: String?
+    enum CodingKeys: String, CodingKey {
+        case app, ipa, zip, steam, added, zipBytes = "zip_bytes", gameFiles = "game_files"
+        case package, packageBytes = "package_bytes", packageID = "package_id", packageVersion = "package_version"
+    }
+    var target: String { !(package ?? "").isEmpty ? "library" : app.isEmpty ? "iphone" : "mac" }
+    /// What was made.
+    var file: String { target == "library" ? package! : target == "mac" ? app : ipa }
+    var isThere: Bool { Demo.on || FileManager.default.fileExists(atPath: file) }
 }
 
 /// How the Mac app's last run ended, from its log.
@@ -166,6 +175,9 @@ struct Progress: Decodable {
     private var running: Process?
     private var stopped = false
     private var removed = false
+    private(set) var cover: Cover?          // the picture in the port folder. Without one, a cover is drawn from the title
+    @ObservationIgnored private var coverDate: Date?
+    private var made = [String: Finished]()         // the last finished build for each target, while its app or IPA is there
     private var saving: Task<Void, Never>?
 
     nonisolated static func == (a: Port, b: Port) -> Bool { a === b }
@@ -176,8 +188,15 @@ struct Progress: Decodable {
         place = URL(fileURLWithPath: scan.port)
         let old = Port.kept(place)
         settings = old?.folder == scan.folder && old?.exe == scan.exe ? old! : Port.first(scan)
-        target = scan.bits == 64 ? "iphone" : "mac"
+        target = scan.bits == 64 ? "library" : "mac"
+        lookForCover()
         saveSoon()
+    }
+
+    /// A made-up game (Demo.swift). Nothing about it is saved.
+    init(demo scan: Scan, settings: Settings, place: URL) {
+        self.scan = scan; self.settings = settings; self.place = place
+        target = scan.bits == 64 ? "library" : "mac"
     }
 
     init?(saved: URL) {
@@ -185,7 +204,12 @@ struct Progress: Decodable {
               let kept = Port.kept(saved)
         else { return nil }
         self.scan = scan; settings = kept; place = saved
-        target = scan.bits == 64 ? "iphone" : "mac"
+        target = scan.bits == 64 ? "library" : "mac"
+        for t in ["library", "iphone"] {
+            if let d = try? Data(contentsOf: saved.appending(path: "done-\(t).json")), let f = try? JSONDecoder().decode(Finished.self, from: d), f.isThere { made[t] = f }
+        }
+        if scan.bits == 64, made["library"] == nil, made["iphone"] != nil { target = "iphone" }      // built before the library took these
+        lookForCover()
     }
 
     /// The settings in a port folder. They stay there when a game leaves the list.
@@ -220,6 +244,73 @@ struct Progress: Decodable {
         guard let guess = scan.suggested.launcher, !guess.isEmpty else { return nil }
         return (guess, settings.exe)
     }
+
+    enum Status: String { case notBuilt = "Not built", building = "Building", ready = "Ready", attention = "Needs attention" }
+    var status: Status {
+        if building { return .building }
+        if !problem.isEmpty || !scan.stop.isEmpty { return .attention }
+        if case .failed = phase { return .attention }
+        if !made.isEmpty || macApp != nil { return .ready }
+        return missing.isEmpty ? .notBuilt : .attention
+    }
+    var canBuild: Bool { !building && !looking && scan.stop.isEmpty }
+    /// What a game can be built for. Transplant makes no Mac app of a 64-bit game.
+    var targets: [String] { scan.bits == 64 ? ["library", "iphone"] : ["mac", "library", "iphone"] }
+    /// What the picker calls each target.
+    static func name(_ target: String) -> String { ["mac": "This Mac", "library": "iPhone and iPad", "iphone": "Separate App"][target] ?? target }
+    /// The finished game for the Transplant app, and its files if they are apart, ready to send.
+    var parcels: [Parcel] {
+        guard let f = finished("library"), f.isThere, let id = f.packageID else { return [] }
+        let version = f.packageVersion ?? ""
+        return [Parcel(kind: .game, file: URL(fileURLWithPath: f.file), game: id, version: version)]
+            + (f.zip.isEmpty || !(Demo.on || FileManager.default.fileExists(atPath: f.zip)) ? [] : [Parcel(kind: .files, file: URL(fileURLWithPath: f.zip), game: id, version: version)])
+    }
+    func finished(_ target: String) -> Finished? { made[target] }
+    /// Whether there is something to open or show for the target that is picked.
+    var hasResult: Bool { target == "mac" ? macApp != nil : finished(target) != nil }
+    func finish(_ f: Finished) {
+        phase = .done(f)
+        made[f.target] = f
+    }
+
+    /// The cover is a copy in the port folder, which Git ignores. tools/port_setup.py gives it to the build.
+    private var coverFile: URL { place.appending(path: "cover.jpg") }
+    func lookForCover() {
+        let file = ["cover.jpg", "cover.png", "cover.heic"].map { place.appending(path: $0) }.first { FileManager.default.fileExists(atPath: $0.path) }
+        let date = file.flatMap { (try? FileManager.default.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date }
+        guard date != coverDate else { return }
+        coverDate = date
+        cover = file.flatMap { try? Data(contentsOf: $0) }.flatMap(Cover.init)
+    }
+    func setCover(_ data: Data?) {
+        guard let data, let jpeg = Cover.jpeg(data) else { problem = "That is not a picture Transplant can read"; return }
+        do {
+            try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+            try jpeg.write(to: coverFile, options: .atomic)
+            for other in ["cover.png", "cover.heic"] { try? FileManager.default.removeItem(at: place.appending(path: other)) }
+            coverDate = nil
+            problem = ""
+            lookForCover()
+        } catch { problem = "The cover could not be saved: \(error.localizedDescription)" }
+    }
+    /// To the Trash: a picture that was pasted may be nowhere else.
+    func removeCover() {
+        do {
+            for name in ["cover.jpg", "cover.png", "cover.heic"] {
+                let file = place.appending(path: name)
+                guard FileManager.default.fileExists(atPath: file.path) else { continue }
+                if Demo.on { try FileManager.default.removeItem(at: file) } else { try FileManager.default.trashItem(at: file, resultingItemURL: nil) }
+            }
+            lookForCover()
+        } catch { problem = "The cover could not be removed: \(error.localizedDescription)" }
+    }
+    func chooseCover() {
+        let p = NSOpenPanel()
+        p.allowedContentTypes = [.image]
+        p.message = "Choose a cover for \(settings.title). Transplant keeps its own copy"; p.prompt = "Use as Cover"
+        if p.runModal() == .OK, let url = p.url { setCover(try? Data(contentsOf: url)) }
+    }
+    func pasteCover() { setCover(Cover.pasted()) }
 
     var building: Bool { if case .building = phase { true } else { false } }
     func isOn(_ f: GameFile) -> Bool { settings.files.contains { $0.lowercased() == f.id } }
@@ -267,6 +358,7 @@ struct Progress: Decodable {
 
     /// Microsoft's installer, or the library itself, for one that is missing. Nothing goes in the game folder.
     func addMissing() async {
+        if Demo.on { return }
         let p = NSOpenPanel()
         p.allowedContentTypes = ["exe", "msi", "cab", "dll"].compactMap { UTType(filenameExtension: $0) }
         let products = Set(missing.map(\.product).filter { !$0.isEmpty }).sorted()
@@ -283,6 +375,7 @@ struct Progress: Decodable {
 
     /// The app that the last Mac build made.
     var macApp: URL? {
+        if Demo.on { return finished("mac").map { URL(fileURLWithPath: $0.app) } }
         let products = place.appending(path: "mac/Derived/Build/Products/Release-maccatalyst")
         return (try? FileManager.default.contentsOfDirectory(at: products, includingPropertiesForKeys: nil))?.first { $0.pathExtension == "app" }
     }
@@ -295,6 +388,7 @@ struct Progress: Decodable {
     func open() async {
         guard let app = macApp else { return }
         ending = nil; closed = false; problem = ""
+        if Demo.on { playing = true; try? await Task.sleep(for: .seconds(3)); playing = false; closed = true; return }
         do {
             let game = try await NSWorkspace.shared.openApplication(at: app, configuration: .init())
             let id = game.processIdentifier      // -1 once it has ended
@@ -315,6 +409,7 @@ struct Progress: Decodable {
     func findOut() async {
         asking = true
         defer { asking = false }
+        if Demo.on { ending = Demo.ending; closed = false; return }
         do { ending = try JSONDecoder().decode(Ending.self, from: try await Tool.run(["why", place.path])); closed = false; problem = "" }
         catch { problem = error.localizedDescription }
     }
@@ -326,6 +421,7 @@ struct Progress: Decodable {
 
     func save() async -> Bool {
         if removed { return false }
+        if Demo.on { problem = settings.title.trimmingCharacters(in: .whitespaces).isEmpty ? "Give the game a name" : ""; return problem.isEmpty }
         var sent = settings
         if sent.steam != "game" { sent.files.removeAll { n in scan.steam.files.contains { $0.id == n.lowercased() } } }
         do {
@@ -351,6 +447,7 @@ struct Progress: Decodable {
     func look(program: String? = nil, launcher: String? = nil, skip: Bool? = nil) async {
         looking = true
         defer { looking = false }
+        if Demo.on { try? await Task.sleep(for: .seconds(1)); if let program { settings.exe = program }; return }
         do {
             let game = program ?? settings.exe, first = (launcher ?? settings.launcher).flatMap { $0.isEmpty || $0 == game ? nil : $0 }
             let skipping = first != nil && (skip ?? (first == settings.launcher && settings.skipLauncher == true))
@@ -376,14 +473,14 @@ struct Progress: Decodable {
                     : (found.launcherFiles ?? []).filter { f in same && known?.contains(f.id) ?? true ? isOnForLauncher(f) : f.on }.map(\.name)
             }
             scan = found; settings = new
-            if found.bits == 64 { target = "iphone" }
+            if found.bits == 64, target == "mac" { target = "library" }
             saveSoon()
         } catch { problem = error.localizedDescription }
     }
 
     /// Looks for a build that this app did not start, or how far it is. Library asks every second.
     func follow() {
-        guard outside != nil || !building, !removed else { return }
+        guard outside != nil || !building, !removed, !Demo.on else { return }
         let file = place.appending(path: "progress.json")
         guard let written = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date else {
             if outside != nil { over(.failed("The build's progress is gone")) } else { seen = seen ?? "" }
@@ -396,7 +493,11 @@ struct Progress: Decodable {
         if now.id != seen {
             let first = seen == nil
             seen = now.id
-            if first && !runs { return }        // it was over before the app opened
+            if first && !runs {                 // it was over before the app opened
+                if let done = now.done, done.isThere { target = now.target; finish(done) }
+                else if let why = now.error { target = now.target; phase = .failed(why) }
+                return
+            }
             saving?.cancel()
             reading = true                      // what it builds, which may have been changed outside too
             if let kept = Port.kept(place) { settings = kept }
@@ -415,7 +516,14 @@ struct Progress: Decodable {
         else if runs { outside = now }
         else { over(.failed("The build was ended before it finished")) }
     }
-    private func over(_ how: Phase) { outside = nil; phase = how }
+    private func over(_ how: Phase) { outside = nil; if case .done(let f) = how { finish(f) } else { phase = how } }
+
+    /// The end of the last build's log, for one that was over before the app opened.
+    func openLog() {
+        guard log.isEmpty, !Demo.on else { return }
+        read.log = 0; read.part = Data()
+        readLog(target)
+    }
 
     /// The lines that the log has gained.
     private func readLog(_ target: String) {
@@ -440,6 +548,7 @@ struct Progress: Decodable {
         phase = .building; fraction = 0; words = "Reading the game"; log = []; stopped = false; ending = nil; closed = false
         guard await save() else { phase = .failed(problem); return }
         if stopped { phase = .idle; return }
+        if Demo.on { await Demo.build(self); if stopped { phase = .idle } else { finish(Demo.finished(target, settings.title)) }; return }
         do {
             let p = try Tool.process(["build", place.path, "--for", target]), pipe = Pipe()
             p.standardOutput = pipe; p.standardError = pipe; p.standardInput = FileHandle.nullDevice
@@ -461,7 +570,7 @@ struct Progress: Decodable {
             await withCheckedContinuation { c in DispatchQueue.global().async { ended.wait(); c.resume() } }
             running = nil
             follow(own: p.processIdentifier)
-            if stopped { phase = .idle } else if p.terminationStatus == 0, let finished { phase = .done(finished) } else { phase = .failed(last) }
+            if stopped { phase = .idle } else if p.terminationStatus == 0, let finished { finish(finished) } else { phase = .failed(last) }
         } catch { running = nil; phase = .failed(error.localizedDescription) }
     }
 
@@ -485,6 +594,7 @@ struct Progress: Decodable {
     var exporting = false
     /// Settings, logs and a summary in one zip, for someone who can help. No game files.
     func export() async {
+        if Demo.on { return }
         let p = NSSavePanel()
         let day = Date.now.formatted(.iso8601.year().month().day())
         p.nameFieldStringValue = settings.title.replacing("/", with: "-").replacing(":", with: "-") + " report " + day + ".zip"
@@ -508,6 +618,7 @@ struct Progress: Decodable {
 
     /// Off the list. Its settings and builds stay, or go to the Trash together. The game folder, zips and IPAs are never touched.
     func remove(trash: Bool) async throws {
+        if Demo.on { return }
         removed = true
         saving?.cancel()
         await saving?.value
@@ -520,23 +631,43 @@ struct Progress: Decodable {
 }
 
 @MainActor @Observable final class Library {
+    /// What the library shows when no game is open.
+    enum Shelf: String, CaseIterable, Identifiable {
+        case all = "All Games", ready = "Ready", notBuilt = "Not Built", attention = "Needs Attention"
+        var id: String { rawValue }
+        var symbol: String { ["All Games": "square.grid.2x2", "Ready": "checkmark.circle", "Not Built": "hammer"][rawValue] ?? "exclamationmark.triangle" }
+        @MainActor func holds(_ p: Port) -> Bool {
+            switch self {
+            case .all: true
+            case .ready: p.status == .ready
+            case .notBuilt: p.status == .notBuilt || p.status == .building
+            case .attention: p.status == .attention
+            }
+        }
+    }
+    struct Sheet: Identifiable { enum Kind { case log, send }; var kind: Kind, port: Port; var id: String { "\(kind)" } }
+
     var ports = [Port]()
-    var selected: Port?
+    var selected: Port?      // the game whose page is open, or nil for the library
+    var shelf = Shelf.all
+    var search = ""
+    var removing: Port?      // the one being asked about
+    var sheet: Sheet?
     var adding: String?      // the folder being looked through
     var problem: String?
     private let games: URL
 
     init() {
         games = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TRANSPLANT_GAMES"] ?? Tool.checkout + "/private/games")
+        if Demo.on { ports = Demo.ports(); return }
         look()
-        selected = ports.first
         Task { [weak self] in
             var count = 0
             while let self {
                 self.ports.forEach { $0.follow() }
                 try? await Task.sleep(for: .seconds(1))
                 count += 1
-                if count % 3 == 0 { self.look() }
+                if count % 3 == 0 { self.look(); self.ports.forEach { $0.lookForCover() } }
             }
         }
     }
@@ -549,13 +680,13 @@ struct Progress: Decodable {
         let new = titles.map { $0.appending(path: "work/app") }.filter { !known.contains($0.standardizedFileURL.path) }.compactMap { Port(saved: $0) }
         if new.isEmpty { return }
         ports = (ports + new).sorted { $0.settings.title.localizedStandardCompare($1.settings.title) == .orderedAscending }
-        if selected == nil { selected = new.first }
     }
 
     func add(_ url: URL) async {
         guard adding == nil else { return }
         adding = url.lastPathComponent
         defer { adding = nil }
+        if Demo.on { try? await Task.sleep(for: .seconds(2)); let port = Demo.port(url.lastPathComponent); ports.append(port); selected = port; return }
         do {
             let found = try JSONDecoder().decode(Scan.self, from: try await Tool.run(["scan", url.path]))
             if let known = ports.first(where: { $0.place.path == found.port }) {
@@ -570,18 +701,19 @@ struct Progress: Decodable {
     }
 
     func remove(_ port: Port, trash: Bool) async {
-        guard !port.building, let i = ports.firstIndex(of: port) else { return }
+        guard !port.building, ports.contains(port) else { return }
         do {
             try await port.remove(trash: trash)
             ports.removeAll { $0 == port }
-            if selected == port || selected == nil { selected = ports.isEmpty ? nil : ports[min(i, ports.count - 1)] }
+            if selected == port { selected = nil }
         } catch { problem = "\(port.settings.title) could not be removed: \(error.localizedDescription)" }
     }
 
     func choose() {
+        guard adding == nil else { return }
         let p = NSOpenPanel()
         p.canChooseDirectories = true; p.canChooseFiles = false
-        p.message = "Choose the folder of an installed Windows game"; p.prompt = "Add game"
+        p.message = "Choose the folder of an installed Windows game"; p.prompt = "Add Game"
         if p.runModal() == .OK, let url = p.url { Task { await add(url) } }
     }
 }

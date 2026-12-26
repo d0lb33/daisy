@@ -3,7 +3,8 @@
 
   port_setup.py scan <game folder> [--exe <program>] [--launcher <program>]    one JSON object: programs, files to translate, Steam, advice
   port_setup.py save <port folder> < settings.json      port.json, modules.args and options.args
-  port_setup.py build <port folder> --for mac|iphone    runs build_ios.py with those files
+  port_setup.py build <port folder> --for mac|iphone|library    runs build_ios.py with those files. library: a .transplant file
+        for the Transplant app of many games (tools/build_library.py)
   port_setup.py add <port folder> <file>                take a Microsoft library the game lacks out of its installer
   port_setup.py why <port folder>                       what the Mac app's last run says about how the game ended
   port_setup.py export <port folder> <new.zip>          settings, logs and a summary, to send to someone who can help
@@ -19,6 +20,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shlex
 import shutil
@@ -459,6 +461,11 @@ def port_folder(folder, name):
 
 # ---- building ------------------------------------------------------------------------------------------------------
 
+def cover_of(dest):
+    """The game's cover in its port folder, for --launcher-art, or None. The Transplant app writes cover.jpg there."""
+    return next((dest / n for n in ("cover.jpg", "cover.png", "cover.heic") if (dest / n).is_file()), None)
+
+
 def free_jobs(cores=None, free=None):
     """Compile jobs that fit in the memory that is free now. One large module can take 8 GB, and a Mac that runs out of
     memory restarts."""
@@ -596,6 +603,19 @@ def game_zip(dest, port, folder):
             path.parent.mkdir(parents=True, exist_ok=True)
             return path, True
         n += 1
+
+
+def package_of(dest, port):
+    """The game's .transplant file. A new one takes its place: an older one may not fit the Transplant app any more."""
+    home = dest.parent.parent if dest.parent.name == "work" else dest
+    return home / "packages" / (re.sub(r"[/:\\]", "-", port["title"]).lstrip(".") + ".transplant")
+
+
+def package_info(package):
+    """What the package says about itself: its bundle ID, and the version of the Transplant app that takes it."""
+    with zipfile.ZipFile(package) as z:
+        info = plistlib.loads(z.read("Info.plist"))
+    return {"package_id": info["CFBundleIdentifier"], "package_version": info["TransplantABI"]}
 
 
 def next_ipa(dest, port):
@@ -803,7 +823,8 @@ def build_port(dest, target):
     runtime, without = runtime_files(dest, port)
     added = [os.path.basename(a) for a in runtime]
     videos, silent = videos_for(dest, port)
-    out = dest / target
+    sdk = os.environ.get("TRANSPLANT_LIBRARY_SDK", "iphoneos") if target == "library" else ""      # another one, for tests
+    out = dest / ("mac" if target == "mac" else "iphone" if sdk in ("", "iphoneos") else sdk)       # the IPA has the same translated code
     if (out / "data").is_symlink() and os.path.realpath(out / "data") != os.path.realpath(folder):
         (out / "data").unlink()   # the game folder moved, or a copy took its place
     modules = (dest / "modules.args").read_text().splitlines()
@@ -811,6 +832,8 @@ def build_port(dest, target):
                f"@{dest / 'options.args'}"]
     command += [x for a in runtime for x in ("--runtime-dll", a)]
     command += [x for v in videos for x in ("--video", v)]
+    if art := cover_of(dest):
+        command += ["--launcher-art", str(art)]
     name = app_name(port["title"])
 
     def started(search):
@@ -825,7 +848,7 @@ def build_port(dest, target):
     if port["bits"] == 64 and library.is_file() and not own_library(dest):
         command += ["--d3d11-shaders", str(library.parent)]
         print(f"Shaders from the game's files, ready in this app: {len(json.loads((library.parent / 'shaders.json').read_text()))}", flush=True)
-    ipa = zipped = None
+    ipa = zipped = package = None
     make = False
     kind = port["game_files"]
     if kind in ("blocks", "plain"):
@@ -835,6 +858,10 @@ def build_port(dest, target):
     if target == "mac":
         # its own bundle ID, so its files and saves are apart from other builds
         command += ["--sdk", "maccatalyst", "--bundle-id", f"local.daisy.{name}Mac", "--build"]
+    elif target == "library":
+        package = package_of(dest, port)
+        package.parent.mkdir(parents=True, exist_ok=True)
+        command += ["--sdk", sdk]
     else:
         ipa, number = next_ipa(dest, port)
         command += ["--sdk", "iphoneos", "--build-number", str(number), "--ipa", str(ipa)]
@@ -850,19 +877,30 @@ def build_port(dest, target):
               "options": (dest / "options.args").read_text().splitlines(), "added": added, "missing": without, "videos": len(videos), "videos_without_copy": silent, "jobs": jobs, "result": "stopped before the end"}
     note = dest / f"built-{target}.json"      # what this build used. The settings may change after it
     note.write_text(json.dumps(record, indent=1, ensure_ascii=False))
-    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-                             env=env, start_new_session=True)
+    fresh = package and package.with_name(f".{package.stem}.new.transplant")
+    if fresh:
+        fresh.unlink(missing_ok=True)       # of one that was stopped
+    failed = 0
     with open(dest / f"{target}.log", "w") as log:
         Status.now.set(log=True)
-        for text in child.stdout:
-            log.write(text)
-            log.flush()
-            text = text.rstrip("\n")
-            print(text, flush=True)
-            tail = (tail + [text])[-200:]
-            progress.line(text)
+        for step in [command] + ([[sys.executable, "-I", "-B", "-u", str(HERE / "tools" / "build_library.py"), "game", str(out), str(fresh)]] if fresh else []):
+            if step is not command:
+                say("app", 0.9, "Packing the game")
+            child = subprocess.Popen(step, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                                     env=env, start_new_session=True)
+            for text in child.stdout:
+                log.write(text)
+                log.flush()
+                text = text.rstrip("\n")
+                print(text, flush=True)
+                tail = (tail + [text])[-200:]
+                progress.line(text)
+            failed = child.wait()
+            if failed:
+                break
     progress.stop.set()
-    failed = child.wait()
+    if fresh and not failed:
+        os.replace(fresh, package)
     record.update(ended=now(), result="failed: " + explain(tail) if failed else "finished")
     note.write_text(json.dumps(record, indent=1, ensure_ascii=False))
     if failed:
@@ -870,11 +908,15 @@ def build_port(dest, target):
     if make:
         (dest / "zip.json").write_text(json.dumps({**zips_made(dest), kind: {"zip": str(zipped), "game": mark}}))
     app = out / "Derived" / "Build" / "Products" / "Release-maccatalyst" / f"{name}.app"
-    done = {"for": target, "app": str(app) if target == "mac" else "", "ipa": str(ipa or ""), "zip": str(zipped or ""),
+    done = {"for": target, "app": str(app) if target == "mac" else "", "ipa": str(ipa or ""), "package": str(package or ""),
+            "package_bytes": package.stat().st_size if package else 0, "zip": str(zipped or ""),
             "zip_bytes": zipped.stat().st_size if zipped else 0, "game_files": kind,
             "steam": next((t[7:] for t in tail_of(dest / f"{target}.log") if t.startswith("Steam: ")), ""), "added": added}
-    if not Path(done["app"] or done["ipa"]).exists():
+    if not Path(done["app"] or done["ipa"] or done["package"]).exists():
         raise Problem("The build finished without making the app")
+    if package:
+        done |= package_info(package)
+    (dest / f"done-{target}.json").write_text(json.dumps(done, ensure_ascii=False))      # progress.json has the last build only
     say("done", 1.0, "Done")
     Status.now.set(done=done)
     print("@DONE " + json.dumps(done), flush=True)
@@ -1107,7 +1149,7 @@ def export(dest, out, replace=False):
         if (dest / f).is_file():
             add(f"settings/{f}", dest / f)
     builds = []
-    for target, words_for in (("mac", "Mac"), ("iphone", "iPhone and iPad")):
+    for target, words_for in (("mac", "Mac"), ("iphone", "iPhone and iPad"), ("library", "Transplant library")):
         log, note = dest / f"{target}.log", dest / f"built-{target}.json"
         if not log.is_file():
             continue
@@ -1185,7 +1227,7 @@ def main():
     s.add_argument("port")
     s = sub.add_parser("build")
     s.add_argument("port")
-    s.add_argument("--for", dest="target", choices=["mac", "iphone"], required=True)
+    s.add_argument("--for", dest="target", choices=["mac", "iphone", "library"], required=True)
     s = sub.add_parser("export")
     s.add_argument("port")
     s.add_argument("zip")

@@ -7,6 +7,7 @@ Example (32-bit or 64-bit auto-detected from the PE header):
 """
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+import glob
 import gzip
 import hashlib
 import json
@@ -92,7 +93,7 @@ RUNTIME_SKIP = {
     "main.c", "plughost.c", "steam32.c", "user32.m", "gl32.m",
     "gui32.m", "gui32_font.m", "gui32_more.m", "gui32_wapi.m", "w32glue.m",
 }
-IOS32_SKIP = {"AppHost64.m", "GuestLauncher.m", "Library.m", "GameSign.m"}     # the last two: tools/build_library.py
+IOS32_SKIP = {"AppHost64.m", "GuestLauncher.m", "Library.m", "LibraryUI.m", "GameSign.m", "Nearby.m"}     # from Library.m on: tools/build_library.py
 # ios/ files that a launcher has a copy of its own of (ios/GuestHost.h), and names for their classes that differ from the app's
 LAUNCHER_IOS = ("GuestLauncher.m", "GuestRun.m", "gdi_uikit.m", "movies_uikit.m", "user32_uikit.m")
 LAUNCHER_CLASSES = ("DaisyGuestCanvas", "DaisyGuestPanel", "DaisyGdiPresenter")
@@ -435,7 +436,7 @@ HOST_DEFINES = ["DAISY_TOUCH_CONTROLLER=1", "DAISY_MODS=1", "DAISY_ZIP=1", "DAIS
 HOST64 = [("AppHost64.m", ""), ("TouchController.m", ""), ("Diagnostics.m", ""), ("Background.m", ""), ("PerfMonitor.m", "-O2"), ("SteamProfile.m", ""),
           ("seed_data.m", ""), ("game_import.m", "-O2"), ("Mods.m", "-O2"), ("ModPackage.m", "-O2"),
           ("ModsUI.m", "-O2"), ("zip_stream.m", "-O2"), ("zip_blocks.c", "-O2"),
-          ("GameSource.m", ""), ("Launcher.m", "")]
+          ("GameSource.m", ""), ("Launcher.m", ""), ("PadMenu.m", "")]
 
 
 def _uid(seed):
@@ -1195,16 +1196,27 @@ def _compile_launcher(job):
     return cmd[-3], r.returncode, r.stderr
 
 
-def launcher_library(ldir, guest_lib, sdk, min_ios, dev_dir):
+def launcher_library(ldir, guest_lib, sdk, min_ios, dev_dir, again=True):
     """Link the launcher's translated code with a runtime of its own (ios/GuestHost.h). Returns the library.
 
-    It must not need anything of the app: in LiveContainer the app is a library itself, and dyld would not find it."""
+    It must not need anything of the app: in LiveContainer the app is a library itself, and dyld would not find it.
+    again=False: the one that is there will do, if nothing it is made of has changed."""
     objs, jobs = os.path.join(ldir, "runtime"), []
+    lib, note = os.path.join(ldir, LAUNCHER_LIB), os.path.join(ldir, "runtime.json")
+    parts = sorted(p for d in ("runtime", "runtime/arm64", "ios") for p in glob.glob(os.path.join(HERE, d, "*")) if os.path.isfile(p)) + [
+        os.path.join(ldir, "ios_manifest.c"), guest_lib]
+    mark = hashlib.sha256()
+    for p in parts:
+        with open(p, "rb") as f:
+            mark.update(hashlib.file_digest(f, "sha256").digest())
+    if not again and os.path.exists(lib) and os.path.exists(note) and open(note).read() == mark.hexdigest():
+        return lib
     shutil.rmtree(objs, ignore_errors=True)
     os.makedirs(objs)
     manifest = os.path.join(ldir, "ios_manifest.c")
     cc = _ios_cc(sdk, min_ios) + ["-g", *(f"-D{d}" for d in HOST_DEFINES + ["PE2_IOS_GDI=1", "DAISY_EXTERNAL_GUEST_WINDOW=1"]),
                                   *(f"-D{c}=Launcher{c}" for c in LAUNCHER_CLASSES), "-fvisibility=hidden",
+                                  "-include", os.path.join(HERE, "ios", "LauncherBundle.h"),
                                   *(f"-I{os.path.join(HERE, d)}" for d in ("runtime/arm64", "runtime", "ios"))]
     if sdk[0] == "maccatalyst":     # UIKit for Mac is beside the Mac's own frameworks
         cc += ["-iframework", os.path.join(sdk[1], "System/iOSSupport/System/Library/Frameworks")]
@@ -1217,15 +1229,16 @@ def launcher_library(ldir, guest_lib, sdk, min_ios, dev_dir):
         bad = [f"{src}\n{err[:3000]}" for src, rc, err in ex.map(_compile_launcher, jobs) if rc]
     if bad:
         raise SystemExit("The launcher's runtime did not compile:\n" + "\n".join(bad[:3]))
-    lib = os.path.join(ldir, LAUNCHER_LIB)
     r = subprocess.run(_ios_cc(sdk, min_ios) + [
-        "-dynamiclib", "-o", lib, "-install_name", f"@rpath/{LAUNCHER_LIB}", "-Wl,-exported_symbol,_daisy_launcher_guest",
+        "-dynamiclib", "-o", lib, "-install_name", f"@rpath/{LAUNCHER_LIB}", "-Wl,-exported_symbol,_daisy_launcher_guest", "-Wl,-headerpad,0x1000",
         "-Wl,-U,_pe2_layer_trace", "-Wl,-U,_pe2_present_surface", *[j[0][-1] for j in jobs], guest_lib, "-lz",
         *(["-iframework", os.path.join(sdk[1], "System/iOSSupport/System/Library/Frameworks")] if sdk[0] == "maccatalyst" else []),
         *[x for f in IOS_FRAMEWORKS for x in ("-framework", f)]], capture_output=True, text=True, env=_ios_env(dev_dir))
     if r.returncode:
         raise SystemExit("The launcher did not link:\n" + r.stderr[-6000:])
     subprocess.run(["xcrun", "dsymutil", lib, "-o", lib + ".dSYM"], check=True, capture_output=True, env=_ios_env(dev_dir))
+    with open(note, "w") as f:
+        f.write(mark.hexdigest())
     print(f"Linked the launcher: {lib}", flush=True)
     return lib
 

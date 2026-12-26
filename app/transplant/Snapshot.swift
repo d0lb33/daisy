@@ -1,11 +1,14 @@
 // Only in a test build (build.sh --test): opens a game, tries the choices, builds, and writes pictures of its own window.
 //   TRANSPLANT_GAMES=<empty folder> SNAPSHOT_DIR=<folder> SNAPSHOT_GAME=<game folder> [SNAPSHOT_BUILD=mac|iphone] [SNAPSHOT_LAUNCHER=1]
 //   TRANSPLANT_GAMES=<folder> SNAPSHOT_DIR=<folder> SNAPSHOT_OUTSIDE=<seconds to follow builds that something else starts>
+//   TRANSPLANT_DEMO=1 SNAPSHOT_DIR=<folder> SNAPSHOT_TOUR=1      every view with made-up games, light and dark, small and large
 import AppKit
+import Network
 
 @MainActor enum Snapshot {
     static func run(_ library: Library) async {
         let env = ProcessInfo.processInfo.environment
+        if let dir = env["SNAPSHOT_DIR"], env["SNAPSHOT_TOUR"] != nil, Demo.on { await tour(library, dir) }
         guard let dir = env["SNAPSHOT_DIR"], let game = env["SNAPSHOT_GAME"] ?? env["SNAPSHOT_OUTSIDE"] else { return }
         func shot(_ name: String) async {
             try? await Task.sleep(for: .milliseconds(700))
@@ -58,11 +61,13 @@ import AppKit
             await port.look(skip: true); state("skipped"); await shot("6-skipped")
             await port.look(skip: false); state("not skipped")
         }
+        if let art = env["SNAPSHOT_COVER"] { port.setCover(try? Data(contentsOf: URL(fileURLWithPath: art))); print("cover: \(port.cover != nil) \(port.problem)"); await shot("6-cover") }
         if let g = port.scan.groups.first(where: { $0.id == "tools" }) { port.set(g, true) }
         let named = port.settings.title
         port.settings.title = " "; try? await Task.sleep(for: .seconds(1)); await shot("7-problem")
         port.settings.title = named
         if let target = env["SNAPSHOT_BUILD"] {
+            if port.scan.steam.choices[port.settings.steam] != "" { port.settings.steam = "none" }
             port.target = target
             let building = Task { await port.build() }
             try? await Task.sleep(for: .seconds(2))
@@ -72,6 +77,25 @@ import AppKit
             print("phase \(port.phase)")
             try? await Task.sleep(for: .seconds(2.5))      // it is not shown again as a build from outside
             print("later \(port.phase), outside \(port.outside != nil)")
+            // SNAPSHOT_PAIR=<port>: pairs with an app on this Mac, whose number is agreed to there, and SNAPSHOT_SEND=<port file> sends
+            if let p = env["SNAPSHOT_PAIR"].flatMap(NWEndpoint.Port.init) {
+                library.sheet = .init(kind: .send, port: port)
+                let near = Nearby.shared
+                let pairing = Task { await near.pair(.init(id: "", name: "Simulator", endpoint: .hostPort(host: "127.0.0.1", port: p))) }
+                while near.pairing != nil && near.pairing?.number == nil || near.pairing == nil && near.problem.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
+                print("number \(near.pairing?.number ?? "none") \(near.problem)"); fflush(stdout)
+                await shot("10-pairing"); near.same(true); await pairing.value
+                print("devices \(near.devices.map(\.name)) \(near.problem)"); fflush(stdout)
+                while !FileManager.default.fileExists(atPath: env["SNAPSHOT_SEND"] ?? "/") { try? await Task.sleep(for: .milliseconds(200)) }
+                let to = (try? String(contentsOfFile: env["SNAPSHOT_SEND"] ?? "", encoding: .utf8)).flatMap { NWEndpoint.Port($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                if let to, let d = near.devices.first { await near.send(port.parcels, title: port.settings.title, to: d, at: .hostPort(host: "127.0.0.1", port: to)) }
+                if let d = near.devices.first {
+                    try? await Task.sleep(for: .seconds(2))          // again, and to the device as Bonjour finds it
+                    let began = Date.now; await near.send(port.parcels, title: port.settings.title, to: d); print("again in \(Date.now.timeIntervalSince(began)) s: \(String(describing: near.job?.phase))")
+                }
+                print("found by Bonjour: to pair \(near.new.map(\.name)), paired \(near.here.keys.count) \(near.problem)")
+                print("sent \(String(describing: near.job?.phase))"); await shot("11-sent")
+            }
         }
         if let file = env["SNAPSHOT_ADD"] {
             print("missing: \(port.missing.map(\.name)), added: \(port.added.map(\.name))")
@@ -95,4 +119,72 @@ import AppKit
         try? await Task.sleep(for: .seconds(1))
         exit(0)
     }
+
+    /// A picture of this app's own window as it is on the screen, with its materials. Needs no permission for a window of one's own.
+    private static func picture(_ window: NSWindow) -> CGImage? {
+        typealias Make = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        guard let f = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { return nil }
+        return unsafeBitCast(f, to: Make.self)(.null, 1 << 3, UInt32(window.windowNumber), 1)?.takeRetainedValue()
+    }
+
+    private static func tour(_ library: Library, _ dir: String) async -> Never {
+        try? await Task.sleep(for: .seconds(1))
+        guard let window = NSApp.windows.first(where: { $0.isVisible && $0.toolbar != nil }) else { print("no window"); exit(1) }
+        let all = library.ports
+        func game(_ name: String) -> Port { all.first { $0.settings.title == name }! }
+        func shot(_ name: String) async {
+            try? await Task.sleep(for: .milliseconds(900))
+            let shown = window.attachedSheet ?? window
+            guard let image = picture(shown), let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { print("no picture of \(name)"); return }
+            try? data.write(to: URL(fileURLWithPath: dir + "/" + name + ".png"))
+        }
+        // The keyboard: Tab to the grid, two to the right, one down, Return
+        func press(_ code: UInt16, _ text: String, _ flags: NSEvent.ModifierFlags = []) async {
+            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                if let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                            context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code) { window.sendEvent(e) }
+            }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        window.setContentSize(NSSize(width: 1240, height: 860))
+        window.makeKey()
+        for tabs in 1...6 where library.selected == nil {
+            await press(48, "\t")
+            await press(124, "\u{F703}", [.function, .numericPad]); await press(124, "\u{F703}", [.function, .numericPad]); await shot("keyboard")
+            await press(125, "\u{F701}", [.function, .numericPad]); await press(36, "\r")
+            print("after \(tabs) tabs: \(library.selected?.settings.title ?? "none")")
+        }
+        library.selected = nil
+        let paper = game("Paper Kingdoms")
+        paper.setCover(Data("no picture".utf8)); print("not a picture: \(paper.problem), \(paper.status.rawValue)"); paper.problem = ""
+        paper.setCover(try? Data(contentsOf: game("Station Nine").place.appending(path: "cover.jpg"))); print("cover set: \(paper.cover != nil) \(paper.problem)")
+        paper.removeCover(); print("cover removed: \(paper.cover == nil) \(paper.problem)")
+        for (look, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            NSApp.appearance = NSAppearance(named: appearance)
+            for (size, w, h) in [("small", 720.0, 500.0), ("large", 1240.0, 860.0)] {
+                window.setContentSize(NSSize(width: w, height: h)); window.center()
+                let end = "-\(look)-\(size)"
+                library.ports = all; library.selected = nil; await shot("library" + end)
+                library.ports = []; await shot("empty" + end)
+                library.ports = all
+                for (name, title) in [("ready", "Harbor Lights"), ("building", "Moth & Lantern"), ("yellow", "The Long Orchard"), ("failed", "Rally Dust 98"), ("missing", "Tidebreaker"), ("iphone", "Station Nine")] {
+                    library.selected = game(title); await shot(name + end)
+                }
+                library.selected = game("The Long Orchard"); try? await Task.sleep(for: .milliseconds(500))
+                func scrolls(_ v: NSView) -> [NSScrollView] { ((v as? NSScrollView).map { [$0] } ?? []) + v.subviews.flatMap(scrolls) }
+                if let s = scrolls(window.contentView!).first(where: { $0.frame.width > 400 }) { s.contentView.scroll(to: NSPoint(x: 0, y: 420)); s.reflectScrolledClipView(s.contentView) }
+                await shot("scrolled" + end)
+                advanced = true; library.selected = game("Copper Canyon"); await shot("advanced" + end); advanced = false
+                library.sheet = .init(kind: .log, port: game("Moth & Lantern")); await shot("log" + end)
+                library.sheet = nil; try? await Task.sleep(for: .milliseconds(600))
+                library.sheet = .init(kind: .send, port: game("Station Nine")); await shot("send" + end)
+                library.sheet = nil; try? await Task.sleep(for: .milliseconds(600))
+                Demo.nearby(sending: true); library.sheet = .init(kind: .send, port: game("The Long Orchard")); await shot("sending" + end)
+                Demo.nearby(pairing: true); await shot("pairing" + end)
+                Demo.nearby(sending: true); library.sheet = nil; library.selected = game("The Long Orchard"); await shot("orchard" + end); Demo.nearby()
+            }
+        }
+        exit(0)
+    }
+    static var advanced = false
 }

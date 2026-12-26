@@ -1,0 +1,324 @@
+// One game: its cover and the one thing to do next on the cover's colour, then what needs attention, then its settings.
+import SwiftUI
+
+struct GamePage: View {
+    var library: Library
+    @Bindable var port: Port
+    @State private var advanced = false
+
+    var body: some View {
+        GeometryReader { g in
+            ScrollView {
+                VStack(spacing: 0) {
+                    Hero(port: port, library: library, room: g.size, top: g.safeAreaInsets.top)
+                    VStack(spacing: 10) {
+                        Notices(port: port, library: library)
+                        Picker("Settings", selection: $advanced) {
+                            Text("Settings").tag(false)
+                            Text("Advanced").tag(true)
+                        }
+                        .pickerStyle(.segmented).labelsHidden().fixedSize().padding(.top, 8)
+                    }
+                    .frame(maxWidth: 706).padding(.horizontal, 20).padding(.top, 16)
+                    Group { if advanced { AdvancedSettings(port: port) } else { EverydaySettings(port: port) } }
+                        .formStyle(.grouped).scrollDisabled(true).fixedSize(horizontal: false, vertical: true)
+                        .disabled(port.building || port.looking)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .ignoresSafeArea(.container, edges: .top)
+        }
+        .navigationTitle(port.settings.title)
+        .modifier(PageToolbar())
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button { library.selected = nil } label: { Label("Library", systemImage: "chevron.backward") }.help("Back to the library")
+            }
+            PageSpacer()
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button { library.sheet = .init(kind: .log, port: port) } label: { Label("Log", systemImage: "text.alignleft") }.help("Show the build's log")
+                Button { library.sheet = .init(kind: .send, port: port) } label: { Label("Send", systemImage: "square.and.arrow.up") }.help("Send to an iPhone or iPad")
+            }
+        }
+        .task { if port.scan.bits == 32, port.scan.runtime == nil, !port.building { await port.look() } }   // added before this was looked for
+#if SNAPSHOT
+        .onAppear { advanced = Snapshot.advanced }
+#endif
+    }
+}
+
+/// The page shows the title itself, large. The window keeps it for the Window menu. The toolbar is on the cover's colour
+/// until the settings are scrolled under it.
+struct PageToolbar: ViewModifier {
+    @State private var under = false
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            content
+                .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y > 170 } action: { under = $1 }
+                .toolbar(removing: .title)
+                .toolbarBackgroundVisibility(under ? .visible : .hidden, for: .windowToolbar)
+        } else { content }
+    }
+}
+struct PageSpacer: ToolbarContent {
+    var body: some ToolbarContent {
+        if #available(macOS 26, *) { ToolbarSpacer(.flexible, placement: .primaryAction) }
+    }
+}
+
+struct Hero: View {
+    @Bindable var port: Port
+    var library: Library, room: CGSize, top: CGFloat
+
+    var body: some View {
+        let field = port.field, small = room.width < 640 || room.height < 560
+        HStack(alignment: .bottom, spacing: small ? 20 : 30) {
+            cover.frame(width: small ? 128 : 190)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(port.settings.title)
+                    .font(.system(size: small ? 28 : 42, weight: .black).width(.expanded)).lineLimit(3).minimumScaleFactor(0.6)
+                    .fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
+                Text(kind).foregroundStyle(field.ink.opacity(0.75)).padding(.top, 6)
+                if port.building { progress(field).padding(.top, small ? 14 : 24) } else { actions(field).padding(.top, small ? 14 : 24) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .foregroundStyle(field.ink)
+        .padding(.horizontal, small ? 24 : 36).padding(.bottom, small ? 22 : 32).padding(.top, top + (small ? 12 : 22))
+        .background {
+            LinearGradient(colors: [field.color, field.shade(0.82)], startPoint: .top, endPoint: .bottom)
+                .padding(.top, -600)       // pulling the page down shows more of it
+        }
+        .environment(\.colorScheme, field.scheme)
+    }
+
+    private var cover: some View {
+        CoverView(port: port, radius: 12)
+            .shadow(color: .black.opacity(0.35), radius: 14, y: 7)
+            .modifier(CoverDrop(port: port, radius: 12))
+            .overlay(alignment: .bottomTrailing) {
+                Menu { CoverCommands(port: port) } label: { Image(systemName: "photo.badge.plus") }
+                    .menuStyle(.button).menuIndicator(.hidden).buttonStyle(CoverButton()).fixedSize().padding(8)
+                    .help("Change the cover. You can also drop a picture on it").accessibilityLabel("Change Cover")
+            }
+            .contextMenu { CoverCommands(port: port) }
+            .focusable().focusEffectDisabled(false)
+            .onPasteCommand(of: [.image, .fileURL]) { _ in port.pasteCover() }
+    }
+
+    private var kind: String {
+        [port.scan.engine, "\(port.scan.bits)-bit", port.scan.bytes.formatted(.byteCount(style: .file))].filter { !$0.isEmpty }.joined(separator: "  ·  ")
+    }
+
+    private func progress(_ field: Field) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(["mac": "Building for this Mac", "library": "Building for iPhone and iPad"][port.target] ?? "Building a separate app").fontWeight(.semibold)
+                Spacer()
+                Text("\(Int(port.fraction * 100))%").monospacedDigit()
+            }
+            Bar(value: port.fraction, ink: field.ink).frame(height: 6)
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(port.words).lineLimit(1)
+                    if port.outside != nil { Text("Started outside this app, by a terminal or an agent") }
+                }
+                .font(.callout).foregroundStyle(field.ink.opacity(0.75))
+                Spacer()
+                Button("Stop") { port.stop() }.buttonStyle(Plate(field: field, main: false))
+            }
+        }
+        .frame(maxWidth: 520)
+    }
+
+    private func actions(_ field: Field) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            let targets = Picker("Build for", selection: $port.target) { ForEach(port.targets, id: \.self) { Text(Port.name($0)).tag($0) } }.labelsHidden()
+            ViewThatFits(in: .horizontal) { targets.pickerStyle(.segmented).fixedSize(); targets.pickerStyle(.menu).fixedSize() }
+            .help("iPhone and iPad: a game for the library of the Transplant app. Separate App: an app of its own that you sign")
+            HStack(spacing: 10) {
+                if !port.hasResult {
+                    Button("Build") { Task { await port.build() } }.buttonStyle(Plate(field: field, main: true)).disabled(!port.canBuild)
+                } else {
+                    if port.target == "mac" {
+                        Button(port.playing ? "Playing" : "Open") { Task { await port.open() } }.buttonStyle(Plate(field: field, main: true)).disabled(port.playing)
+                    } else if port.target == "library" {
+                        Button("Send…") { library.sheet = .init(kind: .send, port: port) }.buttonStyle(Plate(field: field, main: true))
+                    } else if let f = port.finished("iphone") {
+                        Button("Show IPA") { NSWorkspace.shared.selectFile(f.ipa, inFileViewerRootedAtPath: "") }.buttonStyle(Plate(field: field, main: true))
+                    }
+                    Button("Build Again") { Task { await port.build() } }.buttonStyle(Plate(field: field, main: false)).disabled(!port.canBuild)
+                }
+                if port.looking { ProgressView().controlSize(.small).accessibilityLabel("Reading the game") }
+            }
+        }
+    }
+}
+
+struct Bar: View {
+    var value: Double, ink: Color
+    var body: some View {
+        GeometryReader { g in
+            Capsule().fill(ink.opacity(0.22))
+            Capsule().fill(ink).frame(width: max(g.size.height, g.size.width * value)).animation(.easeOut, value: value)
+        }
+        .accessibilityElement().accessibilityLabel("Build progress").accessibilityValue("\(Int(value * 100)) percent")
+    }
+}
+
+/// A button on the game's colour: the main one in the ink, the others in a tint of it.
+struct Plate: ButtonStyle {
+    var field: Field, main: Bool
+    @Environment(\.isEnabled) private var on
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 14, weight: .semibold)).frame(minWidth: main ? 90 : 0)
+            .padding(.horizontal, 16).frame(height: 34)
+            .foregroundStyle(main ? field.shade(field.light ? 1 : 0.8) : field.ink)
+            .background(field.ink.opacity(main ? 1 : 0.18), in: Capsule())
+            .contentShape(Capsule())
+            .opacity(!on ? 0.45 : configuration.isPressed ? 0.7 : 1)
+    }
+}
+
+struct CoverButton: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.font(.system(size: 14, weight: .medium)).foregroundStyle(.white).frame(width: 30, height: 30)
+            .background(.black.opacity(configuration.isPressed ? 0.75 : 0.5), in: Circle()).contentShape(Circle())
+    }
+}
+
+/// What went wrong, what is missing, and how the last build and the last run ended.
+struct Notices: View {
+    var port: Port, library: Library
+    var body: some View {
+        if !port.scan.stop.isEmpty { Notice(symbol: "xmark.octagon.fill", color: .red, title: "This game cannot be built", text: port.scan.stop) }
+        if !port.problem.isEmpty { Notice(symbol: "exclamationmark.triangle.fill", color: .orange, title: "Something needs a change", text: port.problem) { Button("OK") { port.problem = "" } } }
+        if case .failed(let why) = port.phase, why != port.problem {
+            Notice(symbol: "exclamationmark.triangle.fill", color: .red, title: "The build did not finish", text: why) {
+                Button("Show Log") { library.sheet = .init(kind: .log, port: port) }
+            }
+        }
+        if !port.missing.isEmpty, !port.building {
+            Notice(symbol: "exclamationmark.triangle.fill", color: .orange,
+                   title: "\(port.missing.map(\.name).formatted()) \(port.missing.count == 1 ? "is" : "are") missing", text: "The game may not start without \(port.missing.count == 1 ? "it" : "them"). Advanced shows what asks for \(port.missing.count == 1 ? "it" : "them").") {
+                if port.missing.contains(where: { !$0.product.isEmpty }) { Button("Add File…") { Task { await port.addMissing() } } }
+            }
+        }
+        if let e = port.ending { EndingView(port: port, ending: e) }
+        if port.closed, !port.building {
+            Notice(symbol: "moon.zzz.fill", color: .secondary, title: "The game closed", text: "If that was not you, Transplant can look for the reason.") {
+                Button("Find Out Why") { Task { await port.findOut() } }.disabled(port.asking)
+                    .help("Reads the log of the last time the game ran here. macOS may ask whether Transplant can read it")
+            }
+        }
+        if case .done(let f) = port.phase { Done(port: port, f: f) }
+        SendingNotice(port: port, library: library)
+    }
+}
+
+struct Notice<Actions: View>: View {
+    var symbol: String, color: Color, title: String, text: String
+    @ViewBuilder var actions: Actions
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: symbol).foregroundStyle(color).font(.title3).frame(width: 22)
+            VStack(alignment: .leading, spacing: 2) {
+                if !title.isEmpty { Text(title).fontWeight(.semibold) }
+                Text(text).foregroundStyle(title.isEmpty ? .primary : .secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            actions
+        }
+        .padding(12).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .accessibilityElement(children: .contain)
+    }
+}
+extension Notice where Actions == EmptyView {
+    init(symbol: String, color: Color, title: String, text: String) { self.init(symbol: symbol, color: color, title: title, text: text) { EmptyView() } }
+}
+
+struct Done: View {
+    var port: Port, f: Finished
+    var body: some View {
+        Notice(symbol: "checkmark.circle.fill", color: .green, title: title,
+               text: details.joined(separator: "\n")) {
+            if f.target == "library" { Button("Show in Finder") { NSWorkspace.shared.selectFile(f.file, inFileViewerRootedAtPath: "") } }
+            else if !f.zip.isEmpty { Button("Show Game Zip") { NSWorkspace.shared.selectFile(f.zip, inFileViewerRootedAtPath: "") } }
+        }
+    }
+    private var title: String {
+        let name = (f.file as NSString).lastPathComponent
+        return ["mac": "The Mac app is ready", "library": "\(name) is ready to send"][f.target] ?? "\(name) is ready to sign and install"
+    }
+    private var details: [String] {
+        var out = [String]()
+        if let n = f.packageBytes, f.target == "library" { out.append("\(n.formatted(.byteCount(style: .file))). Transplant on your iPhone or iPad signs it when it arrives") }
+        if !f.steam.isEmpty { out.append("Steam: \(f.steam)") }
+        if f.zipBytes > 0 { out.append("Game zip: \(f.zipBytes.formatted(.byteCount(style: .file))), from \(port.scan.bytes.formatted(.byteCount(style: .file))) of files") }
+        if f.gameFiles == "none" { out.append(f.target == "library" ? "It still needs a zip of the game’s files" : "When it opens, give it a zip you made before or the game's folder") }
+        if !f.added.isEmpty { out.append("Microsoft files in the app: \(f.added.formatted())") }
+        if f.gameFiles == "inside" { out.append(f.target == "library" ? "The game’s files are inside" : "The game’s files are inside the app") }
+        return out
+    }
+}
+
+struct EndingView: View {
+    var port: Port, ending: Ending
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: ending.advice.isEmpty ? "checkmark.circle.fill" : "exclamationmark.bubble.fill")
+                .foregroundStyle(ending.advice.isEmpty ? .green : .orange).font(.title3).frame(width: 22)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(ending.title).fontWeight(.semibold)
+                Text(ending.detail)
+                if !ending.said.isEmpty { Text("The game said: “\(ending.said)”").lineLimit(4) }
+                if !ending.advice.isEmpty { Text(ending.advice + ".") }
+            }
+            .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            Button { port.ending = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).help("Close").accessibilityLabel("Close")
+        }
+        .padding(12).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
+struct LogSheet: View {
+    var port: Port
+    @State private var search = ""
+    @Environment(\.dismiss) private var dismiss
+    private var lines: [String] { let all = search.isEmpty ? port.log : port.log.filter { $0.localizedStandardContains(search) }; return all.suffix(400) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Build Log").font(.title2.bold())
+                Text(port.settings.title).foregroundStyle(.secondary).lineLimit(1)
+                Spacer()
+                TextField("Filter", text: $search, prompt: Text("Filter")).textFieldStyle(.roundedBorder).frame(width: 180)
+            }
+            if port.log.isEmpty {
+                ContentUnavailableView("No Log Yet", systemImage: "text.alignleft", description: Text("It is written while the game is built.")).frame(maxHeight: .infinity)
+            } else {
+                ScrollViewReader { view in
+                    ScrollView {
+                        Text(lines.joined(separator: "\n")).font(.system(size: 11, design: .monospaced))
+                            .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                        Color.clear.frame(height: 1).id("end")
+                    }
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.separator) }
+                    .onChange(of: port.log.count) { view.scrollTo("end") }
+                    .onAppear { view.scrollTo("end") }
+                }
+            }
+            HStack {
+                Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(port.log.joined(separator: "\n"), forType: .string) }.disabled(port.log.isEmpty)
+                Button("Export Settings and Logs…") { Task { await port.export() } }.disabled(port.exporting)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20).frame(minWidth: 560, idealWidth: 700, minHeight: 360, idealHeight: 460)
+        .onAppear { port.openLog() }
+    }
+}

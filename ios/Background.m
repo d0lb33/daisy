@@ -16,7 +16,8 @@ static pthread_mutex_t table = PTHREAD_MUTEX_INITIALIZER;        // the list; he
 static pthread_mutex_t sweep = PTHREAD_MUTEX_INITIALIZER;        // no queue goes away while all of them are paused or started
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t moved = PTHREAD_COND_INITIALIZER;
-static _Atomic int away, cut;                                    // cut: the sound was stopped, by us or by iOS
+enum { Gone = 1, Held = 2 };
+static _Atomic int away, cut;                                    // why the program waits; cut: the sound was stopped, by us or by iOS
 static int waiting;                                              // renderers at the gate
 static double lastFrame;
 static dispatch_queue_t session;                                 // changing the session can take a while: never on the main thread
@@ -36,9 +37,9 @@ int daisy_wait_front(void) {
     return waited;
 }
 // iOS allows GPU work until this notification has been handled, so a frame that is being made gets a moment to finish.
-static void hold(void) {
+static void hold(int why) {
     pthread_mutex_lock(&gate);
-    away = 1;
+    away |= why;
     double now = CACurrentMediaTime();
     if (lastFrame && now - lastFrame < 1) {
         struct timespec until;
@@ -49,10 +50,10 @@ static void hold(void) {
     }
     pthread_mutex_unlock(&gate);
 }
-static void let_go(void) {
+static void let_go(int why) {
     pthread_mutex_lock(&gate);
-    away = 0;
-    pthread_cond_broadcast(&moved);
+    away &= ~why;
+    if (!away) pthread_cond_broadcast(&moved);
     pthread_mutex_unlock(&gate);
 }
 
@@ -137,6 +138,14 @@ static void resume(int tries) {
     });
 }
 
+void daisy_hold(int on) {
+    if (!on) { let_go(Held); resume(6); return; }
+    OSStatus error;
+    hold(Held);
+    cut = 1;
+    fprintf(stderr, "sound: paused, the player is in the library, %d outputs\n", all(0, &error));
+}
+
 void daisy_background_start(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -147,14 +156,14 @@ void daisy_background_start(void) {
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
         [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
             OSStatus error;
-            hold();
+            hold(Gone);
             cut = 1;
             fprintf(stderr, "sound: paused, the app is in the background, %d outputs\n", all(0, &error));
             dispatch_async(session, ^{                           // other apps may play again
                 if (away) [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
             });
         }];
-        [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) { let_go(); resume(6); }];
+        [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) { let_go(Gone); resume(6); }];
         // iOS does not always say that an interruption is over; being in front again is reason enough to try
         [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { if (cut) resume(6); }];
         [nc addObserverForName:AVAudioSessionInterruptionNotification object:nil queue:nil usingBlock:^(NSNotification *n) {

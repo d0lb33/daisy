@@ -503,29 +503,36 @@ wait = float(os.environ.get("FAKE_WAIT", 0))
 for line in ("loader-test.exe: 32-bit", "Compiling 1 lifted C files", "Archived guest code", "Generated Xcode project"):
     print(line, flush=True); time.sleep(wait)
 if os.environ.get("FAKE_FAILS"): sys.exit("error: The disk is full")
-open(sys.argv[sys.argv.index("--ipa") + 1], "w").close(); print("Built it")
+if "--launcher-art" in sys.argv: print("Cover: " + sys.argv[sys.argv.index("--launcher-art") + 1], flush=True)
+if "--ipa" in sys.argv: open(sys.argv[sys.argv.index("--ipa") + 1], "w").close()
+print("Built it")
+"""
+PACKER = """import os, plistlib, sys, zipfile
+with zipfile.ZipFile(sys.argv[3], "w") as z: z.writestr("Info.plist", plistlib.dumps({"CFBundleIdentifier": "local.daisy.Test", "TransplantABI": "abc"}))
+if os.environ.get("FAKE_PACK_FAILS"): sys.exit("error: The disk is full")
 """
 FINDER = """import os, sys, time
 if os.environ.get("FAKE_SEARCH"): open(os.path.join(sys.argv[2] + ".pid"), "w").write(str(os.getpid())); time.sleep(60)
 """
-BUILD = "import sys, pathlib; sys.path[:0] = [sys.argv[1]]; import port_setup; port_setup.HERE = pathlib.Path(sys.argv[2]); port_setup.build(sys.argv[3], 'iphone')"
+BUILD = "import sys, pathlib; sys.path[:0] = [sys.argv[1]]; import port_setup; port_setup.HERE = pathlib.Path(sys.argv[2]); port_setup.build(sys.argv[3], sys.argv[4])"
 
 
 @unittest.skipUnless(capstone, "needs capstone")
 class ProgressTest(Case):
     """progress.json, from which the Transplant app shows a build that something else started. The builder here only prints."""
 
-    def start(self, **env):
+    def start(self, target="iphone", **env):
         fake = self.tmp / "fake" / "tools"
         if not fake.exists():
             fake.mkdir(parents=True)
             (fake / "build_ios.py").write_text(BUILDER)
+            (fake / "build_library.py").write_text(PACKER)
             (fake / "find_d3d9_shaders.py").write_text(FINDER)
             (fake / "intake.py").write_text(f"import runpy, sys\nsys.path.insert(0, {str(ROOT / 'tools')!r})\n"
                                             f"runpy.run_path({str(ROOT / 'tools' / 'intake.py')!r}, run_name='__main__')\n")
             port_setup.save(self.tmp / "title" / "work" / "app", settings(self.game, files=[], game_files="none"))
         self.dest = self.tmp / "title" / "work" / "app"
-        p = subprocess.Popen([sys.executable, "-B", "-c", BUILD, str(ROOT / "tools"), str(fake.parent), str(self.dest)],
+        p = subprocess.Popen([sys.executable, "-B", "-c", BUILD, str(ROOT / "tools"), str(fake.parent), str(self.dest), target],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env={**os.environ, **env})
         self.addCleanup(p.stdout.close)
         self.addCleanup(lambda: p.poll() is None and (p.kill(), p.wait()))
@@ -542,6 +549,35 @@ class ProgressTest(Case):
         self.assertEqual((now["pid"], now["for"], now["fraction"], now["log"]), (p.pid, "iphone", 1.0, True))
         self.assertTrue(Path(now["done"]["ipa"]).is_file())
         self.assertEqual(json.loads((self.dest / "scan.json").read_text())["port"], str(self.dest))    # so the app lists it
+
+    def test_package_for_the_library(self):
+        for x in range(2):
+            out = (p := self.start("library")).communicate(timeout=60)[0]
+            self.assertEqual(p.returncode, 0, out)
+        done = json.loads((self.dest / "done-library.json").read_text())
+        package = Path(done["package"])
+        self.assertEqual(self.read()["done"], done)
+        self.assertEqual((done["for"], done["ipa"], done["package_id"], done["package_version"]), ("library", "", "local.daisy.Test", "abc"))
+        self.assertEqual((package.parent.parent, list(package.parent.iterdir())), (self.tmp / "title", [package]))      # one, and always the newest
+        before = package.read_bytes()
+        p = self.start("library", FAKE_PACK_FAILS="1")
+        self.assertIn("disk is full", p.communicate(timeout=60)[0])
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(package.read_bytes(), before)
+
+    def test_package_name(self):
+        self.assertEqual(port_setup.package_of(self.tmp / "t" / "work" / "app", {"title": "../A: B/C\\D"}), self.tmp / "t" / "packages" / "-A- B-C-D.transplant")
+
+    def test_cover_goes_to_the_launcher(self):
+        p = self.start()
+        self.assertNotIn("--launcher-art", p.communicate(timeout=60)[0])
+        cover = self.dest / "cover.jpg"
+        cover.write_bytes(b"\xff\xd8\xff")
+        p = self.start()
+        self.assertIn(f"Cover: {cover}\n", p.communicate(timeout=60)[0])
+        port_setup.export(self.dest, self.tmp / "report.zip")       # the picture may be someone's work, so it is not shared
+        with zipfile.ZipFile(self.tmp / "report.zip") as z:
+            self.assertFalse([n for n in z.namelist() if "cover" in n])
 
     def test_fails(self):
         p = self.start(FAKE_FAILS="1")

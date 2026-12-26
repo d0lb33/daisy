@@ -267,7 +267,7 @@ and the zip contains the game, so both stay private.
 
 ### Many games in one app
 
-`tools/build_library.py` makes one Transplant app without a game, and packages of games that the app takes in later. This is an experiment for 32-bit games.
+`tools/build_library.py` makes one Transplant app without a game, and packages of games that the app takes in later. This is an experiment. It takes 32-bit and 64-bit games, 32-bit games with a launcher of their own, and the `--steam` choices that an app of the game's own has (`game` is for 32-bit games only).
 
 ```bash
 py=/Applications/DAISY.app/Contents/Resources/py/arm64/bin/python3
@@ -275,18 +275,41 @@ py=/Applications/DAISY.app/Contents/Resources/py/arm64/bin/python3
 "$py" -I -B tools/build_library.py game <folder made by build_ios.py> "My Game.transplant"
 ```
 
-The first IPA is signed by the sideloader, as any other. The packages are unsigned. In the app, the person adds the certificate that Transplant was signed with (a `.p12` file and its password) and then the packages. Both can be chosen with the file picker or put in Transplant's folder in Files, which also works in LiveContainer. The app keeps the key in the device's keychain, signs `game.dylib` with it (`ios/GameSign.m`) and loads it when the game is chosen.
+The Transplant app on the Mac makes the package too: pick **iPhone and iPad** and press Build (`tools/port_setup.py build <port folder> --for library`). It goes in the game's `packages` folder, and a new build replaces it. Unless the game's files are set to be inside, they stay in their own zip. A new build of the game then changes only the small package.
 
+The first IPA is signed by the sideloader, as any other. The packages are unsigned. In the app, the person adds the certificate that Transplant was signed with (a `.p12` file and its password) and then the packages. Both can be chosen with the file picker or put in Transplant's folder in Files, which also works in LiveContainer. The app keeps the key in the device's keychain, signs `game.dylib`, and `GuestLauncher.dylib` if there is one, with it (`ios/GameSign.m`) and loads it when the game is chosen.
+
+- **Get from SideStore** asks SideStore for its certificate, also the SideStore inside LiveContainer (`askSideStore`, `ios/LibraryUI.m`). SideStore asks the person, then opens `transplant-library://certificate` with the `.p12` and its password. The app takes that only within ten minutes of asking, and never logs the link. It helps only when Transplant was signed with SideStore's certificate. An app that SideInstaller signed with its own needs the file from **Export** on SideInstaller's Certificates page. The button is not there inside LiveContainer, where the answer could not come back.
 - iOS loads a library only when its team is the app's, so the app refuses a certificate of another team. It has to be a development certificate that the device accepts.
 - iOS also looks for a provisioning profile that fits the name a library is signed under. A free account's profile is for one app ID, so every game is signed under Transplant's own app ID. With a game's own name, an iPad refused it with `code signature invalid` (errno 1), and `amfid` logged a non-matching `application-identifier`.
 - Apple does not support loading code from outside the app. A later iOS can end this.
 - The touch layout, opacity and haptics are shared by all games. Launch options, resolution, frame rate and playing from the zip belong to each game. The kind of touch input comes from its package.
 - Game files and saves are in `Application Support/Games/<bundle ID>`, apart from the package in `Application Support/Library`. Removing a game keeps them.
-- The runtime runs one game in a process. To play another, close the app and open it again.
+- The runtime runs one game in a process. **Back to Library** in a game's settings pauses the game and shows the library over it, and the game's button there says Resume. Another game needs a new process, so the app restarts itself: it asks iOS for its own link (`transplant-library:`) a few times and ends on the first answer, and iOS starts it for the next one (`reopen`, `ios/LibraryUI.m`). The app asks the player first only when a paused game could lose something. In the simulator of iOS 27.2 this took a third of a second. It has not been tried on a device. In LiveContainer, and wherever iOS does not start it again, the app closes and the game starts when the player opens it.
+- A 64-bit game, and one that its launcher has started, cannot start twice in a process. The app restarts to play it again.
+- The app has both runtimes. The one for 64-bit games is one object with a single name, `daisy_engine64` (`ios/Engine64.h`, `engine64` in `tools/build_library.py`), because the two define many of the same names. It holds the addresses of 64-bit games from the start of the app, and lets them go when a 32-bit game starts.
+- A 64-bit game asks for the size of the screen as it starts, so it waits until the app has turned to landscape. A Mac build of the app has no 64-bit runtime.
+- A game that brings its own `steam_api.dll` uses that one, and the log says so. The app's functions of the same name are left out for it (`runtime/loader.c`).
+- A paused game waits where it presents a frame (`daisy_hold`, `runtime/Background.h`), and its sound outputs pause. That covers Direct3D 9 and 11. A game that draws another way, or works on in another thread, can go on while the library shows.
+- `ios/LibraryUI.m` has the screens and `ios/Library.m` what is behind them. Rows that say "Not ready yet" are placeholders: saves in iCloud, and backing up, restoring and deleting saves. Sample games show every state a game can be in. They do not run.
+- A game without a picture gets one drawn from its name. The person can choose another from Photos or Files.
+- A game controller works in every screen of the app (`ios/PadMenu.m`), as do the arrow keys, Return and Escape. In a game, hold View and Menu together for the settings. The system's file and photo choosers and the password question need touch. In a simulator, `PE2_PAD` names a file with the held buttons as a hexadecimal mask of `DaisyPress`; the game does not see them.
 - A package fits the version of the runtime headers it was made with. The app compares `TransplantABI` and refuses others. `build_library.py game` makes a new package from an existing build without translating it again, unless a header of translated code changed.
-- Not supported yet: 64-bit games, games with a launcher of their own, and games that use their own `steam_api.dll`.
+- What the converter cannot do as an app of its own does not work here either: a 64-bit launcher, a 64-bit game with a launcher, and a .NET launcher.
 
-`tests/ios/library.sh` builds two small games and runs both in one app. No certificate that iOS accepts can be tested on a Mac or a simulator. On an iPad with a free account's certificate, the first of the two games was signed on the device and ran at 60 fps (December 25, 2026). No full game has been tried this way.
+`tests/ios/library.sh` builds four small games and runs all in one app: two plain 32-bit ones, one with its own launcher and `steam_api.dll`, and a 64-bit Direct3D 11 one with its shaders in the package. Then it changes games with a controller and expects the app to come back by itself. No certificate that iOS accepts can be tested on a Mac or a simulator. On an iPad with a free account's certificate, a 32-bit game was signed on the device and ran at 60 fps (December 25, 2026). All four ran on an iPhone Duo with iOS 27.3 the same day, installed with SideInstaller, the one with a launcher and the 64-bit one too. No full game has been tried this way. **Get from SideStore** has been tried only in the simulator, against a stand-in that answers as SideStore does.
+
+#### Sending games from the Mac
+
+The Mac app sends packages and game zips to a paired iPhone or iPad. In the game's page choose **Send**; on the device, open **+ > Get from Your Mac**. Press Pair on the Mac, check that both show the same six digits, and confirm on both. After that, the device only has to have its library open. An added zip becomes the one the game is played from. A zip that the device already has is not sent again.
+
+- The two find each other with Bonjour, on a shared network or directly over Apple's peer-to-peer Wi-Fi, as AirDrop does. iOS has no Wi-Fi Direct. Both ask once for access to the local network.
+- Pairing is an ECDH exchange. The Mac commits to its key before it sees the device's, and the digits come from the result, so someone in between has one try in a million. The connections after it use TLS 1.2 with the key that came out of it. That has no forward secrecy: someone who records a transfer and later takes the key can read it.
+- The device keeps the key in its keychain, or in a protected file where its signature gives it no keychain. The Mac keeps it in `Application Support/Transplant`, readable by its user only. Either side can forget the other; forget it on both.
+- A device takes only `.transplant` and `.zip` files with plain names, checks the size, the free space and the SHA-256, and refuses anything for a game that is being played. A transfer that was cut off goes on where it stopped. Parts that nobody came back for go after a week.
+- iOS stops a transfer when the app is in the background, so the device stays awake during one. Starting a game stops it too.
+
+`ios/Nearby.h` describes the protocol, `app/transplant/Nearby.swift` is the Mac's side, and `tests/ios/nearby.sh` runs both against each other. The apps were tried together with a simulator on the same Mac. Sending to a real device, on a network or without one, has not been tried.
 
 ### Games that start through a launcher
 

@@ -1,5 +1,5 @@
 /* game_sign <identity.p12, password "test"> <package.transplant> <new folder> [issuer.der ...]: unpacks a package and signs its
- * library as the app does on a device (ios/game_import.m, ios/GameSign.m), with a made-up identity that stays in memory.
+ * library, and its launcher if it has one, as the app does on a device (ios/game_import.m, ios/GameSign.m), with a made-up identity that stays in memory.
  * With - for the identity it signs for nobody, which this Mac and a simulator run. They run nothing with a made-up one. */
 #include "../../ios/GameSign.m"
 #import "../../ios/game_import.h"
@@ -16,8 +16,13 @@ int main(int argc, char **argv) {
         int zip = open(argv[2], O_RDONLY);
         MUST(daisy_unpack_game(zip, folder, &e), "%s", e.localizedDescription.UTF8String);
         close(zip);
-        MUST(!signatureIn(lib.fileSystemRepresentation), "the package was signed already");
-        if (!strcmp(argv[1], "-")) { MUST(daisy_sign(lib, @"local.test.game", &e), "%s", e.localizedDescription.UTF8String); return 0; }
+        NSURL *launcher = [folder URLByAppendingPathComponent:@"Frameworks/GuestLauncher.dylib"];
+        NSArray *code = [launcher checkResourceIsReachableAndReturnError:nil] ? @[lib, launcher] : @[lib];
+        for (NSURL *u in code) MUST(!signatureIn(u.fileSystemRepresentation), "the package was signed already");
+        if (!strcmp(argv[1], "-")) {
+            for (NSURL *u in code) MUST(daisy_sign(u, @"local.test.game", &e), "%s", e.localizedDescription.UTF8String);
+            return 0;
+        }
         CFArrayRef items = NULL;
         OSStatus s = SecPKCS12Import((__bridge CFDataRef)[NSData dataWithContentsOfFile:@(argv[1])],
             (__bridge CFDictionaryRef)@{(__bridge id)kSecImportExportPassphrase: @"test", (__bridge id)kSecImportToMemoryOnly: @YES}, &items);
@@ -31,9 +36,9 @@ int main(int argc, char **argv) {
         MUST(endOf(cert).timeIntervalSinceNow > 0, "the last day was not read");
         MUST(!chainOf(cert, @[]) && chainOf(cert, from).count == from.count, "the chain is wrong");
         /* twice: the second time there is a signature to replace */
-        for (int i = 0; i < 2; i++) {
-            NSMutableData *file = [NSMutableData dataWithContentsOfURL:lib];
-            MUST(signMapped(file.mutableBytes, file.length, lib.fileSystemRepresentation, @"local.test.game", who, teamOf(cert), &e), "%s", e.localizedDescription.UTF8String);
+        for (int i = 0; i < 2; i++) for (NSURL *u in code) {
+            NSMutableData *file = [NSMutableData dataWithContentsOfURL:u];
+            MUST(signMapped(file.mutableBytes, file.length, u.fileSystemRepresentation, @"local.test.game", who, teamOf(cert), &e), "%s", e.localizedDescription.UTF8String);
         }
         NSData *signature = signatureIn(lib.fileSystemRepresentation);
         MUST([teamIn(signature) isEqual:@"TESTTEAM01"] && certificatesIn(signature).count == 1 + from.count, "the signature reads back wrong");

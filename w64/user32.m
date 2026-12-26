@@ -182,7 +182,11 @@ CGRect w64_ios_rect(int x, int y, int w, int h) { CGSize g = w64_ios_guest(); ui
 #include "pointer_state.h"
 #import <GameController/GameController.h>
 static pthread_mutex_t g_seen_lock = PTHREAD_MUTEX_INITIALIZER; static PointerSeen g_seen; static _Atomic int g_mode; static int g_gcdown;
+#ifdef DAISY_LIBRARY_HOST
+int daisy_covered(void);
+#else
 __attribute__((weak)) int daisy_covered(void) { return 0; }   /* the settings sheet or the keyboard is up (ios/TouchController.m) */
+#endif
 static void pointer_update(void) {
     static int was;
     pthread_mutex_lock(&g_seen_lock); g_seen.hidden = g_hide; int m = pointer_mode(&g_seen), now = m * 2 + (g_hide != 0), new = now != was; was = now; g_mode = m; pthread_mutex_unlock(&g_seen_lock);

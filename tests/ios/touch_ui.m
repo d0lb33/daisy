@@ -4,6 +4,10 @@
 #import "../../ios/TouchController.m"
 #include <assert.h>
 
+dispatch_block_t daisy_launch_home;                       // ios/Launcher.m: set in an app of many games
+static int held;
+void daisy_hold(int on) { held = on; }                    // ios/Background.m
+
 extern char typed_keys[512];
 extern int passed_taps, right_taps, game_finger, seconds;
 extern double scrolled;
@@ -583,6 +587,14 @@ int main(void) {
             assert(at.size.width > 40 && CGRectGetMinX(at) > 0 && CGRectGetMaxX(at) < list.tableView.bounds.size.width);
         }
         assert(!list.layout == hud.hidden);
+        // Only an app of many games has a way back to them, and it is the first thing in the settings.
+        assert(!list.home && !list.resume);
+        __block int went = 0;
+        daisy_launch_home = ^{ went++; };
+        DaisySettings *many = [hud settings];
+        UITableViewCell *top = [many tableView:many.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:0]];
+        assert(many.home && top == (hud.hidden ? many.home : many.resume) && !went);
+        daisy_launch_home = nil;
         [hud sleepPad];
         assert(![hud hitTest:gap withEvent:nil]);
         assert([hud hitTest:group.subviews[AKey].center withEvent:nil] == group.subviews[Right]);   // faded: the stick floats there

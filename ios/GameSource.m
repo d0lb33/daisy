@@ -22,6 +22,7 @@ static NSURL *documents(void) {
     _saved = [NSDictionary dictionaryWithContentsOfURL:_file error:nil];
     return self;
 }
+- (void)dealloc { [_open stopAccessingSecurityScopedResource]; }
 - (NSString *)name { @synchronized (self) { return _saved[@"name"]; } }
 - (NSString *)place { @synchronized (self) { return _saved[@"place"]; } }
 

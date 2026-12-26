@@ -939,6 +939,18 @@ void pe2_init(int argc, char **argv) {
     unsigned long sz = 0;
     g_nat = (const pe2_native *)getsectiondata(&__dso_handle, "__DATA", "pe2nat", &sz);
     g_nnat = sz / sizeof(pe2_native);
+#ifdef DAISY_LIBRARY_HOST
+    /* The app has the functions of ios/steam_ios.m for every game. One that brings its own steam_api.dll uses that, as in a
+       build of its own, which leaves them out (tools/build_ios.py uses_guest_api). */
+    extern const uint32_t pe2_ios_steam_appid; int own = 0;
+    for (const pe2_modreg *r = pe2_modules; !pe2_ios_steam_appid && r->name; r++) own |= !strcasecmp(r->name, "steam_api.dll");
+    if (own) {
+        pe2_native *rest = malloc(sz); uint32_t n = 0;
+        for (uint32_t i = 0; i < g_nnat; i++) if (strcasecmp(g_nat[i].dll, "steam_api.dll") && strcasecmp(g_nat[i].dll, "daisy_steam.dll")) rest[n++] = g_nat[i];
+        g_nat = rest; g_nnat = n;
+        fprintf(stderr, "pe2: this game uses its own steam_api.dll\n");
+    }
+#endif
     if (g_nnat > 16384) fatal("%s", "too many natives");
     for (const pe2_modreg *r=pe2_modules;r->name;r++)
         if (r->desc->base < PE2_HEAP_HI && (uint64_t)r->desc->base+r->size>NAT_FIRST) fatal("guest address overlap: %s",r->name);

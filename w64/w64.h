@@ -85,6 +85,14 @@ static inline CGRect w64_host_rect(CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
 #define WINAPI64 __attribute__((ms_abi))
 #define W64_LINK static
 #endif
+#ifdef DAISY_LIBRARY_HOST
+/* a program's end is not the app's (ios/AppHost64.m). _Exit still is */
+#include <stdlib.h>
+#include <unistd.h>
+__attribute__((noreturn)) void w64_ended(int code);
+#define exit(code) w64_ended(code)
+#define _exit(code) w64_ended(code)
+#endif
 typedef struct { uint64_t base, size, entry, slot; char name[]; } w64_mod;
 typedef struct { const char *dll, *name; void *fn; } w64_native;
 #define W64(dll, nm, ret, ...) W64_LINK WINAPI64 ret w_##dll##_##nm(__VA_ARGS__); \

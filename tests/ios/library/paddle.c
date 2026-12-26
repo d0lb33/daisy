@@ -1,8 +1,18 @@
 /* Paddle Test: the left stick or the D-pad of a controller moves the paddle. */
 #include "kit.h"
+#ifdef OWN_STEAM
+__declspec(dllimport) int __cdecl SteamAPI_Init(void);
+#endif
 
 void __stdcall entry(void) {
-    open_game("Paddle Test"); say("test game: this is Paddle Test\n");
+#ifdef OWN_STEAM            /* the game of Launcher Test */
+    say("test game: this is Launcher Test\n");
+    must(SteamAPI_Init() == 42, "its own steam_api.dll"); say("test game: its own steam_api.dll answered\n");
+    must(within(GetCommandLineA(), "-launched"), "the launcher's options");
+#else
+    say("test game: this is Paddle Test\n");
+#endif
+    open_game("Paddle Test");
     int fast = within(GetCommandLineA(), "-fast"), at = WIDE / 2, x = WIDE / 2, y = 300, dx = 5, dy = 6; u32 score = 0, top = best(0), seen = 0;
     for (;;) {
         PAD p = {0}; int go = 0;

@@ -121,7 +121,7 @@ Sign and install `MyGame.ipa`, copy the zip to the device, and choose it when th
 
 **Or use the app**
 
-`app/transplant/build.sh` makes `build/Transplant.app`. Add a game's folder, check the files and options it found, choose how Steam is answered, and build for this Mac or for iPhone and iPad ([more](docs/WINDOWS-GAME-PORTING.md#use-the-transplant-app-instead)). It is new and has been tested with small programs only.
+`app/transplant/build.sh` makes `build/Transplant.app`. Add a game's folder, check the files and options it found, choose how Steam is answered, and build for this Mac or for iPhone and iPad. It can send a finished game to a paired device over Wi-Fi ([more](docs/WINDOWS-GAME-PORTING.md#use-the-transplant-app-instead)). It is new and has been tested with small programs only.
 
 **Then**
 

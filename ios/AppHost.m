@@ -32,6 +32,7 @@ extern void pe2_set_cwd_win(const char *path);
 extern void pe2_set_cmdline(const char *exe_win, int argc, char **argv);
 #ifdef DAISY_LIBRARY_HOST
 #import "Library.h"
+#import "Engine64.h"
 #else
 __attribute__((weak)) const char *pe2_ios_args = NULL;     /* ios_manifest.c has the build's own */
 #endif
@@ -75,6 +76,7 @@ static NSURL *prepareWritableGameRoot(NSError **error) {
 @property(nonatomic, strong) UILabel *statusLabel;
 @property(nonatomic, strong) UIButton *relaunchButton;
 @property(nonatomic, copy) dispatch_block_t onRelaunch;
+@property(nonatomic, strong) UIView *wideHost;
 @end
 
 extern BOOL pe2_ios_wants_mouse_lock(void);
@@ -86,6 +88,9 @@ static pe2_handoff next;                        // the game as the launcher aske
 static BOOL launcherEnded;                      // its runtime is used up: it can not run again in this process
 
 static NSString *launcherPath(void) {
+#ifdef DAISY_LIBRARY_HOST
+    return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/GuestLauncher.dylib"];     // in the game's package
+#endif
     return [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"GuestLauncher.dylib"];
 }
 static const DaisyLauncherGuest *loadLauncher(NSString **problem) {
@@ -97,6 +102,7 @@ static const DaisyLauncherGuest *loadLauncher(NSString **problem) {
 #define X(type, name, params, args) .name = name,
         DAISY_HOST_CALLS(X)
 #undef X
+        .bundle = (__bridge void *)NSBundle.mainBundle,
         .daisy_queue_start = daisy_queue_start, .daisy_queue_dispose = daisy_queue_dispose, .daisy_zip_open = daisy_zip_open,
     };
     if (entry) guest = entry(&host, sizeof host);
@@ -162,7 +168,14 @@ static NSString *runLauncher(NSURL *root, UIViewController *over) {
 }
 
 @implementation DaisyRootViewController
+#ifdef DAISY_LIBRARY_HOST
+/* A 64-bit game has its windows in a view of this one, and a wide picture (ios/AppHost64.m). */
+- (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; if (self.wideHost) daisy_engine64.sized(self.wideHost); }
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return self.wideHost ? UIInterfaceOrientationMaskLandscape : [super supportedInterfaceOrientations]; }
+- (BOOL)prefersPointerLocked { return daisy_wide ? daisy_engine64.wantsLock() : front ? front->wantsMouseLock() : pe2_ios_wants_mouse_lock(); }
+#else
 - (BOOL)prefersPointerLocked { return front ? front->wantsMouseLock() : pe2_ios_wants_mouse_lock(); }
+#endif
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = UIColor.blackColor;
@@ -204,6 +217,9 @@ static NSString *runLauncher(NSURL *root, UIViewController *over) {
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
 
 static NSSet<UIPress *> *keysTo(NSSet<UIPress *> *presses, BOOL down) {
+#ifdef DAISY_LIBRARY_HOST
+    if (daisy_wide) { daisy_engine64.presses(presses, down); return presses; }
+#endif
     return front ? front->presses(presses, down) : pe2_ios_handle_presses(presses, down);
 }
 /* Key presses go to the first responder. The launcher is it until the game starts (daisy_launch). */
@@ -236,6 +252,9 @@ static void *guestThreadMain(void *arg) {
         free(ctx);
 
         char winErr[160] = {0};
+#ifdef DAISY_LIBRARY_HOST
+        if (daisy_engine64.letGo) daisy_engine64.letGo();
+#endif
         if (pe2_arm64_init_window(winErr, sizeof winErr) != 0) {
             NSString *msg = [NSString stringWithFormat:@"Memory layout failed: %s", winErr[0] ? winErr : "unknown"];
             if (completion) completion(msg);
@@ -335,20 +354,41 @@ static void *guestThreadMain(void *arg) {
 
 #ifdef DAISY_LIBRARY_HOST
     [self chooseGame];
+    NSSet<UIOpenURLContext *> *links = connectionOptions.URLContexts;
+    if (links.count) dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf scene:scene openURLContexts:links]; });    // once the library is up
 #else
     [self startGame];
 #endif
 }
+#ifdef DAISY_LIBRARY_HOST
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)links { (void)scene; for (UIOpenURLContext *c in links) daisy_library_link(c.URL); }
+#endif
 
 #ifdef DAISY_LIBRARY_HOST
-/* The list of games, and back to it until one has started: the runtime runs one game in a process. */
+/* The library of games. Until one has started, any can. From then on this process belongs to that one: the library comes
+ * back over it while it waits, and another game needs the app opened again (ios/Library.h). */
 - (void)chooseGame {
     __weak typeof(self) weakSelf = self;
+    daisy_launch_home = nil;
     daisy_launch_back = ^{ weakSelf.running = NO; [weakSelf chooseGame]; };
     daisy_library(self.window, ^{
         daisy_touch_install(weakSelf.window);       // its keys are the game's
         [weakSelf startGame];
     });
+}
+#endif
+
+#ifdef DAISY_LIBRARY_HOST
+/* A 64-bit game asks for the size of the screen as it starts. A device held upright is still turning then, so the game waits
+ * for the wide view. In a window that is narrow for good it starts after a second and a half, with that shape. */
+- (void)runWide:(void (^)(NSString *))completion tries:(int)tries {
+    CGSize s = self.rootVC.view.bounds.size;
+    if (s.width < s.height && tries) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 20), dispatch_get_main_queue(), ^{ [self runWide:completion tries:tries - 1]; });
+        return;
+    }
+    daisy_engine64.sized(self.rootVC.wideHost);
+    daisy_engine64.run(gameRoot(), completion);
 }
 #endif
 
@@ -362,24 +402,47 @@ static void *guestThreadMain(void *arg) {
 
 - (void)launchGuest {
     daisy_launch_back = nil;
+#ifdef DAISY_LIBRARY_HOST
+    __weak typeof(self) host = self;
+    daisy_library_started();
+    daisy_launch_home = ^{ daisy_library_pause(host.window); };
+#endif
     self.rootVC.statusLabel.text = [NSString stringWithFormat:@"Starting %@…", appDisplayName()];
-    if (next.exe || ![NSFileManager.defaultManager fileExistsAtPath:launcherPath()]) pe2_ios_attach_windows(self.rootVC.view);   // else the launcher's come first
-
     __weak typeof(self) weakSelf = self;
-    GuestLaunchCtx *ctx = calloc(1, sizeof(*ctx));
-    ctx->host = CFBridgingRetain(self.rootVC);
-    ctx->completion = ^(NSString *summary) {
+    void (^completion)(NSString *) = ^(NSString *summary) {
         NSLog(@"[DAISY iOS] %@", summary ?: @"Stopped.");
         dispatch_async(dispatch_get_main_queue(), ^{
+#ifdef DAISY_LIBRARY_HOST
+            if (daisy_wide || (launcherEnded && !next.exe)) daisy_library_spent();
+#endif
             pe2_ios_remove_windows();
             weakSelf.running = NO;
             weakSelf.rootVC.statusLabel.text = summary ?: @"Stopped.";
 #ifdef DAISY_LIBRARY_HOST
-            weakSelf.rootVC.statusLabel.text = [weakSelf.rootVC.statusLabel.text stringByAppendingString:@"\n\nTo play another game, close Transplant and open it again."];
+            daisy_library_ended(summary ?: @"Stopped.");
+            [weakSelf chooseGame];
+            return;
 #endif
             weakSelf.rootVC.relaunchButton.hidden = launcherEnded && !next.exe;
         });
     };
+#ifdef DAISY_LIBRARY_HOST
+    if (daisy_wide) {
+        UIView *wide = [[UIView alloc] initWithFrame:self.rootVC.view.bounds];
+        wide.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [self.rootVC.view addSubview:wide];
+        self.rootVC.wideHost = wide;
+        daisy_engine64.host(wide, self.rootVC);
+        [self.rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
+        [self runWide:completion tries:30];
+        return;
+    }
+#endif
+    if (next.exe || ![NSFileManager.defaultManager fileExistsAtPath:launcherPath()]) pe2_ios_attach_windows(self.rootVC.view);   // else the launcher's come first
+
+    GuestLaunchCtx *ctx = calloc(1, sizeof(*ctx));
+    ctx->host = CFBridgingRetain(self.rootVC);
+    ctx->completion = completion;
 
     pthread_t th;
     pthread_attr_t attr;

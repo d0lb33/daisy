@@ -50,6 +50,7 @@ typedef struct {
 #define X(type, name, params, args) type (*name) params;
     DAISY_HOST_CALLS(X)
 #undef X
+    void *bundle;                                       // an NSBundle of the app's: the app itself, or the game's package (ios/Library.h)
     OSStatus (*daisy_queue_start)(AudioQueueRef q);     // these three are not passed on as they are
     OSStatus (*daisy_queue_dispose)(AudioQueueRef q, Boolean now);
     int (*daisy_zip_open)(const char *path, int flags, ...);

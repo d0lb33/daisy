@@ -6,7 +6,8 @@ static NSURL *documents(void) {
     return [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
 }
 
-@interface DaisyModList : UITableViewController <UIDocumentPickerDelegate>
+#import "PadMenu.h"
+@interface DaisyModList : DaisyPadTable <UIDocumentPickerDelegate>
 @property DaisyMods *mods;
 @property NSArray *ids;
 @property NSArray<NSURL *> *pending;

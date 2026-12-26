@@ -19,6 +19,11 @@ extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *out);
 // The rests given to loops that wait for another thread (arm64/spin.h) and for the clock (k32_core.c), where they exist
 __attribute__((weak)) int pe2_resting(int which) { (void)which; return -1; }
 __attribute__((weak)) void pe2_spin_times(double t[3]) { t[0] = t[1] = t[2] = 0; }
+#ifdef DAISY_LIBRARY_HOST       // the app has the runtimes of 32-bit and 64-bit games
+#import "Engine64.h"
+#define pe2_resting(which) (daisy_wide ? daisy_engine64.resting(which) : pe2_resting(which))
+#define pe2_spin_times(t) (daisy_wide ? daisy_engine64.spin_times(t) : pe2_spin_times(t))
+#endif
 
 enum { FRAMES = 1024, SHOWN = 1024, HITCHES = 16, WATCHED = 4, RECENT = 256, WINDOW = 640, THREADS = 512 };
 typedef struct { double at, took, usual, gpu; daisy_frame_parts parts; } hitch;

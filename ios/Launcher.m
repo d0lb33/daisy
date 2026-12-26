@@ -8,6 +8,10 @@
 #import "GameSource.h"
 #import "game_import.h"
 #import "zip_stream.h"
+#import "PadMenu.h"
+#ifdef DAISY_LIBRARY_HOST
+#import "Library.h"
+#endif
 #ifdef DAISY_MODS
 #import "Mods.h"
 #import "ModsUI.h"
@@ -15,7 +19,6 @@
 #ifdef DAISY_TOUCH_CONTROLLER
 #import "TouchController.h"
 #endif
-#import <GameController/GameController.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <stdatomic.h>
 
@@ -40,6 +43,9 @@ static NSString *thisDevice(void) {
 
 static UIImage *cover(BOOL *isIcon) {
     *isIcon = NO;
+#ifdef DAISY_LIBRARY_HOST
+    return daisy_library_cover();
+#endif
     for (NSString *kind in @[@"jpg", @"png", @"heic"]) {
         NSString *path = [NSBundle.mainBundle pathForResource:@"LauncherArt" ofType:kind];
         UIImage *art = path ? [UIImage imageWithContentsOfFile:path] : nil;
@@ -84,14 +90,14 @@ static CGFloat luminance(UIColor *c) {
     for (int i = 0; i < 3; i++) p[i] = p[i] <= .03928 ? p[i] / 12.92 : pow((p[i] + .055) / 1.055, 2.4);
     return .2126 * p[0] + .7152 * p[1] + .0722 * p[2];
 }
-static UIColor *darker(UIColor *c, CGFloat by) {
+UIColor *daisy_darker(UIColor *c, CGFloat by) {
     CGFloat h, s, v, a;
     [c getHue:&h saturation:&s brightness:&v alpha:&a];
     return [UIColor colorWithHue:h saturation:s brightness:v * by alpha:1];
 }
 
 /* Four panes of a window, one of them grown into an app icon. */
-static UIImage *mark(CGFloat side, UIColor *ink) {
+UIImage *daisy_mark(CGFloat side, UIColor *ink) {
     return [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side)] imageWithActions:^(UIGraphicsImageRendererContext *x) {
         (void)x;
         CGFloat p = side * .40, big = side * .53;
@@ -103,7 +109,15 @@ static UIImage *mark(CGFloat side, UIColor *ink) {
     }];
 }
 
-@interface DaisyLauncher : UIViewController <UIDocumentPickerDelegate>
+UIColor *daisy_field(UIImage *cover, UIColor **ink) {
+    UIColor *field = fieldFor(cover);
+    BOOL light = luminance(field) > .36;                  // yellow and the like take black text
+    while (!light && luminance(field) > .13) field = daisy_darker(field, .95);   // white text, small print included, stays readable
+    *ink = light ? UIColor.blackColor : UIColor.whiteColor;
+    return field;
+}
+
+@interface DaisyLauncher : UIViewController <UIDocumentPickerDelegate, DaisyPadMenu>
 @property(nonatomic, strong) DaisyGameFiles *files;       // nil when the app carries the game
 @property(nonatomic, strong) DaisyGameSource *source;
 @property(nonatomic, strong) NSURL *root;
@@ -122,6 +136,7 @@ typedef NS_ENUM(NSInteger, State) { Checking, Working, Empty, Ready, Away };
     UIProgressView *_bar;
     UIButton *_main, *_second, *_mods, *_change;
     UISwitch *_stream;
+    DaisyPadHints *_hints;
     UIColor *_field, *_ink;
     NSArray<NSLayoutConstraint *> *_wide, *_tall;
     BOOL _isIcon, _pickingToStream;
@@ -180,25 +195,25 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     UIImage *art = cover(&_isIcon);
-    _field = fieldFor(art);
-    BOOL light = luminance(_field) > .36;                 // yellow and the like take black text
-    while (!light && luminance(_field) > .13) _field = darker(_field, .95);   // white text, small print included, stays readable
-    _ink = light ? UIColor.blackColor : UIColor.whiteColor;
+    UIColor *ink = nil;
+    _field = daisy_field(art, &ink);
+    _ink = ink;
+    BOOL light = [_ink isEqual:UIColor.blackColor];
     self.overrideUserInterfaceStyle = light ? UIUserInterfaceStyleLight : UIUserInterfaceStyleDark;
     self.view.backgroundColor = _field;
     self.view.tintColor = _ink;
 
     _side = [UIView new];
-    _side.backgroundColor = darker(_field, .82);
+    _side.backgroundColor = daisy_darker(_field, .82);
     _side.clipsToBounds = YES;
-    _cover = [[UIImageView alloc] initWithImage:art ?: mark(180, _ink)];
+    _cover = [[UIImageView alloc] initWithImage:art ?: daisy_mark(180, _ink)];
     _cover.contentMode = _isIcon ? UIViewContentModeScaleAspectFit : UIViewContentModeScaleAspectFill;
     _cover.layer.cornerRadius = _isIcon && art ? 34 : 0;
     _cover.layer.cornerCurve = kCACornerCurveContinuous;
     _cover.clipsToBounds = YES;
     [_side addSubview:_cover];
 
-    UIImageView *logo = [[UIImageView alloc] initWithImage:mark(17, _ink)];
+    UIImageView *logo = [[UIImageView alloc] initWithImage:daisy_mark(17, _ink)];
     [logo setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     UILabel *brand = [self label:[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold] alpha:1];
     brand.text = @"Transplant";
@@ -252,7 +267,7 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
     _stream = [UISwitch new];
     _stream.preferredStyle = UISwitchStyleSliding;
     _stream.on = [daisy_game_defaults() boolForKey:streamKey];
-    _stream.onTintColor = light ? UIColor.blackColor : darker(_field, .45);
+    _stream.onTintColor = light ? UIColor.blackColor : daisy_darker(_field, .45);
     _stream.accessibilityLabel = zipTitle.text;
     [_stream addTarget:self action:@selector(streamChanged) forControlEvents:UIControlEventValueChanged];
     [_stream setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
@@ -261,12 +276,18 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
     _zipRow.spacing = 20;
     _zipRow.alignment = UIStackViewAlignmentTop;
 
+    _hints = [DaisyPadHints new];
+    _hints.ink = _ink;
+    _hints.alignment = UIStackViewAlignmentCenter;
+    _hints.distribution = UIStackViewDistributionEqualSpacing;
+
     UIView *gapAbove = [UIView new], *gapBelow = [UIView new];
-    _column = [[UIStackView alloc] initWithArrangedSubviews:@[top, gapAbove, _title, _say, _bar, _buttons, gapBelow, _zipRow]];
+    _column = [[UIStackView alloc] initWithArrangedSubviews:@[top, gapAbove, _title, _say, _bar, _buttons, gapBelow, _zipRow, _hints]];
     _column.axis = UILayoutConstraintAxisVertical;
     [_column setCustomSpacing:6 afterView:_title];
     [_column setCustomSpacing:18 afterView:_say];
     [_column setCustomSpacing:18 afterView:_bar];
+    [_column setCustomSpacing:14 afterView:_zipRow];
     _column.alignment = UIStackViewAlignmentFill;
     _scroll = [UIScrollView new];                         // large text on a phone held sideways
     _scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
@@ -309,8 +330,6 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
         [_scroll.topAnchor constraintEqualToAnchor:_side.bottomAnchor constant:10]];
 
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(cameBack) name:UIApplicationDidBecomeActiveNotification object:nil];
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(watchPads) name:GCControllerDidConnectNotification object:nil];
-    [self watchPads];
     [self check];
 }
 
@@ -327,17 +346,14 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return _turns; }
 - (BOOL)canBecomeFirstResponder { return YES; }
 - (void)viewDidAppear:(BOOL)animated { [super viewDidAppear:animated]; [self becomeFirstResponder]; }
-- (NSArray<UIKeyCommand *> *)keyCommands { return @[[UIKeyCommand keyCommandWithInput:@"\r" modifierFlags:0 action:@selector(returnPressed)]]; }
-- (void)returnPressed { if (!_main.hidden && _main.enabled) [self mainPressed]; }
-/* A on a controller starts the game, as on a console. */
-- (void)watchPads {
-    __weak typeof(self) weak = self;
-    for (GCController *pad in GCController.controllers)
-        pad.extendedGamepad.buttonA.pressedChangedHandler = ^(GCControllerButtonInput *b, float value, BOOL down) {
-            (void)b; (void)value;
-            typeof(self) me = weak;
-            if (down && me && me->_state == Ready && !me.presentedViewController) [me mainPressed];
-        };
+- (NSArray<UIKeyCommand *> *)keyCommands { return daisy_pad_keys(); }
+- (void)padPress:(DaisyPress)press {
+    BOOL can = !_main.hidden && _main.enabled;
+    if (press == PressA && can) [self mainPressed];
+    else if (press == PressX && !_second.hidden) [self secondPressed];
+    else if (press == PressY && !_mods.hidden) [self manageMods];
+    else if (press == PressMenu) [self settings];
+    else if (press == PressB) { if (_state == Working) [self secondPressed]; else [self goBack]; }
 }
 
 // ---------------------------------------------------------------- what it says
@@ -398,6 +414,14 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
         _zipNote.text = _stream.on ? @"The zip stays where it is and the game reads from it. No second copy." :
             [NSString stringWithFormat:@"Off. The game is unpacked to %@ and uses %@. You can delete the zip afterwards.", thisDevice(), sizeText(_files.totalBytes)];
     }
+    NSMutableArray *hints = [NSMutableArray array];
+    if (!_main.hidden && _main.enabled) [hints addObject:@[@(PressA), _main.configuration.title]];
+    if (!_second.hidden) [hints addObject:@[@(PressX), _second.configuration.title]];
+    if (!_mods.hidden) [hints addObject:@[@(PressY), @"Mods"]];
+    if (_back && !busy) [hints addObject:@[@(PressB), @"Library"]];
+    _hints.hints = hints;
+    if (state == Empty || state == Away) daisy_launch_now = NO;                // the player has something to do first
+    else if (state == Ready && daisy_launch_now) { daisy_launch_now = NO; dispatch_async(dispatch_get_main_queue(), ^{ [self start]; }); }
     UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, state == Working ? _bar : _say);
 }
 
@@ -509,24 +533,17 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
         });
     });
 }
-- (void)tell:(NSString *)title message:(NSString *)message {
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:a animated:YES completion:nil];
-}
+- (void)tell:(NSString *)title message:(NSString *)message { daisy_tell(self, title, message); }
 - (void)offerToDelete:(NSURL *)url {
     NSNumber *size = nil;
     [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Game installed"
-        message:[NSString stringWithFormat:@"Delete %@ from %@ to free %@? The installed game does not need it.", url.lastPathComponent, thisDevice(), sizeText(size.unsignedLongLongValue)]
-        preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"Keep" style:UIAlertActionStyleCancel handler:nil]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Delete zip" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
-        (void)x;
-        NSError *e = nil;
-        if (![NSFileManager.defaultManager removeItemAtURL:url error:&e]) NSLog(@"[DAISY iOS] could not delete the zip: %@", e);
-    }]];
-    [self presentViewController:a animated:YES completion:nil];
+    daisy_ask(self, @"Game installed", [NSString stringWithFormat:@"Delete %@ from %@ to free %@? The installed game does not need it.",
+        url.lastPathComponent, thisDevice(), sizeText(size.unsignedLongLongValue)], @[
+        [DaisyAnswer named:@"Keep" kind:AnswerCancel does:nil],
+        [DaisyAnswer named:@"Delete zip" kind:AnswerRemoves does:^{
+            NSError *e = nil;
+            if (![NSFileManager.defaultManager removeItemAtURL:url error:&e]) NSLog(@"[DAISY iOS] could not delete the zip: %@", e);
+        }]]);
 }
 
 - (void)streamChanged {
@@ -538,12 +555,11 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
     if (!on && !zip) { [self tell:@"The zip is not connected" message:@"Connect its drive first. The large game files are copied from it."]; return; }
     NSString *message = on ? [NSString stringWithFormat:@"The installed copy of the large files is removed from %@, and the game reads them from the zip instead. Your saves stay.", thisDevice()]
         : [NSString stringWithFormat:@"The large files are copied out of the zip, which takes %@ on %@. The game then no longer needs the zip.", sizeText(_files.streamedBytes), thisDevice()];
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:on ? @"Play from the zip?" : @"Install the game?" message:message preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    if (zip) [a addAction:[UIAlertAction actionWithTitle:on ? [NSString stringWithFormat:@"Use %@", zip.lastPathComponent] : @"Install" style:UIAlertActionStyleDefault
-                                                 handler:^(UIAlertAction *x) { (void)x; [self importFrom:zip streaming:on]; }]];
-    if (on) [a addAction:[UIAlertAction actionWithTitle:@"Choose zip" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; [self pick:UTTypeZIP streaming:YES]; }]];
-    [self presentViewController:a animated:YES completion:nil];
+    NSMutableArray *answers = [NSMutableArray array];
+    if (zip) [answers addObject:[DaisyAnswer named:on ? [NSString stringWithFormat:@"Use %@", zip.lastPathComponent] : @"Install" kind:AnswerPlain does:^{ [self importFrom:zip streaming:on]; }]];
+    if (on) [answers addObject:[DaisyAnswer named:@"Choose zip" kind:AnswerPlain does:^{ [self pick:UTTypeZIP streaming:YES]; }]];
+    [answers addObject:[DaisyAnswer named:@"Cancel" kind:AnswerCancel does:nil]];
+    daisy_ask(self, on ? @"Play from the zip?" : @"Install the game?", message, answers);
 }
 
 - (void)pick:(UTType *)type streaming:(BOOL)streaming {
@@ -569,12 +585,10 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
     if (_state == Ready) { daisy_mod_skip_once(); [self start]; return; }
 #endif
     if (!_found) { [self pick:UTTypeFolder streaming:NO]; return; }
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:nil message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    [a addAction:[UIAlertAction actionWithTitle:@"Choose zip" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; [self pick:UTTypeZIP streaming:self->_stream.on]; }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Choose folder" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; [self pick:UTTypeFolder streaming:NO]; }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    a.popoverPresentationController.sourceView = _second;
-    [self presentViewController:a animated:YES completion:nil];
+    daisy_ask(self, @"Where are the game files?", nil, @[
+        [DaisyAnswer named:@"Choose zip" kind:AnswerPlain does:^{ [self pick:UTTypeZIP streaming:self->_stream.on]; }],
+        [DaisyAnswer named:@"Choose folder" kind:AnswerPlain does:^{ [self pick:UTTypeFolder streaming:NO]; }],
+        [DaisyAnswer named:@"Cancel" kind:AnswerCancel does:nil]]);
 }
 - (void)settings {
 #ifdef DAISY_TOUCH_CONTROLLER
@@ -597,7 +611,6 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
 - (void)leave:(dispatch_block_t)to {
     [_poll invalidate];
     [NSNotificationCenter.defaultCenter removeObserver:self];
-    for (GCController *pad in GCController.controllers) pad.extendedGamepad.buttonA.pressedChangedHandler = nil;
     UIApplication.sharedApplication.idleTimerDisabled = NO;
     _play = _back = nil;
     to();
@@ -688,8 +701,10 @@ static BOOL driveAway(void) {
     return YES;
 }
 
-void (^daisy_launch_back)(void);
+void (^daisy_launch_back)(void), (^daisy_launch_home)(void);
+BOOL daisy_launch_now;
 void daisy_launch(UIViewController *host, NSURL *root, dispatch_block_t start) {
+    daisy_pad_start();
     [daisy_game_defaults() registerDefaults:@{streamKey: @YES}];
     [NSFileManager.defaultManager createDirectoryAtURL:root withIntermediateDirectories:YES attributes:nil error:nil];
     UIWindow *game = host.view.window;
@@ -718,6 +733,8 @@ void daisy_launch(UIViewController *host, NSURL *root, dispatch_block_t start) {
         window = nil;
         daisy_launch_back();
     };
+    __weak DaisyLauncher *screen = c;
+    if (daisy_launch_back) daisy_launch_home = ^{ [screen goBack]; };
     window = overWindow(game.windowScene, UIWindowLevelNormal + 1, c);
     if (getenv("PE2_PLAY") && !daisy_external_data()) c.play();      // a test starts the game itself
 }

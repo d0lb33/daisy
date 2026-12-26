@@ -3,7 +3,8 @@
 #import "LaunchOptions.h"
 #import "daisy_ios.h"
 #import "game_import.h"
-#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import "GameSource.h"
+#import "Engine64.h"
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -21,6 +22,10 @@ const uint32_t *daisy_napi_args_at = &zero, *daisy_steam_appid_at = &zero;
 const char **daisy_program_exe_at = &nothing, **daisy_app_name_at = &transplant, **daisy_movies_dir_at = &nothing,
            **daisy_bundle_id_at = &nothing, **daisy_args_at = &nothing;
 extern void *daisy_ways_at;
+BOOL daisy_wide;
+#if TARGET_OS_MACCATALYST
+const DaisyEngine64 daisy_engine64;                         // a 64-bit game runs on a Mac without this app (tools/daisy64.py)
+#endif
 
 extern void a64_leave(void), a64_safepoint(void), a64_spin(void), a64_unimpl(void), a64_trap(void), a64_cpuid(void), a64_rdtsc(void);
 
@@ -52,8 +57,22 @@ static NSURL *packages(void) {
     const char *test = getenv("PE2_PACKAGES");      // a test has games that are unpacked and signed already
     return test ? [NSURL fileURLWithPath:@(test) isDirectory:YES] : under(@"Library");
 }
-NSURL *daisy_library_root(void) { return [under(@"Games") URLByAppendingPathComponent:chosenGame.bundleIdentifier ?: @"none" isDirectory:YES]; }
+static NSURL *rootOf(NSString *ident) { return [under(@"Games") URLByAppendingPathComponent:ident ?: @"none" isDirectory:YES]; }
+NSURL *daisy_library_root(void) { return rootOf(chosenGame.bundleIdentifier); }
 static NSURL *libraryOf(NSURL *game) { return [game URLByAppendingPathComponent:@"game.dylib"]; }
+/* All the code of a package: the game, and the launcher that comes before it if it has one (ios/GuestHost.h). */
+static NSArray<NSURL *> *codeOf(NSURL *game) {
+    NSURL *launcher = [game URLByAppendingPathComponent:@"Frameworks/GuestLauncher.dylib"];
+    return [NSFileManager.defaultManager fileExistsAtPath:launcher.path] ? @[libraryOf(game), launcher] : @[libraryOf(game)];
+}
+static BOOL isSigned(NSURL *game) {
+    for (NSURL *u in codeOf(game)) if (!daisy_signed(u)) return NO;
+    return YES;
+}
+static BOOL signAll(NSURL *game, NSString *ident, NSError **error) {
+    for (NSURL *u in codeOf(game)) if (!daisy_signed(u) && !daisy_sign(u, [u.lastPathComponent isEqual:@"game.dylib"] ? ident : [ident stringByAppendingString:@".launcher"], error)) return NO;
+    return YES;
+}
 
 static NSDictionary *infoOf(NSURL *game) { return [NSDictionary dictionaryWithContentsOfURL:[game URLByAppendingPathComponent:@"Info.plist"]]; }
 static NSString *text(NSDictionary *info, NSString *key) { return [info[key] isKindOfClass:NSString.class] ? info[key] : nil; }
@@ -71,18 +90,110 @@ static NSString *mismatch(NSDictionary *info) {
     return [text(info, @"TransplantABI") isEqual:mine] ? nil : @"It was made for another version of Transplant. Build its package again with the tools of this version.";
 }
 
-@interface DaisyGame : NSObject
-@property(nonatomic, strong) NSURL *folder;
-@property(nonatomic, strong) NSString *name, *ident;
-@property(nonatomic, strong) UIImage *art;
-@property(nonatomic, strong) NSString *problem;
-@property(nonatomic) BOOL ready;                    // signed with the certificate that is kept now
-@end
-@implementation DaisyGame
+static NSUserDefaults *settingsOf(NSString *ident) { return [[NSUserDefaults alloc] initWithSuiteName:[@"game." stringByAppendingString:ident]]; }
+static NSURL *coverOf(NSString *ident) { return [under(@"Covers") URLByAppendingPathComponent:[ident stringByAppendingString:@".jpg"]]; }
+static NSString *const playedKey = @"DaisyLastPlayed";
+
+@implementation DaisyGame { NSUserDefaults *_settings; }
+- (NSURL *)root { return rootOf(_ident); }
+- (NSUserDefaults *)settings { return _settings = _settings ?: settingsOf(_ident); }
+- (BOOL)sample { return !_folder; }
 @end
 
-static NSArray<DaisyGame *> *games(void) {
+/* A cover for a game without one: its name over a scene made of the name's own numbers, the same each time. */
+UIImage *daisy_drawn_cover(NSString *name, BOOL lettered) {
+    uint32_t n = 2166136261u;
+    for (NSUInteger i = 0; i < name.length; i++) n = (n ^ [name characterAtIndex:i]) * 16777619u;
+    n ^= n >> 15;
+    CGFloat hue = (n % 360) / 360., W = 600, H = 900;
+    UIColor *(^shade)(CGFloat, CGFloat, CGFloat) = ^(CGFloat turn, CGFloat s, CGFloat b) { return [UIColor colorWithHue:fmod(hue + turn + 1, 1) saturation:s brightness:b alpha:1]; };
+    UIGraphicsImageRendererFormat *f = UIGraphicsImageRendererFormat.preferredFormat;
+    f.scale = 1;
+    f.opaque = YES;
+    return [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(W, H) format:f] imageWithActions:^(UIGraphicsImageRendererContext *x) {
+        CGContextRef c = x.CGContext;
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGGradientRef sky = CGGradientCreateWithColors(space, (__bridge CFArrayRef)@[(id)shade(.04, .70, .30).CGColor, (id)shade(-.04, .58, .68).CGColor], NULL);
+        CGContextDrawLinearGradient(c, sky, CGPointZero, CGPointMake(0, 640), kCGGradientDrawsAfterEndLocation);
+        CGGradientRelease(sky);
+        CGColorSpaceRelease(space);
+        CGFloat at = 170 + n / 7 % 260, r = 95 + n / 11 % 60;
+        [shade(-.09, .30, 1) setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(at - r, 330 - r, 2 * r, 2 * r)] fill];
+        for (int k = 0; k < 4; k++) {                       // hills, roofs or waves in front of the sun
+            UIBezierPath *p = [UIBezierPath bezierPath];
+            CGFloat y = 400 + k * 95, step = 40 + n / 13 % 50;
+            [p moveToPoint:CGPointMake(0, H)];
+            [p addLineToPoint:CGPointMake(0, y)];
+            uint32_t m = n + (uint32_t)k * 7919;
+            CGPoint last = CGPointMake(0, y);
+            for (CGFloat px = 0; px <= W + step; px += step) {
+                m = m * 1103515245u + 12345u;
+                CGFloat up = (m >> 16) % 90;
+                if (n % 3 == 0) { [p addLineToPoint:CGPointMake(px, y - up)]; [p addLineToPoint:CGPointMake(px + step, y - up)]; }
+                else if (n % 3 == 1) [p addLineToPoint:CGPointMake(px + step / 2, y - up)];
+                else {
+                    CGPoint to = CGPointMake(px * 2, y - up);
+                    [p addQuadCurveToPoint:CGPointMake((last.x + to.x) / 2, (last.y + to.y) / 2) controlPoint:last];
+                    last = to;
+                }
+            }
+            [p addLineToPoint:CGPointMake(W, H)];
+            [p closePath];
+            [shade(.02 * k, .66, .44 - k * .10) setFill];
+            [p fill];
+        }
+        if (!lettered) return;
+        NSMutableParagraphStyle *lines = [NSMutableParagraphStyle new];
+        lines.lineHeightMultiple = .88;
+        NSString *big = name.localizedUppercaseString;
+        CGFloat size = 92;
+        CGRect box = CGRectZero;
+        NSDictionary *a = nil;
+        for (; size > 30; size -= 4) {                      // no word is broken
+            a = @{NSFontAttributeName: [UIFont systemFontOfSize:size weight:UIFontWeightBlack width:UIFontWidthExpanded], NSForegroundColorAttributeName: UIColor.whiteColor, NSParagraphStyleAttributeName: lines};
+            CGFloat widest = 0;
+            for (NSString *w in [big componentsSeparatedByString:@" "]) widest = MAX(widest, [w sizeWithAttributes:a].width);
+            box = [big boundingRectWithSize:CGSizeMake(W - 80, H) options:NSStringDrawingUsesLineFragmentOrigin attributes:a context:nil];
+            if (widest <= W - 80 && box.size.height < 330) break;
+        }
+        [big drawWithRect:CGRectMake(40, H - 48 - box.size.height, W - 80, box.size.height + 10) options:NSStringDrawingUsesLineFragmentOrigin attributes:a context:nil];
+    }];
+}
+static void dress(DaisyGame *g) {
+    UIImage *art = [UIImage imageWithContentsOfFile:coverOf(g.ident).path];
+    g.ownCover = art != nil;
+    for (NSString *kind in g.folder ? @[@"jpg", @"png", @"heic"] : @[])
+        art = art ?: [UIImage imageWithContentsOfFile:[g.folder.path stringByAppendingPathComponent:[@"LauncherArt." stringByAppendingString:kind]]];
+    g.cover = art ?: daisy_drawn_cover(g.name, YES);
+    g.backdrop = art ?: daisy_drawn_cover(g.name, NO);
+}
+UIImage *daisy_library_cover(void) {
+    DaisyGame *g = [DaisyGame new];
+    g.ident = chosenGame.bundleIdentifier;
+    g.folder = chosenGame.bundleURL;
+    g.name = text(chosenGame.infoDictionary, @"CFBundleDisplayName") ?: g.ident;
+    if (!g.ident) return nil;
+    dress(g);
+    return g.backdrop;
+}
+BOOL daisy_game_set_cover(DaisyGame *g, UIImage *cover) {
+    BOOL ok = YES;
+    if (cover) {
+        CGFloat by = MIN(1, 1200 / MAX(cover.size.width, cover.size.height));
+        CGSize size = CGSizeMake(MAX(1, round(cover.size.width * by)), MAX(1, round(cover.size.height * by)));
+        UIGraphicsImageRendererFormat *f = UIGraphicsImageRendererFormat.preferredFormat;
+        f.scale = 1;
+        UIImage *small = [[[UIGraphicsImageRenderer alloc] initWithSize:size format:f] imageWithActions:^(UIGraphicsImageRendererContext *x) { (void)x; [cover drawInRect:(CGRect){CGPointZero, size}]; }];
+        ok = [UIImageJPEGRepresentation(small, .9) writeToURL:coverOf(g.ident) atomically:YES];
+    } else [fm() removeItemAtURL:coverOf(g.ident) error:nil];
+    dress(g);
+    return ok;
+}
+
+NSArray<DaisyGame *> *daisy_games(BOOL samples) {
     NSMutableArray *all = [NSMutableArray array];
+    NSDictionary *played = [NSUserDefaults.standardUserDefaults dictionaryForKey:playedKey];
     for (NSURL *u in [fm() contentsOfDirectoryAtURL:packages() includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil]) {
         NSDictionary *info = infoOf(u);
         if (!text(info, @"CFBundleIdentifier")) continue;
@@ -91,16 +202,58 @@ static NSArray<DaisyGame *> *games(void) {
         g.ident = info[@"CFBundleIdentifier"];
         g.name = text(info, @"CFBundleDisplayName") ?: g.ident;
         g.problem = mismatch(info);
-        g.ready = daisy_signed(libraryOf(u));
-        for (NSString *kind in @[@"jpg", @"png", @"heic"]) g.art = g.art ?: [UIImage imageWithContentsOfFile:[u.path stringByAppendingPathComponent:[@"LauncherArt." stringByAppendingString:kind]]];
+        g.ready = isSigned(u);
+        g.external = [fm() fileExistsAtPath:[u URLByAppendingPathComponent:@"GameFiles.plist"].path] && ![fm() fileExistsAtPath:[u URLByAppendingPathComponent:@"data"].path];
+        g.state = g.problem ? GameNeedsUpdate : g.external && ![fm() fileExistsAtPath:[g.root URLByAppendingPathComponent:@"data"].path] ? GameNeedsFiles : GameReady;
+        g.played = played[g.ident];
+        dress(g);
         [all addObject:g];
     }
-    return [all sortedArrayUsingComparator:^NSComparisonResult(DaisyGame *a, DaisyGame *b) { return [a.name localizedStandardCompare:b.name]; }];
+    /* Made-up games that show every state a game can be in. They do not run. */
+    NSArray *made = @[@[@"Night Harbor", @(GameReady), @""], @[@"Copper Skies", @(GameDriveAway), @"Game Drive"], @[@"Hollow Signal", @(GameNeedsFiles), @""], @[@"Green Acres", @(GameNeedsUpdate), @""]];
+    for (NSArray *m in samples ? made : @[]) {
+        DaisyGame *g = [DaisyGame new];
+        g.name = m[0];
+        g.ident = [@"sample." stringByAppendingString:[m[0] stringByReplacingOccurrencesOfString:@" " withString:@"-"]];
+        g.state = [m[1] intValue];
+        g.external = YES;
+        g.ready = YES;
+        g.zip = g.state == GameNeedsFiles ? nil : [m[0] stringByAppendingString:@".zip"];
+        g.place = [m[2] length] ? m[2] : nil;
+        g.problem = g.state == GameNeedsUpdate ? @"It was made for another version of Transplant." : nil;
+        dress(g);
+        [all addObject:g];
+    }
+    return [all sortedArrayUsingComparator:^NSComparisonResult(DaisyGame *a, DaisyGame *b) {
+        if (a.sample != b.sample) return a.sample ? NSOrderedDescending : NSOrderedAscending;
+        if (a.played || b.played) return [b.played ?: NSDate.distantPast compare:a.played ?: NSDate.distantPast];
+        return [a.name localizedStandardCompare:b.name];
+    }];
 }
+DaisyGameState daisy_game_state(DaisyGame *g) {
+    if (g.sample || g.problem || !g.external) return g.state;
+    DaisyGameSource *source = [[DaisyGameSource alloc] initWithRoot:g.root];
+    if (![fm() contentsOfDirectoryAtPath:[g.root.path stringByAppendingPathComponent:@"data"] error:nil].count) return GameNeedsFiles;
+    DaisyGameFiles *files = [[DaisyGameFiles alloc] initWithManifest:[g.folder URLByAppendingPathComponent:@"GameFiles.plist"] root:g.root];
+    if (![files usesZip]) return GameReady;
+    g.zip = source.name;
+    g.place = source.place;
+    return [source open] ? GameReady : GameDriveAway;
+}
+unsigned long long daisy_game_size(NSURL *folder) {
+    unsigned long long total = 0;
+    for (NSURL *u in folder ? [fm() enumeratorAtURL:folder includingPropertiesForKeys:@[NSURLTotalFileAllocatedSizeKey] options:0 errorHandler:nil] : nil) {
+        NSNumber *n = nil;
+        if ([u getResourceValue:&n forKey:NSURLTotalFileAllocatedSizeKey error:nil]) total += n.unsignedLongLongValue;
+    }
+    return total;
+}
+void daisy_game_remove(DaisyGame *g) { if (g.folder) [fm() removeItemAtURL:g.folder error:nil]; }
 
 /* Unpacks a package beside the others and puts it in place once it is whole. An earlier version of the game goes; its files
  * and saves are elsewhere (daisy_library_root) and stay. */
-static BOOL add(NSURL *package, NSString **name, NSError **error) {
+BOOL daisy_game_add(NSURL *package, NSString **added, NSError **error) {
+    NSString *name = nil;
     int fd = open(package.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
     if (fd < 0) { *error = fail(@"%@ could not be opened: %s", package.lastPathComponent, strerror(errno)); return NO; }
     NSURL *fresh = [packages() URLByAppendingPathComponent:[@".new-" stringByAppendingString:NSUUID.UUID.UUIDString] isDirectory:YES];
@@ -109,12 +262,12 @@ static BOOL add(NSURL *package, NSString **name, NSError **error) {
     if (ok) {
         NSDictionary *info = infoOf(fresh);
         NSString *ident = text(info, @"CFBundleIdentifier"), *why = mismatch(info);
-        *name = text(info, @"CFBundleDisplayName") ?: ident;
+        name = text(info, @"CFBundleDisplayName") ?: ident;
         if (!ident || !info[@"TransplantABI"] || [ident rangeOfString:@"^[A-Za-z0-9][A-Za-z0-9.-]{0,99}$" options:NSRegularExpressionSearch].location == NSNotFound ||
             ![fm() fileExistsAtPath:libraryOf(fresh).path]) *error = fail(@"%@ is not a Transplant game package.", package.lastPathComponent);
-        else if (why) *error = fail(@"%@ can not be added. %@", *name, why);
+        else if (why) *error = fail(@"%@ can not be added. %@", name, why);
         else {
-            if (!daisy_sign_team() || daisy_sign_name()) ok = daisy_sign(libraryOf(fresh), ident, error);
+            if (!daisy_sign_team() || daisy_sign_name()) ok = signAll(fresh, ident, error);
             NSURL *place = [packages() URLByAppendingPathComponent:[ident stringByAppendingString:@".game"] isDirectory:YES];
             NSURL *old = [packages() URLByAppendingPathComponent:[@".old-" stringByAppendingString:NSUUID.UUID.UUIDString] isDirectory:YES];
             if (ok) {
@@ -124,7 +277,7 @@ static BOOL add(NSURL *package, NSString **name, NSError **error) {
                 [fm() removeItemAtURL:old error:nil];
                 [place setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
             }
-            if (ok) { fprintf(stderr, "Transplant library: added %s (%s)\n", ident.UTF8String, (*name).UTF8String); return YES; }
+            if (ok) { *added = ident; fprintf(stderr, "Transplant library: added %s (%s)\n", ident.UTF8String, name.UTF8String); return YES; }
         }
     }
     [fm() removeItemAtURL:fresh error:nil];
@@ -132,11 +285,45 @@ static BOOL add(NSURL *package, NSString **name, NSError **error) {
     return NO;
 }
 
+static NSString *const sentKey = @"DaisySentZip";            // {name, sum} of the zip that came from a Mac
+BOOL daisy_game_has(DaisyGame *g, NSString *sum) { return [[g.settings dictionaryForKey:sentKey][@"sum"] isEqual:sum] && daisy_game_state(g) == GameReady; }
+BOOL daisy_game_give(DaisyGame *g, NSURL *sent, NSString *name, NSString *sum, NSError **error) {
+    NSURL *docs = [fm() URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject, *zip = [docs URLByAppendingPathComponent:name];
+    for (int i = 2; [fm() fileExistsAtPath:zip.path]; i++)
+        zip = [docs URLByAppendingPathComponent:[NSString stringWithFormat:@"%@ %d.zip", name.stringByDeletingPathExtension, i]];
+    [fm() createDirectoryAtURL:g.root withIntermediateDirectories:YES attributes:nil error:nil];
+    DaisyGameFiles *files = [[DaisyGameFiles alloc] initWithManifest:[g.folder URLByAppendingPathComponent:@"GameFiles.plist"] root:g.root];
+    if (!files) { *error = fail(@"%@ has its files inside already.", g.name); return NO; }
+    if (![fm() moveItemAtURL:sent toURL:zip error:error]) return NO;
+    DaisyGameSource *source = [[DaisyGameSource alloc] initWithRoot:g.root];
+    files.streaming = YES;
+    BOOL ok = [files importFrom:zip progress:^BOOL(NSString *step, unsigned long long done, unsigned long long total) { (void)step; (void)done; (void)total; return YES; } error:error];
+    BOOL plays = ok && [files usesZip];                     // else all of it was unpacked and the zip is not needed
+    if (plays) ok = [source remember:zip error:error]; else if (ok) [source forget];
+    [files unmount];
+    [g.settings setBool:plays forKey:@"DaisyPlayFromZip"];
+    NSString *old = [g.settings dictionaryForKey:sentKey][@"name"];
+    if (!ok || !plays) [fm() removeItemAtURL:zip error:nil];
+    if (ok) {
+        /* The one that an earlier send left here is no longer used. One that the player put there stays. */
+        if (old.length && ![old isEqual:zip.lastPathComponent]) [fm() removeItemAtURL:[docs URLByAppendingPathComponent:old.lastPathComponent] error:nil];
+        [g.settings setObject:@{@"name": plays ? zip.lastPathComponent : @"", @"sum": sum} forKey:sentKey];
+    }
+    fprintf(stderr, "Transplant library: files for %s: %s\n", g.ident.UTF8String, ok ? plays ? "played from the zip" : "unpacked" : (*error).localizedDescription.UTF8String);
+    return ok;
+}
+
+static BOOL chosen(DaisyGame *game, double start) {
+    chosenGame = [NSBundle bundleWithURL:game.folder];
+    chosenSettings = settingsOf(game.ident);
+    fprintf(stderr, "Transplant library: %s loaded in %.2f s, %s-bit\n", game.ident.UTF8String, NSProcessInfo.processInfo.systemUptime - start, daisy_wide ? "64" : "32");
+    return YES;
+}
 /* Signs the game if it has to be, loads its code and points the runtime at it. Not on the main queue: signing takes time. */
-static BOOL load(DaisyGame *game, NSError **error) {
+BOOL daisy_game_load(DaisyGame *game, NSError **error) {
     if (game.problem) { *error = fail(@"%@", game.problem); return NO; }
     NSURL *lib = libraryOf(game.folder);
-    if (!daisy_signed(lib) && !daisy_sign(lib, game.ident, error)) return NO;
+    if (!signAll(game.folder, game.ident, error)) return NO;
     double start = NSProcessInfo.processInfo.systemUptime;
     void *image = dlopen(lib.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
     if (!image) {
@@ -154,6 +341,16 @@ static BOOL load(DaisyGame *game, NSError **error) {
     }
     daisy_engine engine = {a64_leave, a64_safepoint, a64_spin, a64_unimpl, a64_trap, a64_cpuid, a64_rdtsc};
     daisy_game_entry_fn entry = (daisy_game_entry_fn)dlsym(image, DAISY_GAME_ENTRY);
+    daisy_game64_entry_fn entry64 = (daisy_game64_entry_fn)dlsym(image, DAISY_GAME64_ENTRY);
+    const daisy_game64 *w = entry64 ? entry64(&daisy_engine64.calls, sizeof engine) : NULL;
+    if (w && w->magic == DAISY_GAME64_MAGIC && w->size == sizeof *w && w->abi == DAISY_ABI) {
+        daisy_engine64.use(w);
+        daisy_app_name_at = w->app_name;
+        daisy_steam_appid_at = w->steam_appid;
+        daisy_args_at = w->args;
+        daisy_wide = YES;
+        return chosen(game, start);
+    }
     const daisy_game *g = entry ? entry(&engine, sizeof engine) : NULL;
     if (!g || g->magic != DAISY_GAME_MAGIC || g->size != sizeof *g || g->abi != DAISY_ABI) { *error = fail(@"%@ was made for another version of Transplant.", game.name); return NO; }
     daisy_modules_at = g->modules;
@@ -166,258 +363,28 @@ static BOOL load(DaisyGame *game, NSError **error) {
     daisy_bundle_id_at = g->bundle_id;
     daisy_args_at = g->args;
     daisy_ways_at = g->ways;
-    chosenGame = [NSBundle bundleWithURL:game.folder];
-    chosenSettings = [[NSUserDefaults alloc] initWithSuiteName:[@"game." stringByAppendingString:game.ident]];
-    fprintf(stderr, "Transplant library: %s loaded in %.2f s\n", game.ident.UTF8String, NSProcessInfo.processInfo.systemUptime - start);
-    return YES;
+    daisy_wide = NO;
+    return chosen(game, start);
 }
 
-// ---------------------------------------------------------------- the list
+// ---------------------------------------------------------------- the one that runs
 
-static NSString *const packageEnding = @"transplant";
-enum { Games, Found, Signing };
-
-@interface DaisyLibraryList : UITableViewController <UIDocumentPickerDelegate>
-@property(nonatomic, copy) dispatch_block_t chosen;
-@end
-
-@implementation DaisyLibraryList {
-    NSArray<DaisyGame *> *_games;
-    NSArray<NSURL *> *_found;                       // packages and certificates in the app's Documents folder
-    NSString *_who;
-    NSDate *_until;
-    BOOL _busy;
+static NSString *running;
+static BOOL ended, spent;
+NSString *daisy_running(void) { return running; }
+BOOL daisy_running_ended(void) { return ended; }
+BOOL daisy_running_spent(void) { return spent; }
+void daisy_library_spent(void) { spent = YES; }
+void daisy_library_started(void) {
+    running = chosenGame.bundleIdentifier;
+    ended = NO;
+    NSMutableDictionary *played = [[NSUserDefaults.standardUserDefaults dictionaryForKey:playedKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+    if (running) played[running] = [NSDate date];
+    [NSUserDefaults.standardUserDefaults setObject:played forKey:playedKey];
 }
-- (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = @"Transplant";
-    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeAlways;
-    UIBarButtonItem *plus = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(pickGame)];
-    plus.accessibilityLabel = @"Add a game";
-    self.navigationItem.rightBarButtonItem = plus;
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(look) name:UIApplicationDidBecomeActiveNotification object:nil];
-    [self look];
-}
-- (void)look {
-    if (_busy) return;
-    _games = games();
-    _who = daisy_sign_name();
-    _until = daisy_sign_until();
-    NSMutableArray *found = [NSMutableArray array];
-    NSURL *docs = [fm() URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
-    for (NSURL *u in [fm() contentsOfDirectoryAtURL:docs includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:nil])
-        if ([@[packageEnding, @"p12", @"pfx"] containsObject:u.pathExtension.lowercaseString]) [found addObject:u];
-    _found = [found sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) { return [a.lastPathComponent localizedStandardCompare:b.lastPathComponent]; }];
-    [self.tableView reloadData];
-}
-
-/* Runs work away from the main queue with a note of what it is, then says what went wrong, or goes on. */
-- (void)during:(NSString *)what do:(NSError *(^)(void))work then:(dispatch_block_t)then {
-    if (_busy) return;
-    _busy = YES;
-    UIAlertController *note = [UIAlertController alertControllerWithTitle:what message:nil preferredStyle:UIAlertControllerStyleAlert];
-    [self presentViewController:note animated:YES completion:^{
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSError *e = work();
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [note dismissViewControllerAnimated:YES completion:^{
-                    self->_busy = NO;
-                    [self look];
-                    if (e) [self tell:@"That did not work" message:e.localizedDescription];
-                    else if (then) then();
-                }];
-            });
-        });
-    }];
-}
-- (void)tell:(NSString *)title message:(NSString *)message {
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:a animated:YES completion:nil];
-}
-/* What was added is no longer needed in Documents. The person decides. */
-- (void)offerToDelete:(NSURL *)file title:(NSString *)title message:(NSString *)message {
-    NSURL *docs = [fm() URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
-    if (![file.URLByDeletingLastPathComponent.URLByResolvingSymlinksInPath.path isEqual:docs.URLByResolvingSymlinksInPath.path]) { [self tell:title message:message]; return; }
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:[NSString stringWithFormat:@"%@\n\nTransplant no longer needs %@.", message, file.lastPathComponent]
-                                                        preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"Keep File" style:UIAlertActionStyleCancel handler:nil]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Delete File" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) { (void)x; [fm() removeItemAtURL:file error:nil]; [self look]; }]];
-    [self presentViewController:a animated:YES completion:nil];
-}
-
-/* With the file in reach, and downloaded if it is still in iCloud. */
-static NSError *reading(NSURL *file, NSError *(^work)(NSURL *)) {
-    __block NSError *e = nil;
-    NSError *coordination = nil;
-    BOOL scoped = [file startAccessingSecurityScopedResource];
-    [[NSFileCoordinator new] coordinateReadingItemAtURL:file options:NSFileCoordinatorReadingWithoutChanges error:&coordination byAccessor:^(NSURL *u) { e = work(u); }];
-    if (scoped) [file stopAccessingSecurityScopedResource];
-    return coordination ?: e;
-}
-- (void)addGame:(NSURL *)file {
-    __block NSString *name = nil;
-    [self during:@"Adding the game" do:^NSError *{
-        return reading(file, ^NSError *(NSURL *u) { NSError *e = nil; NSString *n = nil; BOOL ok = add(u, &n, &e); name = n; return ok ? nil : e; });
-    } then:^{
-        BOOL needs = daisy_sign_team() && !daisy_sign_name();
-        [self offerToDelete:file title:[name stringByAppendingString:@" was added"]
-                    message:needs ? @"Add your signing certificate next. iOS needs the game to be signed." : @"It is signed. Tap it to play."];
-    }];
-}
-- (void)addCertificate:(NSURL *)file {
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Certificate password" message:file.lastPathComponent preferredStyle:UIAlertControllerStyleAlert];
-    [a addTextFieldWithConfigurationHandler:^(UITextField *f) { f.secureTextEntry = YES; f.placeholder = @"Password"; }];
-    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    __weak UIAlertController *weak = a;
-    [a addAction:[UIAlertAction actionWithTitle:@"Add" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
-        (void)x;
-        NSString *password = weak.textFields.firstObject.text;
-        [self during:@"Adding the certificate" do:^NSError *{
-            return reading(file, ^NSError *(NSURL *u) {
-                NSError *e = nil;
-                NSData *d = [NSData dataWithContentsOfURL:u options:0 error:&e];
-                return d && daisy_sign_keep(d, password, &e) ? nil : e;
-            });
-        } then:^{ [self offerToDelete:file title:@"Certificate added" message:@"Transplant signs your games with it. Its key stays in this device's keychain."]; }];
-    }]];
-    [self presentViewController:a animated:YES completion:nil];
-}
-- (void)take:(NSURL *)file {
-    if ([file.pathExtension caseInsensitiveCompare:packageEnding] == NSOrderedSame) [self addGame:file];
-    else [self addCertificate:file];
-}
-- (void)pick:(NSArray<UTType *> *)types {
-    UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:NO];
-    p.delegate = self;
-    [self presentViewController:p animated:YES completion:nil];
-}
-- (void)pickGame { [self pick:@[[UTType typeWithFilenameExtension:packageEnding] ?: UTTypeData, UTTypeZIP]]; }
-- (void)pickCertificate { [self pick:@[[UTType typeWithFilenameExtension:@"p12"] ?: UTTypeData, UTTypePKCS12]]; }
-- (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-    (void)picker;
-    NSURL *u = urls.firstObject;
-    if (u) dispatch_async(dispatch_get_main_queue(), ^{ [self take:u]; });
-}
-
-- (void)play:(DaisyGame *)game {
-    if (!game.ready && !game.problem && daisy_sign_team() && !_who) {
-        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Add your certificate first"
-            message:@"iOS runs a game only when it is signed. Use the certificate you signed Transplant with, as a .p12 file." preferredStyle:UIAlertControllerStyleAlert];
-        [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-        [a addAction:[UIAlertAction actionWithTitle:@"Choose File" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; [self pickCertificate]; }]];
-        [self presentViewController:a animated:YES completion:nil];
-        return;
-    }
-    [self during:[@"Opening " stringByAppendingString:game.name] do:^NSError *{ NSError *e = nil; return load(game, &e) ? nil : e; } then:^{ if (self.chosen) self.chosen(); }];
-}
-
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)t { (void)t; return 3; }
-- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {
-    (void)t;
-    return s == Games ? MAX((NSInteger)_games.count, 1) : s == Found ? (NSInteger)_found.count : daisy_sign_team() ? 1 : 0;
-}
-- (NSString *)tableView:(UITableView *)t titleForHeaderInSection:(NSInteger)s {
-    (void)t;
-    return s == Found && _found.count ? @"In Transplant's folder" : s == Signing && daisy_sign_team() ? @"Signing certificate" : nil;
-}
-- (NSString *)tableView:(UITableView *)t titleForFooterInSection:(NSInteger)s {
-    (void)t;
-    if (s != Signing || !daisy_sign_team()) return nil;
-    return [NSString stringWithFormat:@"Transplant signs games on this device with your certificate. It has to be for team %@, the one Transplant was signed for.", daisy_sign_team()];
-}
-- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)at {
-    (void)t;
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
-    UIListContentConfiguration *c = UIListContentConfiguration.subtitleCellConfiguration;
-    c.secondaryTextProperties.color = UIColor.secondaryLabelColor;
-    c.textToSecondaryTextVerticalPadding = 3;
-    if (at.section == Games && !_games.count) {
-        c.text = @"No games yet";
-        c.secondaryText = @"Tap + and choose a game package, or put one in Transplant's folder in Files.";
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    } else if (at.section == Games) {
-        DaisyGame *g = _games[(NSUInteger)at.row];
-        c.text = g.name;
-        c.textProperties.font = [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold];
-        c.secondaryText = g.problem ? @"Not for this version of Transplant" : g.ready ? @"Ready to play" :
-            daisy_sign_team() && !_who ? @"Needs your signing certificate" : @"Will be signed when you open it";
-        c.image = g.art ?: [UIImage systemImageNamed:@"gamecontroller.fill"];
-        c.imageProperties.maximumSize = c.imageProperties.reservedLayoutSize = CGSizeMake(64, 64);
-        c.imageProperties.cornerRadius = 12;
-        c.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(12, 16, 12, 12);
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    } else if (at.section == Found) {
-        NSURL *u = _found[(NSUInteger)at.row];
-        BOOL game = [u.pathExtension caseInsensitiveCompare:packageEnding] == NSOrderedSame;
-        c.text = [@"Add " stringByAppendingString:u.lastPathComponent];
-        c.secondaryText = game ? @"Game package" : @"Certificate";
-        c.image = [UIImage systemImageNamed:game ? @"plus.circle.fill" : @"key.fill"];
-    } else {
-        NSDateFormatter *f = [NSDateFormatter new];
-        f.dateStyle = NSDateFormatterMediumStyle;
-        c.text = _who ?: @"Add a certificate";
-        c.secondaryText = _who ? _until ? [@"Good until " stringByAppendingString:[f stringFromDate:_until]] : nil : @"A .p12 file and its password";
-        c.image = [UIImage systemImageNamed:_who ? @"checkmark.seal.fill" : @"key.fill"];
-    }
-    cell.contentConfiguration = c;
-    return cell;
-}
-- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)at {
-    [t deselectRowAtIndexPath:at animated:YES];
-    if (at.section == Games) { if (_games.count) [self play:_games[(NSUInteger)at.row]]; }
-    else if (at.section == Found) [self take:_found[(NSUInteger)at.row]];
-    else if (!_who) [self pickCertificate];
-    else {
-        UIAlertController *a = [UIAlertController alertControllerWithTitle:_who message:nil preferredStyle:UIAlertControllerStyleAlert];
-        [a addAction:[UIAlertAction actionWithTitle:@"Use Another" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; [self pickCertificate]; }]];
-        [a addAction:[UIAlertAction actionWithTitle:@"Remove" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) { (void)x; daisy_sign_forget(); [self look]; }]];
-        [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-        [self presentViewController:a animated:YES completion:nil];
-    }
-}
-- (UISwipeActionsConfiguration *)tableView:(UITableView *)t trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)at {
-    (void)t;
-    if (at.section != Games || !_games.count) return nil;
-    DaisyGame *g = _games[(NSUInteger)at.row];
-    return [UISwipeActionsConfiguration configurationWithActions:@[[UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:@"Remove"
-        handler:^(UIContextualAction *x, UIView *v, void (^done)(BOOL)) {
-        (void)x; (void)v;
-        UIAlertController *a = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Remove %@?", g.name]
-            message:@"Its files and saves stay on this device and are there again when you add it back." preferredStyle:UIAlertControllerStyleAlert];
-        [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *y) { (void)y; done(NO); }]];
-        [a addAction:[UIAlertAction actionWithTitle:@"Remove" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *y) { (void)y; [fm() removeItemAtURL:g.folder error:nil]; done(YES); [self look]; }]];
-        [self presentViewController:a animated:YES completion:nil];
-    }]]];
-}
-@end
-
-void daisy_library(UIWindow *over, dispatch_block_t chosen) {
-    chosenGame = nil;
-    chosenSettings = nil;
+void daisy_library_begin(void) {                    // for ios/LibraryUI.m: nothing is chosen yet, unless a game has the process
+    if (!running) { chosenGame = nil; chosenSettings = nil; }
     for (NSURL *u in [fm() contentsOfDirectoryAtURL:packages() includingPropertiesForKeys:nil options:0 error:nil])     // of an import that was cut off
         if ([u.lastPathComponent hasPrefix:@".new-"] || [u.lastPathComponent hasPrefix:@".old-"]) [fm() removeItemAtURL:u error:nil];
-    __block UIWindow *window = [[UIWindow alloc] initWithWindowScene:over.windowScene];
-    dispatch_block_t go = ^{ window.hidden = YES; window = nil; [over makeKeyWindow]; chosen(); };
-    const char *test = getenv("PE2_GAME");          // a test adds what is in Documents and chooses the game itself
-    static BOOL tested;
-    if (test && !tested && getenv("PE2_ADD")) {
-        NSURL *docs = [fm() URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
-        for (NSURL *u in [fm() contentsOfDirectoryAtURL:docs includingPropertiesForKeys:nil options:0 error:nil])
-            if ([u.pathExtension isEqual:packageEnding]) { NSString *name = nil; NSError *e = nil; add(u, &name, &e); }
-    }
-    for (DaisyGame *g in test && !tested ? games() : @[]) if ([g.ident isEqual:@(test)]) {
-        tested = YES;
-        NSError *e = nil;
-        if (load(g, &e)) { go(); return; }
-    }
-    DaisyLibraryList *list = [DaisyLibraryList new];
-    list.chosen = go;
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:list];
-    nav.navigationBar.prefersLargeTitles = YES;
-    window.tintColor = [UIColor colorWithRed:.10 green:.55 blue:.44 alpha:1];
-    window.windowLevel = UIWindowLevelNormal + 1;
-    window.rootViewController = nav;
-    [window makeKeyAndVisible];
 }
+void daisy_library_over(void) { ended = YES; }

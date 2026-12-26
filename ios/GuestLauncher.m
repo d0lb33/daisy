@@ -20,6 +20,10 @@ static DaisyHost host;
 DAISY_HOST_CALLS(X)
 #undef X
 
+@implementation NSBundle (DaisyLauncher)
++ (NSBundle *)daisyLauncherBundle { return (__bridge NSBundle *)host.bundle; }
+@end
+
 int daisy_zip_open(const char *path, int flags, ...) {
     va_list ap;
     va_start(ap, flags);

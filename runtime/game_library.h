@@ -23,6 +23,15 @@
 #define pe2_ios_bundle_id   (*daisy_bundle_id_at)
 #define pe2_ios_args        (*daisy_args_at)
 #define a64_ways            (*daisy_ways_at)
+/* 64-bit games. Their runtime (w64/) is one closed object in the app, so its daisy_ways_at is another than the one above */
+#define app_mods            (*daisy64_mods_at)
+#define app_a64             (*daisy64_a64_at)
+#define app_standins        (*daisy64_standins_at)
+#define app_late            (*daisy64_late_at)
+#define w64_offline         (*daisy64_offline_at)
+#define daisy64_ios_sub      (*daisy64_sub_at)
+#define daisy64_ios_app_name (*daisy_app_name_at)
+#define daisy64_ios_args     (*daisy_args_at)
 #ifdef __OBJC__
 /* The game's own folder once one is chosen: what a build of one game has in its app. */
 #import <Foundation/Foundation.h>
@@ -49,3 +58,19 @@ typedef struct {
 
 typedef const daisy_game *(*daisy_game_entry_fn)(const daisy_engine *engine, uint32_t size);
 #define DAISY_GAME_ENTRY "daisy_game_entry"
+
+/* the same of a 64-bit game (runtime/arm64/game_library64.c) */
+#define DAISY_GAME64_MAGIC 0x54504761u  /* TPGa */
+typedef struct {
+    uint32_t magic, size;
+    uint64_t abi;
+    const void *mods, *a64, *standins, *late;       /* mods.c of the build */
+    const char **app_name, **sub, **args;
+    const uint32_t *steam_appid;
+    const int *offline;
+    void *ways;
+    const void *code, *code_end;        /* its translated code, for a fault in it */
+    void (*drop_lock)(void);            /* x86cpu.h a64_ulock_drop_mine: the lock is the library's own */
+} daisy_game64;
+typedef const daisy_game64 *(*daisy_game64_entry_fn)(const daisy_engine *engine, uint32_t size);
+#define DAISY_GAME64_ENTRY "daisy_game64_entry"

@@ -1,5 +1,6 @@
 #!/bin/bash
-# library.sh catalyst | <booted simulator UDID>: one app without a game takes two packages and runs each (tools/build_library.py).
+# library.sh catalyst | <booted simulator UDID>: one app without a game takes packages and runs each (tools/build_library.py):
+# two 32-bit games, one with its own launcher and its own steam_api.dll, and in the simulator a 64-bit one.
 # KEEP=folder keeps the build there, and uses it again.
 # On a Mac the packages are unpacked and signed by a tool, because what a sandboxed Mac app writes is in quarantine and does
 # not load. A simulator takes them as a phone does, but signs for nobody. Only a device checks a real certificate.
@@ -24,33 +25,52 @@ if [ ! -f "$s/t.p12" ]; then (cd "$s"
     for x in ca i; do "$ssl" x509 -in $x.pem -outform der -out $x.der; done) > "$s/log" 2>&1 || { cat "$s/log"; exit 1; }; fi
 
 [ -d "$d/games" ] || bash library/games.sh "$d/games"
+if [ "$sdk" = iphonesimulator ] && [ ! -d "$d/shaders11" ]; then      # Orbit Test's shaders ready in its package, as the Mac app makes them
+    "$py" -I -B "$top/tools/find_d3d11_shaders.py" "$d/games/orbit" "$d/dxbc11" > "$d/shaders.log" && "$py" -I -B "$top/tools/build_dx11lib.py" "$d/dxbc11" "$d/shaders11" --sdk "$sdk" >> "$d/shaders.log" 2>&1
+fi
 "$py" -I -B "$top/tools/build_library.py" app "$d/app-$sdk" --sdk "$sdk" --bundle-id "$id" > "$d/app.log" 2>&1 || { tail -40 "$d/app.log"; exit 1; }
 app="$d/app-$sdk/Derived/Build/Products/Release-$sdk/Transplant.app"
-package() {     # name, title, touch input
-    "$py" -I -B "$top/tools/build_ios.py" "$d/games/$1" "$d/$sdk/$1" "$1.exe" --auto --name "${2// /}" --display-name "$2" --bundle-id "local.transplant.test.$1" \
-        --touch-input "$3" --steam-appid 0 --sdk "$sdk" --device-family universal > "$d/$1.log" 2>&1 || { tail -40 "$d/$1.log"; exit 1; }
-    rm -f "$d/$sdk/$2.transplant"; "$py" -I -B "$top/tools/build_library.py" game "$d/$sdk/$1" "$d/$sdk/$2.transplant"
+package() {     # name, title, touch input, then the program if it has another name and more options
+    local exe="${4:-$1}" title="$2"; [ $# -gt 3 ] && more=("${@:5}") || more=()
+    "$py" -I -B "$top/tools/build_ios.py" "$d/games/$1" "$d/$sdk/$1" "$exe.exe" --auto --name "${2// /}" --display-name "$2" --bundle-id "local.transplant.test.$1" \
+        --touch-input "$3" --sdk "$sdk" --device-family universal ${more[@]+"${more[@]}"} > "$d/$1.log" 2>&1 || { tail -40 "$d/$1.log"; exit 1; }
+    rm -f "$d/$sdk/$2.transplant"; "$py" -I -B "$top/tools/build_library.py" game "$d/$sdk/$1" "$d/$sdk/$2.transplant" >> "$d/$1.log" 2>&1 || { tail -40 "$d/$1.log"; exit 1; }
     rm -rf "$d/signed/$1"; "$s/game_sign" "$s/t.p12" "$d/$sdk/$2.transplant" "$d/signed/$1" "$s/i.der" "$s/ca.der"
-    codesign --verify -vv "$d/signed/$1/game.dylib"
-    ! xcrun nm -mu "$d/signed/$1/game.dylib" | grep -E '_(daisy|pe2|a64)_'          # it must need nothing of the app
+    while IFS= read -r lib; do
+        codesign --verify -vv "$lib"
+        ! xcrun nm -mu "$lib" | grep -E '_(daisy|pe2|a64|w64)_' | grep -v '_pe2_layer_trace\|_pe2_present_surface'       # it must need nothing of the app
+    done < <(find "$d/signed/$1" -name '*.dylib')
 }
-package paddle "Paddle Test" xinput; package meteor "Meteor Test" keyboard
+package paddle "Paddle Test" xinput & package meteor "Meteor Test" keyboard &
+package launched "Launcher Test" xinput paddle --steam game --launcher launcher.exe &
+all=("paddle:this is Paddle Test" "meteor:this is Meteor Test" "launched:its own steam_api.dll answered")
+if [ "$sdk" = iphonesimulator ]; then package orbit "Orbit Test" xinput orbit --d3d11-shaders "$d/shaders11" & all+=("orbit:this is Orbit Test"); fi
+for job in $(jobs -p); do wait "$job"; done
 
 sim() { xcrun simctl "$1" "$where" "${@:2}"; }
 if [ "$sdk" = maccatalyst ]; then
     data="$HOME/Library/Containers/$id/Data"; ready="$app/Contents/Resources/TestGames"; rm -rf "$ready"; mkdir -p "$ready"
-    for g in paddle:Paddle meteor:Meteor; do "$s/game_sign" - "$d/$sdk/${g#*:} Test.transplant" "$ready/${g%%:*}"; done
+    for g in paddle:Paddle meteor:Meteor launched:Launcher; do "$s/game_sign" - "$d/$sdk/${g#*:} Test.transplant" "$ready/${g%%:*}"; done
 else
     sim install "$app"; data=$(sim get_app_container "$id" data); mkdir -p "$data/Documents"; cp "$d/$sdk"/*.transplant "$data/Documents/"
 fi
 log="$data/Documents/DAISY Logs/Current.log"
-for g in "paddle:this is Paddle Test" "meteor:this is Meteor Test"; do
+for g in "${all[@]}"; do
     rm -f "$log"; pid=
     if [ "$sdk" = maccatalyst ]; then PE2_PLAY=1 PE2_PACKAGES="$ready" PE2_GAME="local.transplant.test.${g%%:*}" "$app/Contents/MacOS/Transplant" >/dev/null 2>&1 & pid=$!
     else SIMCTL_CHILD_PE2_PLAY=1 SIMCTL_CHILD_PE2_ADD=1 SIMCTL_CHILD_PE2_GAME="local.transplant.test.${g%%:*}" sim launch "$id" >/dev/null; fi
-    for _ in $(seq 200); do grep -q "60 frames drawn\|FAILED" "$log" 2>/dev/null && break; sleep .1; done
+    for _ in $(seq 200); do grep -q "60 frames drawn\|FAILED\|exited (code" "$log" 2>/dev/null && break; sleep .1; done
     if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; else sim terminate "$id" || true; fi
     if ! grep -qF "${g#*:}" "$log" || ! grep -q "60 frames drawn" "$log" || grep -q FAILED "$log"; then echo "FAILED: $g"; cut -c1-300 "$log"; exit 1; fi
 done
-[ "$sdk" = maccatalyst ] || sim uninstall "$id"
+if [ "$sdk" = iphonesimulator ]; then
+    grep -q "d3d11: .*, 2 shaders" "$log" || { echo "FAILED: the shaders of the package were not found"; cut -c1-300 "$log"; exit 1; }
+    # from this game to the one beside it with a controller: the app has to come back by itself, in the other game
+    press() { for b in "$@"; do echo "$b" > "$d/pad"; sleep .15; echo 0 > "$d/pad"; sleep .5; done; }
+    echo 0 > "$d/pad"; SIMCTL_CHILD_PE2_PAD="$d/pad" SIMCTL_CHILD_PE2_PLAY=1 SIMCTL_CHILD_PE2_GAME=local.transplant.test.orbit sim launch "$id" >/dev/null; sleep 3
+    echo c00 > "$d/pad"; sleep .8; echo 0 > "$d/pad"; sleep 1; press 2 2 10; sleep 1; press 8 10; sleep .5; press 2 10
+    for _ in $(seq 150); do grep -q "60 frames drawn" "$log" 2>/dev/null && ! grep -q "Orbit Test\|closing," "$log" && break; sleep .1; done
+    if ! grep -q "60 frames drawn" "$log" || grep -q "this is Orbit Test" "$log"; then echo "FAILED: the app did not come back in another game"; tail -5 "${log/Current/Previous}" "$log"; exit 1; fi
+    sim uninstall "$id"
+fi
 echo "library: passed on $where"
