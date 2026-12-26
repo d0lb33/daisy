@@ -371,12 +371,11 @@ if host == 'local':   # build on this Mac: the app and the program's files go to
         o = 'obj/' + f.replace('/', '_') + '.o'
         orig = f.replace('.a64.c', '.c').replace('.a64.m', '.m')   # generated thunks include the original; hash it too
         k = buildcache.key('macarm64-obj 2', _ccid, cc, ('file', f), ('file', orig), ('dir', 'src', ('.h', '.inc')), ('file', H + '/tools/sign_masks.py'))
+        if '_a64/' in f:   # the translated program, most of the work: it uses three headers, and stays when another one changes
+            return buildcache.compile_guest(cc[:-1] + ['-O2', '-fno-strict-aliasing', '-I', 'src/w64'], f, o, wider=k)
         if buildcache.get('macarm64-obj', k, {'o': o}):
             return subprocess.CompletedProcess(cc, 0, '', '')
-        if '_a64/' in f:
-            r = sign_masks.compile(cc[:-1] + ['-O2', '-fno-strict-aliasing', '-I', 'src/w64'], f, o)
-        else:
-            r = subprocess.run(cc + [f, '-o', o], capture_output=True, text=True)
+        r = subprocess.run(cc + [f, '-o', o], capture_output=True, text=True)
         if r.returncode == 0:
             buildcache.put('macarm64-obj', k, {'o': o})
         return r

@@ -39,7 +39,7 @@ sys.path.insert(0, os.path.join(HERE, "tools"))
 
 import build as daisy_build  # noqa: E402
 import game_data  # noqa: E402
-import sign_masks  # noqa: E402
+import buildcache  # noqa: E402
 import steamstub  # noqa: E402
 
 
@@ -251,7 +251,7 @@ def _compile_shard32(job):
     c, sdk, min_ios, dev_dir = job
     d = os.path.dirname(c)
     obj = c[:-2] + ".ios.o"
-    k = sign_masks.compile(
+    k = buildcache.compile_guest(
         _ios_cc(sdk, min_ios) + [
             *GUEST_CPU, "-O2", "-w", "-fno-strict-aliasing",
             "-I", os.path.join(HERE, "runtime", "arm64"),
@@ -797,7 +797,7 @@ def _compile_obj64(job):
         "-w", *GUEST_CPU,
     ] + extra_flags
     if os.path.basename(os.path.dirname(src)).endswith("_a64"):         # translated code
-        r = sign_masks.compile(cmd, src, obj, env=env)
+        r = buildcache.compile_guest(cmd, src, obj, env=env)
     else:
         r = subprocess.run(cmd + ["-c", src, "-o", obj], capture_output=True, text=True, env=env)
     return src, r.returncode, r.stderr

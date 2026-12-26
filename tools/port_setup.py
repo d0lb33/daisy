@@ -798,6 +798,12 @@ def kept_shaders(dest, port):
     return len(list(kept.glob("*.recipe")))
 
 
+def build_cache(dest):
+    """Where a game's builds keep its compiled parts (tools/buildcache.py): one folder for the Mac and for iOS."""
+    old = dest.parent / "mac64-build-cache"
+    return str(old if old.is_dir() else dest.parent / "build-cache")
+
+
 def build_port_mac64(dest, port, folder, started):
     """Build a 64-bit game as a native ARM64 Mac app with tools/daisy64.py. The same progress.json and log that the
     Transplant app follows are written here, so a build started from a terminal appears in its window."""
@@ -812,7 +818,7 @@ def build_port_mac64(dest, port, folder, started):
     jobs = free_jobs()
     env = dict(os.environ, DAISY_ARCH="arm64", DAISY_OUT=str(out), DAISY_JOBS=str(jobs))
     env.setdefault("DAISY_SYS", "/Applications/DAISY.app/Contents/Resources/kit/sys")
-    env.setdefault("DAISY_BUILD_CACHE", str(dest.parent / "mac64-build-cache"))
+    env.setdefault("DAISY_BUILD_CACHE", build_cache(dest))
     print("$ " + shlex.join(command), flush=True)
     print(f"Compile jobs: {jobs}, for the memory that is free now", flush=True)
     note = dest / "built-mac.json"
@@ -952,6 +958,7 @@ def build_port(dest, target):
         command += ["--sdk", "iphoneos", "--build-number", str(number), "--ipa", str(ipa)]
     jobs = free_jobs()
     env = dict(os.environ, DAISY_JOBS=str(jobs))
+    env.setdefault("DAISY_BUILD_CACHE", build_cache(dest))
     print("$ " + shlex.join(command), flush=True)
     print(f"Compile jobs: {jobs}, for the memory that is free now", flush=True)
     mark = fingerprint(folder)
