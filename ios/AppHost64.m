@@ -29,7 +29,7 @@ extern const w64_mod *const app_mods[];
 extern void w64_prepare(const w64_mod *, int, char **);
 extern int w64_map_images(char *err, size_t errcap);
 extern void w64_ios_host_sized(UIView *host);
-extern void w64_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down);
+extern BOOL w64_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down);
 extern int w64_ios_wants_lock(void);
 
 __attribute__((weak)) const char *daisy64_ios_app_name = NULL;
@@ -122,16 +122,13 @@ static NSURL *prepareWritableDataDir(NSError **error) {
 /* Key presses go to the first responder. The launcher is it until the game starts (daisy_launch). */
 - (BOOL)canBecomeFirstResponder { return YES; }
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
-    w64_ios_handle_presses(presses, YES);
-    [super pressesBegan:presses withEvent:event];
+    if (!w64_ios_handle_presses(presses, YES)) [super pressesBegan:presses withEvent:event];
 }
 - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
-    w64_ios_handle_presses(presses, NO);
-    [super pressesEnded:presses withEvent:event];
+    if (!w64_ios_handle_presses(presses, NO)) [super pressesEnded:presses withEvent:event];
 }
 - (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
-    w64_ios_handle_presses(presses, NO);
-    [super pressesCancelled:presses withEvent:event];
+    if (!w64_ios_handle_presses(presses, NO)) [super pressesCancelled:presses withEvent:event];
 }
 @end
 

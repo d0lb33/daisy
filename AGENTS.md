@@ -33,6 +33,8 @@ A successful port should be reproducible from a clean checkout, a private game d
 | Unity and D3D11 shaders for iOS | `tools/find_d3d11_shaders.py`, `tests/ios/test_d3d11_shaders.py`, `tools/unity_shaders.py`, `tools/build_dx11lib.py`, `tools/convert_learned_stages.py`, `pe2mac/dxbc.py` |
 | D3D11 shaders made on the device, and `D3DReflect` | `w64/dxbc.c` (the same as `pe2mac/dxbc.py`), `w64/d3d11.m` (`made_here`), `w64/d3dreflect.c`, `tests/ios/test_dxbc.py`, `tests/ios/shaders64.sh` |
 | A launcher that starts the game | `runtime/process.inc`, `runtime/guest_launch.h`, `ios/GuestHost.h`, `ios/GuestLauncher.m`, `tests/ios/launcher.sh` |
+| Direct3D 11 pipelines kept for the next launch | `w64/d3d11_pipes.h`, `tests/ios/test_pipes64.py` |
+| A 64-bit game in a Mac Catalyst app | `docs/IOS.md` (On a Mac), `w64/mac_pointer.h`, `w64/picture.h`, `tools/port_setup.py` |
 | Addresses a 64-bit game reserves | `w64/k32.c` (`VirtualAlloc`), `w64/vm_free.h`, `tools/unity_regions.py` |
 | D3D9, Metal and audio | `runtime/d3d9_device.m`, `runtime/d3d9_draw.m`, `runtime/d3d9_shader.c`, `runtime/d3d9_ff.c`, `runtime/dsound.c` |
 | Windows Media videos | `ios/WmvReader.m`, `tools/movies.py`, `docs/IOS.md` |

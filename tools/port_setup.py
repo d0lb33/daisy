@@ -713,10 +713,15 @@ def build(dest, target):
         Status.now = None
 
 
-def game_shaders(dest, port, started=lambda p: None):
+def library_place(dest, target):
+    """The Direct3D 11 library of a game's files, one for each system."""
+    return dest / ("shaders11-mac" if target == "mac" else "shaders11")
+
+
+def game_shaders(dest, port, started=lambda p: None, target="iphone"):
     """The Direct3D 9 or 11 shaders in the game's own files go in the build, so nobody has to play first. Searched once,
     and again when the game folder or the search changes. started: is given each program, so it can be stopped."""
-    tools, note = HERE / "tools", dest / "shaders.json"
+    tools, note = HERE / "tools", dest / ("shaders-mac.json" if target == "mac" and port["bits"] == 64 else "shaders.json")
     used = [tools / "find_d3d9_shaders.py"]
     if port["bits"] == 64:
         if own_library(dest):
@@ -740,7 +745,7 @@ def game_shaders(dest, port, started=lambda p: None):
         return p.wait() == 0
     say("start", 0.01, "Looking for shaders in the game's files")
     try:
-        ok = library_11(dest, port, tools, run) if port["bits"] == 64 else run(used[0], port["folder"], dest / "shaders")
+        ok = library_11(dest, port, tools, run, target) if port["bits"] == 64 else run(used[0], port["folder"], dest / "shaders")
     finally:
         started(None)
     if ok:
@@ -757,9 +762,9 @@ def own_library(dest):
         return False
 
 
-def library_11(dest, port, tools, run):
-    """shaders11/ has shaders.metallib and shaders.json for an iPhone, or is not there when nothing was found."""
-    out, part = dest / "shaders11", dest / "shaders11.part"
+def library_11(dest, port, tools, run, target="iphone"):
+    """library_place has shaders.metallib and shaders.json, or is not there when nothing was found."""
+    out, part = library_place(dest, target), dest / "shaders11.part"
     shutil.rmtree(part, ignore_errors=True)
     try:
         if not run(tools / "find_d3d11_shaders.py", port["folder"], part / "dxbc"):
@@ -768,7 +773,7 @@ def library_11(dest, port, tools, run):
         if count:
             say("start", 0.015, f"Preparing {count} shaders")
             jobs = max(1, min(8, (os.cpu_count() or 2) - 2))
-            if not run(tools / "build_dx11lib.py", part / "dxbc", part, "--sdk", "iphoneos", "--jobs", jobs):
+            if not run(tools / "build_dx11lib.py", part / "dxbc", part, "--sdk", "maccatalyst" if target == "mac" else "iphoneos", "--jobs", jobs):
                 return False
             shutil.rmtree(part / "dxbc")
         shutil.rmtree(out, ignore_errors=True)
@@ -805,7 +810,8 @@ def build_cache(dest):
 
 
 def build_port_mac64(dest, port, folder, started):
-    """Build a 64-bit game as a native ARM64 Mac app with tools/daisy64.py. The same progress.json and log that the
+    """Build a 64-bit game as a desktop Mac app with tools/daisy64.py, with the game's own windows and Steam library. It
+    makes its shaders as it runs. `build --for mac` makes the Mac Catalyst app, which has them. The same progress.json and log that the
     Transplant app follows are written here, so a build started from a terminal appears in its window."""
     name = app_name(port["title"])
     out = dest / "mac"
@@ -888,12 +894,14 @@ def build_port(dest, target):
             if handled_stub and "SteamStub" in stop and any(path.name.lower() in stop.lower() for path, _ in stubs):
                 continue
             raise Problem(stop or "The check for packed or protected programs failed")
+    if target == "desktop" and port["bits"] != 64:
+        raise Problem("The desktop build is for 64-bit games")
     lock = open(dest / "build.lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         raise Problem("This game is already being built")
-    Status.now = Status(dest / "progress.json", target)
+    Status.now = Status(dest / "progress.json", "mac" if target == "desktop" else target)
     child = None
 
     def cancel(*_):
@@ -915,7 +923,7 @@ def build_port(dest, target):
         except (Problem, OSError) as e:
             print(f"The Transplant app will not list this game: {e}", flush=True)
     folder = port["folder"]
-    if target == "mac" and port["bits"] == 64:
+    if target == "desktop":
         def build_started(p):
             nonlocal child
             child = p
@@ -923,7 +931,8 @@ def build_port(dest, target):
     runtime, without = runtime_files(dest, port)
     added = [os.path.basename(a) for a in runtime]
     videos, silent = videos_for(dest, port)
-    out = dest / target
+    # the folder a 64-bit desktop app is in has the player's saves, so the Catalyst app is beside it
+    out = dest / ("catalyst" if target == "mac" and port["bits"] == 64 else target)
     if (out / "data").is_symlink() and os.path.realpath(out / "data") != os.path.realpath(folder):
         (out / "data").unlink()   # the game folder moved, or a copy took its place
     modules = (dest / "modules.args").read_text().splitlines()
@@ -936,12 +945,12 @@ def build_port(dest, target):
     def started(search):
         nonlocal child
         child = search
-    game_shaders(dest, port, started)
+    game_shaders(dest, port, started, target)
     shaders = kept_shaders(dest, port)
     if shaders:
         command += ["--shader-recipes", str(dest / "shaders")]
         print(f"Shaders from the game and from playing it on this Mac, ready in this app: {shaders}", flush=True)
-    library = dest / "shaders11" / "shaders.metallib"
+    library = library_place(dest, target) / "shaders.metallib"
     if port["bits"] == 64 and library.is_file() and not own_library(dest):
         command += ["--d3d11-shaders", str(library.parent)]
         print(f"Shaders from the game's files, ready in this app: {len(json.loads((library.parent / 'shaders.json').read_text()))}", flush=True)
@@ -1306,7 +1315,7 @@ def main():
     s.add_argument("port")
     s = sub.add_parser("build")
     s.add_argument("port")
-    s.add_argument("--for", dest="target", choices=["mac", "iphone"], required=True)
+    s.add_argument("--for", dest="target", choices=["mac", "iphone", "desktop"], required=True)
     s = sub.add_parser("export")
     s.add_argument("port")
     s.add_argument("zip")

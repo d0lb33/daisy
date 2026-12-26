@@ -514,11 +514,11 @@ class BuildTest(Case):
                 for n in found:
                     (Path(args[1]) / f"{n}.dxbc").touch()
             else:
-                self.assertEqual(args[2:4], ["--sdk", "iphoneos"])
+                self.assertEqual(args[2:4], ["--sdk", sdk[0]])
                 (Path(args[1]) / "shaders.metallib").write_text(" ".join(found))
                 (Path(args[1]) / "shaders.json").write_text("{}")
             return mock.Mock(wait=lambda: int(name in fails), stdout=io.StringIO("500/900 compiled\n"))
-        library = self.tmp / "shaders11"
+        library, sdk = self.tmp / "shaders11", ["iphoneos"]
         with mock.patch.object(port_setup.subprocess, "Popen", tool), mock.patch.object(port_setup, "say") as say:
             fails.append("build_dx11lib.py")
             port_setup.game_shaders(self.tmp, port)             # a failure does not end the build, and is tried again
@@ -533,6 +533,14 @@ class BuildTest(Case):
             (self.game / "b.pak").write_bytes(b"2")
             port_setup.game_shaders(self.tmp, port)
             self.assertEqual((library / "shaders.metallib").read_text(), "ps_1 ps_2")
+            sdk[0] = "maccatalyst"                              # a Mac's library is its own, beside the iPhone's
+            for _ in range(2):
+                port_setup.game_shaders(self.tmp, port, target="mac")
+            self.assertEqual(ran[-2:], ["find_d3d11_shaders.py", "build_dx11lib.py"])
+            self.assertEqual(len(ran), 8)
+            self.assertTrue((self.tmp / "shaders11-mac" / "shaders.metallib").is_file())
+            self.assertTrue(library.exists())
+            sdk[0] = "iphoneos"
             found.clear()
             (self.game / "b.pak").write_bytes(b"33")
             port_setup.game_shaders(self.tmp, port)

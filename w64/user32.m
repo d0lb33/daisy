@@ -133,18 +133,21 @@ static int hid_to_mac(UIKeyboardHIDUsage u) {
     }
 }
 
-void w64_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down) {
-    w64win *w = input_window();
-    if (!w) return;
+/* YES: they are the program's. UIKit on a Mac cancels a key press that no view takes, so its host keeps those to itself. */
+BOOL w64_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down) {
+    w64win *w = input_window(); BOOL all = YES;
+    if (!w) return NO;
     for (UIPress *p in presses) {
-        UIKey *k = p.key; if (!k) continue;
-        int mc = hid_to_mac(k.keyCode); if (mc < 0) continue;
+        UIKey *k = p.key; if (!k) { all = NO; continue; }
+        if (k.modifierFlags & UIKeyModifierCommand && down) { all = NO; continue; }   /* the system's own, as Command+Q */
+        int mc = hid_to_mac(k.keyCode); if (mc < 0) { all = NO; continue; }
         if (down && k.characters.length) {
             unichar ch = [k.characters characterAtIndex:0];
             g_typed[mc & 127] = (ch >= 32 && ch < 0xf700 && ch != 127) ? (uint16_t)ch : 0;
         }
         keyev(w, mc, down ? 1 : 0, 0);
     }
+    return all;
 }
 /* A key of the on-screen keyboard or its toolbar (ios/TouchController.m). ch is the character typed with it, or 0 to let
    TranslateMessage find one; vk is 0 for a character no key has. */
@@ -164,11 +167,22 @@ static int daisy_lines(void) { return 720; }
 static uint64_t daisy_frames(void) { return 0; }
 #endif
 static _Atomic uint64_t g_hostsize;   /* the app's view in points, width << 32 | height; read from any thread */
+static _Atomic uint64_t g_kept;       /* the size of a program that did not take another one (w64_ios_keep_size), or 0 */
+#include "picture.h"
+#include <stdatomic.h>
 CGSize w64_ios_guest(void) {
+    uint64_t kept = g_kept; if (kept) return CGSizeMake(kept >> 32, (uint32_t)kept);
     uint64_t v = g_hostsize; double w = v >> 32, h = (uint32_t)v;
     if (!v) { CGSize s = UIScreen.mainScreen.bounds.size; w = MAX(s.width, s.height); h = MIN(s.width, s.height); }   /* before the view is laid out: landscape */
     double k = daisy_lines() / MAX(1, MIN(w, h)); return CGSizeMake(2 * lround(w * k / 2), 2 * lround(h * k / 2)); }
 static void ios_relayout(UIView *host) { for (UIView *v in host.subviews) [v setNeedsLayout]; }
+static PictureRect ios_picture(CGSize b) { uint64_t k = g_kept; return picture_fit(b.width, b.height, k >> 32, (uint32_t)k); }
+CGRect w64_ios_picture(CGRect b) { PictureRect r = ios_picture(b.size); return CGRectMake(b.origin.x + r.x, b.origin.y + r.y, r.w, r.h); }
+/* The program goes on drawing w by h whatever the view's size becomes. Its window has to stay that size too: told another
+   one it would not draw to, it placed its buttons by the one and drew them by the other (Farming Simulator 2019). */
+void w64_ios_keep_size(int w, int h) {
+    uint64_t none = 0; if (w < 1 || h < 1 || !atomic_compare_exchange_strong(&g_kept, &none, (uint64_t)(uint32_t)w << 32 | (uint32_t)h)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ ios_relayout(w64_ios_host_view()); }); }
 /* called by the app host whenever its view has a new size */
 void w64_ios_host_sized(UIView *host) {
     CGSize s = host.bounds.size; if (s.width < 1 || s.height < 1) return;
@@ -176,7 +190,7 @@ void w64_ios_host_sized(UIView *host) {
     static int once; if (!once++) [NSNotificationCenter.defaultCenter addObserverForName:@"DaisyResolutionChanged" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { ios_relayout(w64_ios_host_view()); }];
 }
 /* a dialog's place, from the program's pixels to points */
-CGRect w64_ios_rect(int x, int y, int w, int h) { CGSize g = w64_ios_guest(); uint64_t v = g_hostsize; double k = v && g.width > 0 ? (v >> 32) / g.width : 1; return CGRectMake(x * k, y * k, w * k, h * k); }
+CGRect w64_ios_rect(int x, int y, int w, int h) { CGSize g = w64_ios_guest(); uint64_t v = g_hostsize; PictureRect r = ios_picture(CGSizeMake(v >> 32, (uint32_t)v)); double k = v && g.width > 0 ? r.w / g.width : 1; return CGRectMake(r.x + x * k, r.y + y * k, w * k, h * k); }
 
 /* ---- what the program's cursor calls ask of a finger and of an iPad's mouse (w64/pointer_state.h) */
 #include "pointer_state.h"
@@ -198,9 +212,13 @@ static void pointer_turn(double dx, double dy) {
 static void pointer_button(w64win *w, int b, int down, int twice) {
     static const uint32_t m[] = {0x201, 0x204, 0x207}, raw[] = {1, 4, 0x10}, vk[] = {1, 2, 4};
     mouse(w, m[b] + (down ? twice ? 2 : 0 : 1), (int)vk[b], down, raw[b] << !down, 0); }
+int w64_ios_wants_lock(void) { return g_mode == PointerLocked && !daisy_covered(); }
+#if TARGET_OS_MACCATALYST
+#include "mac_pointer.h"
+static void pointer_apply(void) { mac_start(); mac_hold(); for (UIView *v in w64_ios_host_view().subviews) for (id<UIInteraction> i in v.interactions) if ([i isKindOfClass:UIPointerInteraction.class]) [(UIPointerInteraction *)i invalidate]; }
+#else
 /* iPadOS has given the pointer to this app: UIKit reports no movement then, and GCMouse does */
 static int pointer_locked(void) { return w64_ios_host_view().window.windowScene.pointerLockState.locked; }
-int w64_ios_wants_lock(void) { return g_mode == PointerLocked && !daisy_covered(); }
 static void mouse_found(GCMouse *found) {
     GCMouseInput *in = found.mouseInput; if (!in) return;
     in.mouseMovedHandler = ^(GCMouseInput *i, float dx, float dy) { if (pointer_locked()) pointer_turn(dx, -dy); };
@@ -218,6 +236,7 @@ static void pointer_apply(void) {   /* main thread */
         [NSNotificationCenter.defaultCenter addObserverForName:@"DaisyCovered" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { pointer_apply(); }]; }
     [host.window.rootViewController setNeedsUpdateOfPrefersPointerLocked];
     for (UIView *v in host.subviews) for (id<UIInteraction> i in v.interactions) if ([i isKindOfClass:UIPointerInteraction.class]) [(UIPointerInteraction *)i invalidate]; }
+#endif
 
 @interface W64View : UIView <UIPointerInteractionDelegate> { @public w64win *w; int rightDown; CGPoint lastPt; int hasLast; FingerMouse finger; UITouch *first; int ticking, mouseDown; }
 - (void)setupGestures;
@@ -236,15 +255,15 @@ static void pointer_apply(void) {   /* main thread */
 }
 - (CGPoint)mapPoint:(CGPoint)p {
     if (!w) return p;
-    CGSize b = self.bounds.size;
-    double gx = b.width > 0 ? p.x * (double)(w->rw > 0 ? w->rw : b.width) / b.width : p.x;
-    double gy = b.height > 0 ? p.y * (double)(w->rh > 0 ? w->rh : b.height) / b.height : p.y;
-    return CGPointMake(gx, gy);
+    CGSize b = self.bounds.size; double x = p.x, y = p.y;
+    if (g_kept && !w->owner) picture_point(ios_picture(b), w->rw, w->rh, &x, &y);
+    else { if (b.width > 0 && w->rw > 0) x = x * w->rw / b.width; if (b.height > 0 && w->rh > 0) y = y * w->rh / b.height; }
+    return CGPointMake(x, y);
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
     for (CALayer *sub in self.layer.sublayers) {
-        if ([sub isKindOfClass:[CAMetalLayer class]]) sub.frame = self.layer.bounds;
+        if ([sub isKindOfClass:[CAMetalLayer class]]) sub.frame = w && w->owner ? self.layer.bounds : w64_ios_picture(self.layer.bounds);
     }
     if (w && self.bounds.size.width > 0 && self.bounds.size.height > 0 && !w->owner) {
         CGSize g = w64_ios_guest(); int nw = (int)g.width, nh = (int)g.height;
@@ -299,6 +318,9 @@ static void pointer_apply(void) {   /* main thread */
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (!w) return;
     UITouch *m = [self mouseOf:touches];
+#if TARGET_OS_MACCATALYST
+    if (m && g_freed) { mac_free(NO); return; }     /* a click on the game gives the mouse back, and does nothing else */
+#endif
     if (m && !pointer_locked()) {
         [self put:[self mapPoint:[m locationInView:self]]]; mouseDown = 1;
         if ((event.buttonMask & UIEventButtonMaskSecondary) || [event touchesForView:self].count >= 2) { rightDown = 1; mouse(w, 0x204, 2, 1, 4, 0); }

@@ -10,7 +10,7 @@ HERE = Path(__file__).resolve().parents[2]
 class StartAgain(unittest.TestCase):
     def test_itself_only(self):
         text = (HERE / "w64/k32.c").read_text()
-        start = text.index("#if !TARGET_OS_IOS\n#include <mach-o/dyld.h>")
+        start = text.index("#if !TARGET_OS_IOS || TARGET_OS_MACCATALYST\n#include <mach-o/dyld.h>")
         body = text[start:text.index("K(CreateProcessW,", start)]
         with tempfile.TemporaryDirectory() as t:
             Path(t, "s.c").write_text("""#include <TargetConditionals.h>

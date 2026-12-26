@@ -10,6 +10,8 @@
 /* The program's screen is the app's view, measured in the lines the player chose (user32.m), not in points: a phone has
    too few points for a sharp picture. */
 CGSize w64_ios_guest(void);
+CGRect w64_ios_picture(CGRect bounds);
+void w64_ios_keep_size(int w, int h);
 static inline CGSize w64_screen(void) { return w64_ios_guest(); }
 #else
 #include <dispatch/dispatch.h>

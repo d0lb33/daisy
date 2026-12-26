@@ -38,6 +38,18 @@ int main(void) { int32_t p[2]; GetCursorPos(p); uint32_t m = GetMessagePos();
 """)
             self.assertEqual(r.stdout, "500,300 500,300")
 
+    def test_a_picture_that_keeps_its_size(self):
+        """In a window of another shape the pointer is where the picture shows it (w64/picture.h)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = build(tmp, f'#include <stdio.h>\n#include "{SOURCE}/w64/picture.h"\n' + """
+static void at(double bw, double bh, double x, double y) { PictureRect r = picture_fit(bw, bh, 960, 720); picture_point(r, 960, 720, &x, &y);
+    printf("%.0f,%.0f %.0fx%.0f %.1f,%.1f; ", r.x, r.y, r.w, r.h, x, y); }
+int main(void) { at(1024, 768, 512, 384); at(1376, 960, 688, 480); at(1376, 960, 48, 0); at(1376, 960, 1375, 959); at(800, 1000, 400, 200); at(1000, 748, 500, 374);
+    PictureRect r = picture_fit(1376, 960, 0, 0); printf("%.0fx%.0f", r.w, r.h); }
+""")
+            self.assertEqual(r.stdout, "0,0 1024x768 480.0,360.0; 48,0 1280x960 480.0,360.0; 48,0 1280x960 0.0,0.0; 48,0 1280x960 959.0,719.0; "
+                                       "0,200 800x600 480.0,0.0; 0,0 1000x748 480.0,360.0; 1376x960")
+
     def test_typed_characters_come_once(self):
         """The keyboard posts a key's character itself, so TranslateMessage adds none; Return and Ctrl+C still get theirs."""
         user = (SOURCE / "w64/user32.m").read_text()

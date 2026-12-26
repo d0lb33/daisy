@@ -115,7 +115,7 @@ IOS_FRAMEWORKS = [
 # it by reservations. The simulator is a Mac process, in which 1 TB is free.
 DEVICE_TOP64 = 0x717f000000
 DEVICE_FLOOR64 = 0x7040000000
-SIMULATOR_BASE64 = 0x10000000000
+MAC_BASE64 = 0x10000000000         # the simulator and Mac Catalyst
 # What a Mac Catalyst app may do: the Mac's sandbox, the files the player picks, and a network connection a game opens.
 CATALYST_ENTITLEMENTS = {
     "com.apple.security.app-sandbox": True,
@@ -128,6 +128,10 @@ CATALYST_ENTITLEMENTS = {
 def xcrun_sdk(target):
     """Mac Catalyst is the iOS side of the Mac's SDK."""
     return "macosx" if target == "maccatalyst" else target
+
+
+def triple(target, min_ios):
+    return f"arm64-apple-ios{min_ios}" + {"iphonesimulator": "-simulator", "maccatalyst": "-macabi"}.get(target, "")
 
 
 def xcode_env(sdk_name="iphoneos"):
@@ -216,8 +220,7 @@ os.environ.setdefault("DAISY_A64_ORDER", "light")
 
 def _ios_cc(sdk, min_ios):
     name, path = sdk
-    triple = f"arm64-apple-ios{min_ios}" + {"iphonesimulator": "-simulator", "maccatalyst": "-macabi"}.get(name, "")
-    return ["xcrun", "--sdk", xcrun_sdk(name), "clang", "-target", triple, "-isysroot", path]
+    return ["xcrun", "--sdk", xcrun_sdk(name), "clang", "-target", triple(name, min_ios), "-isysroot", path]
 
 
 def _lift32(job):
@@ -792,7 +795,7 @@ def _compile_obj64(job):
     if dev_dir:
         env["DEVELOPER_DIR"] = dev_dir
     cmd = [
-        "xcrun", "--sdk", sdk_name, "clang",
+        "xcrun", "--sdk", xcrun_sdk(sdk_name), "clang",
         "-target", target_triple, "-isysroot", sdk_path,
         "-w", *GUEST_CPU,
     ] + extra_flags
@@ -828,8 +831,8 @@ def bases64(sizes, sdk, base=None):
     """One base address for each module, in order."""
     room = [(n + 0x2ffffff) & ~0xffffff for n in sizes]
     if base is None:
-        base = SIMULATOR_BASE64 if sdk == "iphonesimulator" else (DEVICE_TOP64 - sum(room)) & ~0xffffff
-        if sdk != "iphonesimulator" and base < DEVICE_FLOOR64:
+        base = MAC_BASE64 if sdk != "iphoneos" else (DEVICE_TOP64 - sum(room)) & ~0xffffff
+        if sdk == "iphoneos" and base < DEVICE_FLOOR64:
             raise SystemExit(f"The modules need {sum(room):#x} bytes of addresses, more than an iOS app has free")
     return [base + sum(room[:i]) for i in range(len(room))]
 
@@ -1110,7 +1113,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
     for sdk_name in sdk_modes:
         lifted_cs, asm_files, lift_dir = lifted[places[sdk_name]]
         s_env, s_path = xcode_env(sdk_name)
-        triple = f"arm64-apple-ios{args.min_ios}" + ("-simulator" if sdk_name == "iphonesimulator" else "")
+        target_triple, tool = triple(sdk_name, args.min_ios), ["xcrun", "--sdk", xcrun_sdk(sdk_name)]
         obj_dir = os.path.join(outdir, f"obj64_{sdk_name}")
         os.makedirs(obj_dir, exist_ok=True)
         c_inc = ["-I", HERE, "-I", w64_dir, "-I", os.path.join(HERE, "runtime", "arm64")]
@@ -1119,15 +1122,15 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         lifted_objs = []
         for idx, c in enumerate([mark_a] + lifted_cs + [mark_z]):
             obj = os.path.join(obj_dir, f"lift_{idx:05d}.o")
-            compile_jobs.append((c, obj, sdk_name, s_path, triple, dev_dir, ["-O2", "-fno-strict-aliasing"] + c_inc))
+            compile_jobs.append((c, obj, sdk_name, s_path, target_triple, dev_dir, ["-O2", "-fno-strict-aliasing"] + c_inc))
             lifted_objs.append(obj)
         extra_objs = []
         for s in asm_files:
             obj = os.path.join(obj_dir, os.path.basename(s) + ".o")
-            compile_jobs.append((s, obj, sdk_name, s_path, triple, dev_dir, [f"-Wa,-I{lift_dir}"]))
+            compile_jobs.append((s, obj, sdk_name, s_path, target_triple, dev_dir, [f"-Wa,-I{lift_dir}"]))
             extra_objs.append(obj)
         mods_o = os.path.join(obj_dir, "mods.o")
-        compile_jobs.append((mods_c, mods_o, sdk_name, s_path, triple, dev_dir, ["-O1"] + c_inc))
+        compile_jobs.append((mods_c, mods_o, sdk_name, s_path, target_triple, dev_dir, ["-O1"] + c_inc))
         extra_objs.append(mods_o)
 
         cworkers = build_jobs(len(compile_jobs))
@@ -1140,7 +1143,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         # Combine mark_a + lifted_objs + mark_z with `ld -r` so a64lift_begin..a64lift_end stay contiguous.
         lifted_combined = os.path.join(obj_dir, "lifted_all.o")
         subprocess.run(
-            ["xcrun", "--sdk", sdk_name, "clang", "-target", triple, "-isysroot", s_path,
+            [*tool, "clang", "-target", target_triple, "-isysroot", s_path,
              "-r", "-nostdlib", "-o", lifted_combined] + lifted_objs,
             check=True, env=s_env,
         )
@@ -1149,7 +1152,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         if os.path.exists(guest_lib):
             os.remove(guest_lib)
         subprocess.run(
-            ["xcrun", "--sdk", sdk_name, "libtool", "-static", "-o", guest_lib, lifted_combined] + extra_objs,
+            [*tool, "libtool", "-static", "-o", guest_lib, lifted_combined] + extra_objs,
             check=True, env=s_env,
         )
         sdk_guest_libs[sdk_name] = guest_lib
@@ -1351,15 +1354,17 @@ def d3d11_resources(folder, sdk):
     if lib.is_file():
         with lib.open("rb") as f:
             head = f.read(12)
-        want = {"iphoneos": 0x82, "iphonesimulator": 0x87}[sdk]
+        want = {"iphoneos": 0x82, "iphonesimulator": 0x87, "maccatalyst": 0x86}[sdk]
         if head[:4] != b"MTLB" or head[11] != want:
             raise SystemExit(f"{lib} was not built for {sdk} (tools/build_dx11lib.py --sdk {sdk})")
         out += [(str(lib), False), (str(names), False)]
     if stages.is_dir():
-        simulator = sdk == "iphonesimulator"
+        kinds = {"iphonesimulator": b"-simulator", "maccatalyst": b"-macabi"}
+        if sdk == "maccatalyst":        # Catalyst loads iOS libraries, which is what the converter makes for it
+            kinds.pop(sdk)
         for f in sorted(stages.glob("*.metallib")):
             b = f.read_bytes()
-            if b"air64-apple-ios" not in b or (b"-simulator" in b) != simulator:
+            if b"air64-apple-ios" not in b or any((mark in b) != (kind == sdk) for kind, mark in kinds.items()):
                 raise SystemExit(f"{f} was not built for {sdk} (tools/convert_learned_stages.py --sdk {sdk})")
         out.append((str(stages), True))
     if not out:
@@ -1475,7 +1480,7 @@ def main():
     p.add_argument("--device-family", choices=["ipad", "universal"], default="ipad")
     p.add_argument("--sdk", choices=["iphoneos", "iphonesimulator", "maccatalyst", "both"], default="iphoneos",
                    help="Target SDK. PE32 both creates separate iphoneos/ and iphonesimulator/ projects. "
-                        "maccatalyst makes the same app for a Mac (PE32)")
+                        "maccatalyst makes the same app for a Mac")
     p.add_argument("--display-name", help="Home screen label, independent of the target name")
     p.add_argument("--app-version", default="1.0", help="User-facing app version, e.g. 1.2.3")
     p.add_argument("--build-number", type=int, default=1, help="Positive CFBundleVersion for matching crash reports")
@@ -1537,8 +1542,6 @@ def main():
             p.error("--d3d8to9 requires a PE32 executable and --auto")
         daisy_build.stage_d3d8to9(gamedir, args.d3d8to9)
     if is_pe64(exe_path):
-        if args.sdk == "maccatalyst":
-            p.error("--sdk maccatalyst supports PE32 only. Use tools/daisy64.py for a 64-bit program on a Mac")
         if args.touch_input != "xinput" or args.touch_menu_escape:
             p.error("DirectInput and keyboard touch modes require a PE32 executable")
         if args.tap_pointer:

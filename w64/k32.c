@@ -1061,7 +1061,7 @@ K(PeekNamedPipe, int, void *h, void *b, uint32_t n, uint32_t *r, uint32_t *a, ui
     if (a) *a = (uint32_t)av; return 1; }
 /* A program that starts itself again, as games do after a change of display settings: the Mac app is started again with the
    same options. 0 for any other program, and on iOS, where an app cannot start one. */
-#if !TARGET_OS_IOS
+#if !TARGET_OS_IOS || TARGET_OS_MACCATALYST
 #include <mach-o/dyld.h>
 #include <spawn.h>
 extern char **environ;
@@ -1075,6 +1075,10 @@ int w64_start_again(const char *app, const char *cmd, void *pi) {
     const char *b = w; for (const char *p = w; *p; p++) if (*p == '\\' || *p == '/') b = p + 1;
     if (!w64_main || strcasecmp(b, w64_main->name) || _NSGetExecutablePath(me, &size)) return 0;
     args[n++] = me; while (s && n < 63 && (s = cmd_word(s, w, sizeof w))) args[n++] = strdup(w); args[n] = 0;
+#if TARGET_OS_MACCATALYST       /* the options go as the app host takes them (ios/AppHost64.m), and the launcher plays at once */
+    char all[4096] = ""; for (int i = 1; i < n; i++) { if (i > 1) strlcat(all, ",", sizeof all); strlcat(all, args[i], sizeof all); }
+    setenv("W64_ARGS", all, 1); setenv("DAISY_START_AGAIN", "1", 1);
+#endif
     pid_t pid = 0; int e = posix_spawn(&pid, me, 0, 0, args, environ); for (int i = 1; i < n; i++) free(args[i]);
     fprintf(stderr, "w64: the program starts itself again: %s\n", e ? strerror(e) : "done"); if (e) return 0;
     if (pi) { void *w64_native_fn(const char *, const char *); WINAPI64 void *(*ev)(void *, int, int, const char *) = w64_native_fn("KERNEL32.dll", "CreateEventA");

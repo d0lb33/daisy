@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rewrite Direct3D 11 shaders as Metal: one shaders.metallib and shaders.json, names = <kind>_<hash of the bytecode>.
 
-  build_dx11lib.py <folder of .dxbc> <output folder> [--sdk macosx|iphoneos|iphonesimulator] [--min-ios 18.0]"""
+  build_dx11lib.py <folder of .dxbc> <output folder> [--sdk macosx|iphoneos|iphonesimulator|maccatalyst] [--min-ios 18.0]"""
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
 import argparse
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -43,12 +43,13 @@ def maths(name):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('src'); p.add_argument('out')
-    p.add_argument('--sdk', choices=['macosx', 'iphoneos', 'iphonesimulator'], default='macosx')
+    p.add_argument('--sdk', choices=['macosx', 'iphoneos', 'iphonesimulator', 'maccatalyst'], default='macosx')
     p.add_argument('--min-ios', default='18.0')
     p.add_argument('--jobs', type=int, default=4)
     a = p.parse_args()
     target = 'air64-apple-macos14.0' if a.sdk == 'macosx' else \
-        f'air64-apple-ios{a.min_ios}' + ('-simulator' if a.sdk == 'iphonesimulator' else '')
+        f'air64-apple-ios{a.min_ios}' + {'iphonesimulator': '-simulator', 'maccatalyst': '-macabi'}.get(a.sdk, '')
+    tools = 'macosx' if a.sdk == 'maccatalyst' else a.sdk     # Catalyst is the iOS side of the Mac's SDK
     os.makedirs(a.out, exist_ok=True)
     B, bad, jobs, gss = {}, [], [], []
     with tempfile.TemporaryDirectory() as tmp:
@@ -73,8 +74,8 @@ def main():
                 except dxbc.Bad as e: bad.append((n, str(e)))
 
         # One process start per compile is most of the cost: find the compiler once, then hand it several files.
-        metal = subprocess.run(['xcrun', '-sdk', a.sdk, '--find', 'metal'], capture_output=True, text=True, check=True).stdout.strip()
-        sdk = subprocess.run(['xcrun', '-sdk', a.sdk, '--show-sdk-path'], capture_output=True, text=True, check=True).stdout.strip()
+        metal = subprocess.run(['xcrun', '-sdk', tools, '--find', 'metal'], capture_output=True, text=True, check=True).stdout.strip()
+        sdk = subprocess.run(['xcrun', '-sdk', tools, '--show-sdk-path'], capture_output=True, text=True, check=True).stdout.strip()
         def compile_(names):
             return subprocess.run([metal, '-target', target, '-isysroot', sdk, *maths(names[0]), '-w', '-c'] + [n + '.metal' for n in names],
                                   cwd=tmp, capture_output=True, text=True)
@@ -96,9 +97,9 @@ def main():
         airs = [f'{n}.air' for n in jobs if n in B]
         if not airs: sys.exit(f'None of {len(files)} shaders could be built: {bad[:3]}')
         # thousands of shaders overflow one command line: gather them in an archive 500 at a time, then link the archive
-        for i in range(0, len(airs), 500): subprocess.run(['xcrun', '-sdk', a.sdk, 'metal-ar', 'q', 'all.metalar'] + airs[i:i + 500], check=True, cwd=tmp)
+        for i in range(0, len(airs), 500): subprocess.run(['xcrun', '-sdk', tools, 'metal-ar', 'q', 'all.metalar'] + airs[i:i + 500], check=True, cwd=tmp)
         out = os.path.abspath(a.out)
-        subprocess.run(['xcrun', '-sdk', a.sdk, 'metallib', '-o', f'{out}/shaders.metallib', 'all.metalar'], check=True, cwd=tmp)
+        subprocess.run(['xcrun', '-sdk', tools, 'metallib', '-o', f'{out}/shaders.metallib', 'all.metalar'], check=True, cwd=tmp)
         with open(f'{out}/shaders.json', 'w') as f: json.dump(B, f, separators=(',', ':'))
     print(f'{len(B)} shaders built, {len(bad)} not:', bad[:10])
 
