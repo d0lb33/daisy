@@ -590,6 +590,34 @@ class ProgressTest(Case):
     def read(self):
         return json.loads((self.dest / "progress.json").read_text())
 
+    def test_follows_a_64_bit_build(self):
+        """Its builder names every stage in other words, and keeps its objects in another folder."""
+        said, out = [], self.tmp / "out"
+        (out / "obj64_iphoneos").mkdir(parents=True)
+        with mock.patch.object(port_setup, "say", lambda *a: said.append(a)):
+            p = port_setup.Progress(out, 2, "blocks")
+            self.addCleanup(p.stop.set)
+            for text in ("Detected 64-bit Windows executable (PE32+ / w64).", "64-bit modules: engine.dll game.exe other.dll",
+                         "engine.dll: base 0x7178000000, lifted 248421 insns in 57782 blocks, 221 unlifted",
+                         "Game.exe: base 0x717b000000, lifted 2039342 insns in 445817 blocks", "Generated iOS Arm64 thunks for 51 w64 runtime files."):
+                p.line(text)
+            self.assertEqual([words for _, _, words in said], ["Translating the game", "Translated engine.dll", "Translated Game.exe"])
+            self.assertAlmostEqual(said[-1][1], 0.02 + 0.28 * 2 / 3)
+            for n in range(3):
+                (out / "obj64_iphoneos" / f"lift_{n}.o").touch()
+            os.utime(out / "obj64_iphoneos" / "lift_2.o", (1, 1))          # of an earlier build
+            p.line("Compiling 4 parts of the 64-bit guest code (iphoneos)...")
+            for _ in range(100):
+                if said[-1][0] == "compile":
+                    break
+                time.sleep(0.1)
+            self.assertEqual(said[-1], ("compile", 0.55, "Compiled 2 of 4 parts"))
+            p.line("Archived 64-bit guest code (iphoneos): /x/libGame.a")
+            self.assertTrue(p.stop.is_set())
+            self.assertEqual(said[-1][2], "Compressing the game files")
+            p.line("Generated 64-bit Xcode project: /x/Game.xcodeproj")
+            self.assertEqual(said[-1][2], "Building the app")
+
     def test_finishes(self):
         p = self.start()
         out = p.communicate(timeout=60)[0]

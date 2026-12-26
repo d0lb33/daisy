@@ -1131,6 +1131,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         extra_objs.append(mods_o)
 
         cworkers = build_jobs(len(compile_jobs))
+        print(f"Compiling {len(compile_jobs)} parts of the 64-bit guest code ({sdk_name})...", flush=True)
         with ProcessPoolExecutor(max_workers=cworkers) as ex:
             for src, rc, se in ex.map(_compile_obj64, compile_jobs):
                 if rc:

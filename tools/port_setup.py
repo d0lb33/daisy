@@ -13,7 +13,6 @@ and a terminal. Lines that start with "@P " (stage, fraction, words) and "@DONE 
 import argparse
 import fcntl
 import getpass
-import glob
 import hashlib
 import io
 import json
@@ -651,19 +650,22 @@ class Progress:
         self.stop = threading.Event()
 
     def line(self, text):
-        if re.match(r"\S.*: (32-bit|64-bit|up to date)", text):
+        if m := re.match(r"64-bit modules: (.+)", text):
+            self.modules = len(m[1].split())
+            say("translate", 0.02, "Translating the game")
+        elif re.match(r"\S.*: (32-bit|64-bit|up to date|base 0x[0-9a-f]+, lifted )", text):
             self.lifted += 1
             name = text.rsplit("/", 1)[-1].split(":")[0]
             say("translate", 0.02 + 0.28 * min(1, self.lifted / self.modules), f"Translated {name}")
-        elif m := re.match(r"Compiling (\d+) lifted C files", text):
+        elif m := re.match(r"Compiling (\d+) (?:lifted C files|parts of the 64-bit guest code)", text):
             self.total = int(m[1])
             threading.Thread(target=self.count, daemon=True).start()
-        elif text.startswith("Archived guest code"):
+        elif re.match("Archived (64-bit )?guest code", text):
             self.stop.set()
             say("app", 0.82, {"blocks": "Compressing the game files", "plain": "Writing the game zip"}.get(self.zipping, "Building the app"))
         elif m := re.match(r"(\d+)/(\d+) processed", text):
             say("app", 0.82 + 0.06 * int(m[1]) / int(m[2]), f"Prepared {m[1]} of {m[2]} shaders")
-        elif text.startswith("Generated Xcode project"):
+        elif re.match("Generated (64-bit )?Xcode project", text):
             self.stop.set()
             say("app", 0.88, "Building the app")
         elif text.startswith("Built "):
@@ -672,7 +674,7 @@ class Progress:
     def count(self):
         while not self.stop.wait(2):
             done = 0
-            for path in glob.glob(str(self.out / "m_*.a64" / "*.ios.o")) + glob.glob(str(self.out / "launcher" / "m_*.a64" / "*.ios.o")):
+            for path in [p for at in ("m_*.a64/*.ios.o", "launcher/m_*.a64/*.ios.o", "obj64_*/*.o") for p in self.out.glob(at)]:
                 try:
                     done += os.stat(path).st_mtime >= self.began
                 except OSError:
