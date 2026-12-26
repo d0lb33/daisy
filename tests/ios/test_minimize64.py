@@ -40,6 +40,37 @@ int main(void) { @autoreleasepool {
             r = subprocess.run([f"{t}/m"], capture_output=True, text=True, timeout=30)
             self.assertIn("passed", r.stdout, r.stderr)
 
+    def test_a_new_size_does_not_restore_it(self):
+        """SDL gives its window another size as it is minimized. WM_SIZE must go on saying minimized, or the real return is missed."""
+        text = (HERE / "w64/win.h").read_text()
+        iconic = re.search(r"^static int iconic\(w64win \*w\) \{ return !w->parent.*$", text, re.M).group(0)
+        client = re.search(r"^U\(GetClientRect,.*$", text, re.M).group(0)
+        changed = re.findall(r"^    case 0x47: \{ int32_t f = I32.*$", text, re.M)[1]
+        with tempfile.TemporaryDirectory() as t:
+            Path(t, "s.m").write_text("""#import <Foundation/Foundation.h>
+@interface Win : NSObject @property BOOL miniaturized; @end @implementation Win @end
+typedef struct w64win { struct w64win *parent; Win *win; int rx, ry, rw, rh, lcw, lch, lcset; } w64win; typedef struct { int w, h; } fwin; static int g_desk;
+#define U(n, r, ...) static r n(__VA_ARGS__)
+#define I32(p, o) (*(int32_t *)((char *)(p) + (o)))
+static fwin *FWL(void *h) { return 0; } static w64win *W(void *h) { return h; } static NSSize w64_screen(void) { return NSMakeSize(1800, 1169); }
+static void csize(w64win *w, int *cw, int *ch) { *cw = w->rw; *ch = w->rh; }
+static uint64_t kind; static int64_t size; static void wsend(w64win *w, uint32_t m, uint64_t a, int64_t b) { if (m == 5) kind = a, size = b; }
+""" + iconic + "\n" + client + """
+static int64_t def(w64win *w, uint32_t m, int64_t lp) { switch (m) {
+""" + changed + """
+    } return 0; }
+int main(void) {
+    w64win w = {.win = [Win new], .rw = 1280, .rh = 720}; char pos[40] = {0}; int32_t r[4];
+    w.win.miniaturized = YES; def(&w, 0x47, (int64_t)pos); GetClientRect(&w, r);
+    if (kind != 1 || size || r[2] || r[3]) { printf("minimized: WM_SIZE %llu, client %dx%d\\n", kind, r[2], r[3]); return 1; }
+    w.win.miniaturized = NO; def(&w, 0x47, (int64_t)pos); GetClientRect(&w, r);
+    if (kind || size != (720ll << 16 | 1280) || r[2] != 1280 || r[3] != 720) { printf("back: WM_SIZE %llu, client %dx%d\\n", kind, r[2], r[3]); return 1; }
+    puts("passed"); return 0; }
+""")
+            subprocess.run(["clang", "-w", "-framework", "Foundation", f"{t}/s.m", "-o", f"{t}/s"], check=True)
+            r = subprocess.run([f"{t}/s"], capture_output=True, text=True, timeout=30)
+            self.assertIn("passed", r.stdout, r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
