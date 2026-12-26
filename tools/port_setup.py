@@ -3,8 +3,8 @@
 
   port_setup.py scan <game folder> [--exe <program>] [--launcher <program>]    one JSON object: programs, files to translate, Steam, advice
   port_setup.py save <port folder> < settings.json      port.json, modules.args and options.args
-  port_setup.py build <port folder> --for mac|iphone|library    runs build_ios.py with those files. library: a .transplant file
-        for the Transplant app of many games (tools/build_library.py)
+  port_setup.py build <port folder> --for mac|iphone|library    runs the builder with those files (daisy64.py for a 64-bit Mac, build_ios.py
+        otherwise). library: a .transplant file for the Transplant app of many games (tools/build_library.py)
   port_setup.py add <port folder> <file>                take a Microsoft library the game lacks out of its installer
   port_setup.py why <port folder>                       what the Mac app's last run says about how the game ended
   port_setup.py export <port folder> <new.zip>          settings, logs and a summary, to send to someone who can help
@@ -14,7 +14,6 @@ and a terminal. Lines that start with "@P " (stage, fraction, words) and "@DONE 
 import argparse
 import fcntl
 import getpass
-import glob
 import hashlib
 import io
 import json
@@ -40,6 +39,7 @@ import build as daisy_build  # noqa: E402
 import build_ios  # noqa: E402
 import movies  # noqa: E402
 import ms_runtime  # noqa: E402
+import steamstub  # noqa: E402
 
 PORT = "port.json"
 GIVEN = "added"       # in a port folder: libraries the person added. "runtime" has those from the game's own installers
@@ -250,6 +250,21 @@ def files32(folder, exe, listed, near=None):
     return groups, steam, "d3d8.dll" in asked
 
 
+def steamstub_status(folder, exe):
+    modules = steamstub.inspect_folder(folder, exe)
+    if not modules:
+        return [], False, 0, ""
+    for path, info in modules:
+        if not info.get("supported"):
+            return modules, False, 0, f"{path.name}: {info.get('reason', 'unsupported')}"
+    app_ids = sorted({info.get("app_id") for _, info in modules})
+    if not app_ids or not app_ids[0]:
+        return modules, False, 0, "SteamStub header has no AppID"
+    if len(app_ids) > 1:
+        return modules, False, 0, "SteamStub modules use different AppIDs: " + ", ".join(map(str, app_ids))
+    return modules, True, app_ids[0], ""
+
+
 def scan(folder, exe=None, launcher="", dest=None):
     folder = game_folder(folder)
     rows = programs(folder)
@@ -265,6 +280,7 @@ def scan(folder, exe=None, launcher="", dest=None):
         if launcher == exe:
             raise Problem("The launcher and the game cannot be the same program")
     bits = 64 if build_ios.is_pe64(str(path)) else 32
+    stubs, stub_supported, stub_app_id, stub_problem = steamstub_status(folder, exe) if bits == 64 else ([], False, 0, "")
     known = preset(exe)
     tested = preset_values(known[1]) if known else None
     source = bits == 32 and (path.parent / "bin" / "engine.dll").is_file()
@@ -294,19 +310,36 @@ def scan(folder, exe=None, launcher="", dest=None):
         if row["launcher"] and row["exe"] != exe and (row["problem"] or bits == 64):
             why = f"is {row['problem']}" if row["problem"] else "cannot run here. A launcher works with 32-bit games only so far"
             notes.append(f"{row['exe']} looks like a launcher, but {why}. The game starts without it")
+    handled_stub = bool(stubs and stub_supported)
+    if handled_stub:
+        names = ", ".join(path.name for path, _ in stubs)
+        versions = "/".join(sorted({info["version"] for _, info in stubs}))
+        verb = "is" if len(stubs) == 1 else "are"
+        notes.append(f"{names} {verb} protected with SteamStub v{versions} x64. "
+                     "Transplant will verify Steam ownership and unpack working copies when building.")
+    elif stubs:
+        notes.append(f"{stubs[0][0].name} is protected with SteamStub: {stub_problem}")
     rc, stop, err = intake("--packer-stop", folder, exe)
     if rc:
         stop = "The check for packed or protected programs failed" + (f": {err.splitlines()[-1]}" if err else "")
+    elif handled_stub and stop and "SteamStub" in stop and any(path.name.lower() in stop.lower() for path, _ in stubs):
+        stop = ""
     app_id = build_ios.detect_steam_appid(str(folder))
     if tested and tested.steam_appid.isdigit() and int(tested.steam_appid):
         app_id = int(tested.steam_appid)
+    if handled_stub and stub_app_id:
+        app_id = stub_app_id
     needs = missing = absent = []
     extra = launcher_files(folder, launcher, {f["path"] for g in groups for f in g["files"]} | {f["path"] for f in steam}) if launcher and bits == 32 else []
     if bits == 32:
         with tempfile.TemporaryDirectory() as tmp:       # a scan writes nothing. The build takes them out again to keep them
             needs, missing, absent = lacking(folder, exe, [f["name"] for g in groups for f in g["files"]] + [f["name"] for f in steam if f["name"].lower() == STEAM_API],
                                              launcher, [f["name"] for f in extra], Path(dest) if dest else None, Path(tmp))
-    choice = "account" if tested and (tested.provision_steam or int(tested.steam_appid or 0)) else "none"
+    choice = "account" if handled_stub or (tested and (tested.provision_steam or int(tested.steam_appid or 0))) else "none"
+    choices = steam_choices(bits, steam)
+    if handled_stub:
+        choices["none"] = ("This game is protected with SteamStub. Choose My Steam account so Steam can verify "
+                           "ownership and Transplant can unpack a working copy.")
     args = tested.args.split(",") if tested and tested.args else SOURCE_ARGS if source and not tested else []
     return {
         "folder": str(folder), "title": name, "bits": bits, "engine": "Source engine" if source else "",
@@ -315,7 +348,7 @@ def scan(folder, exe=None, launcher="", dest=None):
         "launcher": launcher, "launcher_files": extra,
         "runtime": {"needs": [{k: v for k, v in n.items() if k != "path"} for n in needs],
                     "missing": [{"product": "", "source": "", **n} for n in missing], "absent": [n["name"] for n in absent if n["name"] != "d3d8.dll"]},
-        "steam": {"files": steam, "app_id": app_id or 0, "choices": steam_choices(bits, steam)},
+        "steam": {"files": steam, "app_id": app_id or 0, "choices": choices},
         "suggested": {
             "steam": choice, "launch": shlex.join(args),
             "touch": (tested.touch_input if tested else "") or "xinput",
@@ -637,19 +670,22 @@ class Progress:
         self.stop = threading.Event()
 
     def line(self, text):
-        if re.match(r"\S.*: (32-bit|64-bit|up to date)", text):
+        if m := re.match(r"64-bit modules: (.+)", text):
+            self.modules = len(m[1].split())
+            say("translate", 0.02, "Translating the game")
+        elif re.match(r"\S.*: (32-bit|64-bit|up to date|base 0x[0-9a-f]+, lifted )", text):
             self.lifted += 1
             name = text.rsplit("/", 1)[-1].split(":")[0]
             say("translate", 0.02 + 0.28 * min(1, self.lifted / self.modules), f"Translated {name}")
-        elif m := re.match(r"Compiling (\d+) lifted C files", text):
+        elif m := re.match(r"Compiling (\d+) (?:lifted C files|parts of the 64-bit guest code)", text):
             self.total = int(m[1])
             threading.Thread(target=self.count, daemon=True).start()
-        elif text.startswith("Archived guest code"):
+        elif re.match("Archived (64-bit )?guest code", text):
             self.stop.set()
             say("app", 0.82, {"blocks": "Compressing the game files", "plain": "Writing the game zip"}.get(self.zipping, "Building the app"))
         elif m := re.match(r"(\d+)/(\d+) processed", text):
             say("app", 0.82 + 0.06 * int(m[1]) / int(m[2]), f"Prepared {m[1]} of {m[2]} shaders")
-        elif text.startswith("Generated Xcode project"):
+        elif re.match("Generated (64-bit )?Xcode project", text):
             self.stop.set()
             say("app", 0.88, "Building the app")
         elif text.startswith("Built "):
@@ -658,7 +694,7 @@ class Progress:
     def count(self):
         while not self.stop.wait(2):
             done = 0
-            for path in glob.glob(str(self.out / "m_*.a64" / "*.ios.o")) + glob.glob(str(self.out / "launcher" / "m_*.a64" / "*.ios.o")):
+            for path in [p for at in ("m_*.a64/*.ios.o", "launcher/m_*.a64/*.ios.o", "obj64_*/*.o") for p in self.out.glob(at)]:
                 try:
                     done += os.stat(path).st_mtime >= self.began
                 except OSError:
@@ -679,7 +715,7 @@ def explain(lines):
     for text in reversed(lines):
         for pattern, words in ERRORS:
             if m := re.search(pattern, text):
-                return words.format(m[1].strip())
+                return words.format(*(g.strip() for g in m.groups()))
     for text in reversed(lines):
         if text.strip() and not text.startswith((" ", "Traceback", "@P")):
             return text.strip()[:400]
@@ -697,10 +733,15 @@ def build(dest, target):
         Status.now = None
 
 
-def game_shaders(dest, port, started=lambda p: None):
+def library_place(dest, target):
+    """The Direct3D 11 library of a game's files, one for each system."""
+    return dest / ("shaders11-mac" if target == "mac" else "shaders11")
+
+
+def game_shaders(dest, port, started=lambda p: None, target="iphone"):
     """The Direct3D 9 or 11 shaders in the game's own files go in the build, so nobody has to play first. Searched once,
     and again when the game folder or the search changes. started: is given each program, so it can be stopped."""
-    tools, note = HERE / "tools", dest / "shaders.json"
+    tools, note = HERE / "tools", dest / ("shaders-mac.json" if target == "mac" and port["bits"] == 64 else "shaders.json")
     used = [tools / "find_d3d9_shaders.py"]
     if port["bits"] == 64:
         if own_library(dest):
@@ -724,7 +765,7 @@ def game_shaders(dest, port, started=lambda p: None):
         return p.wait() == 0
     say("start", 0.01, "Looking for shaders in the game's files")
     try:
-        ok = library_11(dest, port, tools, run) if port["bits"] == 64 else run(used[0], port["folder"], dest / "shaders")
+        ok = library_11(dest, port, tools, run, target) if port["bits"] == 64 else run(used[0], port["folder"], dest / "shaders")
     finally:
         started(None)
     if ok:
@@ -741,9 +782,9 @@ def own_library(dest):
         return False
 
 
-def library_11(dest, port, tools, run):
-    """shaders11/ has shaders.metallib and shaders.json for an iPhone, or is not there when nothing was found."""
-    out, part = dest / "shaders11", dest / "shaders11.part"
+def library_11(dest, port, tools, run, target="iphone"):
+    """library_place has shaders.metallib and shaders.json, or is not there when nothing was found."""
+    out, part = library_place(dest, target), dest / "shaders11.part"
     shutil.rmtree(part, ignore_errors=True)
     try:
         if not run(tools / "find_d3d11_shaders.py", port["folder"], part / "dxbc"):
@@ -752,7 +793,7 @@ def library_11(dest, port, tools, run):
         if count:
             say("start", 0.015, f"Preparing {count} shaders")
             jobs = max(1, min(8, (os.cpu_count() or 2) - 2))
-            if not run(tools / "build_dx11lib.py", part / "dxbc", part, "--sdk", "iphoneos", "--jobs", jobs):
+            if not run(tools / "build_dx11lib.py", part / "dxbc", part, "--sdk", "maccatalyst" if target == "mac" else "iphoneos", "--jobs", jobs):
                 return False
             shutil.rmtree(part / "dxbc")
         shutil.rmtree(out, ignore_errors=True)
@@ -782,23 +823,105 @@ def kept_shaders(dest, port):
     return len(list(kept.glob("*.recipe")))
 
 
+def build_cache(dest):
+    """Where a game's builds keep its compiled parts (tools/buildcache.py): one folder for the Mac and for iOS."""
+    old = dest.parent / "mac64-build-cache"
+    return str(old if old.is_dir() else dest.parent / "build-cache")
+
+
+def build_port_mac64(dest, port, folder, started):
+    """Build a 64-bit game as a desktop Mac app with tools/daisy64.py, with the game's own windows and Steam library. It
+    makes its shaders as it runs. `build --for mac` makes the Mac Catalyst app, which has them. The same progress.json and log that the
+    Transplant app follows are written here, so a build started from a terminal appears in its window."""
+    name = app_name(port["title"])
+    out = dest / "mac"
+    exe = Path(folder) / port["exe"]
+    command = [sys.executable, "-I", "-B", "-u", str(HERE / "tools" / "daisy64.py"),
+               str(exe.parent), exe.name, name, "--arch", "arm64", "--top", str(folder)]
+    launch = launch_args(port["launch"])
+    if launch:
+        command.append("--args=" + ",".join(launch))
+    if (own := dest / "mac.args").is_file():        # options of daisy64.py for this game, one on a line, as in options.args
+        command += [line.strip() for line in own.read_text().splitlines() if line.strip()]
+    jobs = free_jobs()
+    env = dict(os.environ, DAISY_ARCH="arm64", DAISY_OUT=str(out), DAISY_JOBS=str(jobs))
+    env.setdefault("DAISY_SYS", "/Applications/DAISY.app/Contents/Resources/kit/sys")
+    env.setdefault("DAISY_BUILD_CACHE", build_cache(dest))
+    print("$ " + shlex.join(command), flush=True)
+    print(f"Compile jobs: {jobs}, for the memory that is free now", flush=True)
+    note = dest / "built-mac.json"
+    record = {"for": "mac", "started": now(), "transplant": transplant_version(), "settings": port,
+              "modules": [port["exe"], "--auto"], "options": [], "added": [], "missing": [], "videos": 0,
+              "videos_without_copy": 0, "jobs": jobs, "result": "stopped before the end"}
+    note.write_text(json.dumps(record, indent=1, ensure_ascii=False))
+    tail = []
+    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                             env=env, start_new_session=True)
+    started(child)
+    with open(dest / "mac.log", "w") as log:
+        Status.now.set(log=True)
+        for text in child.stdout:
+            log.write(text)
+            log.flush()
+            text = text.rstrip("\n")
+            print(text, flush=True)
+            tail = (tail + [text])[-200:]
+            if m := re.match(r"@P (data|rewrite|compile) ([0-9.]+)$", text):
+                stage, v = m.group(1), float(m.group(2))
+                if stage == "data":
+                    say("data", 0.01 + 0.04 * v, "Copying the game files")
+                elif stage == "rewrite":
+                    say("translate", 0.05 + 0.20 * v, "Translating the game")
+                else:
+                    say("compile", 0.25 + 0.70 * v, "Compiling the translated game")
+    failed = child.wait()
+    record.update(ended=now(), result="failed: " + explain(tail) if failed else "finished")
+    note.write_text(json.dumps(record, indent=1, ensure_ascii=False))
+    if failed:
+        raise Problem(explain(tail))
+    app = out / f"{name}.app"
+    if not app.exists():
+        raise Problem("The build finished without making the app")
+    steam = next((t.split(": ", 1)[1] for t in tail if t.startswith("steam bridge: ")), "")
+    done = {"for": "mac", "app": str(app), "ipa": "", "zip": "", "zip_bytes": 0,
+            "game_files": port["game_files"], "steam": steam, "added": []}
+    say("done", 1.0, "Done")
+    Status.now.set(done=done)
+    print("@DONE " + json.dumps(done), flush=True)
+
+
 def build_port(dest, target):
     try:
         port = checked(json.loads((dest / PORT).read_text()))
     except (OSError, ValueError) as e:
         raise Problem(f"The port's settings cannot be read: {e}")
-    if target == "mac" and port["bits"] == 64:
-        raise Problem("64-bit games build for iPhone and iPad only here. Use the DAISY app for the Mac")
     for exe in filter(None, (port["exe"], launcher_of(port))):
+        exe_path = Path(port["folder"]) / exe
+        stubs, stub_supported, stub_app_id, stub_problem = (
+            steamstub_status(port["folder"], exe) if port["bits"] == 64 and exe_path.is_file() else ([], False, 0, ""))
+        handled_stub = bool(stubs and stub_supported)
+        if stubs and not stub_supported:
+            raise Problem(f"This game is protected with SteamStub: {stub_problem}")
+        if handled_stub:
+            if port["steam"] != "account":
+                raise Problem("This game is protected with SteamStub. Choose My Steam account so Steam can verify "
+                              "ownership and Transplant can unpack working copies")
+            if port["steam_app_id"] != stub_app_id:
+                raise Problem(f"This game's Steam App ID is {port['steam_app_id']}, but its SteamStub header says "
+                              f"{stub_app_id}. Rescan the game and build again")
         rc, stop, _ = intake("--packer-stop", port["folder"], exe)
         if rc or stop:
+            if handled_stub and "SteamStub" in stop and any(path.name.lower() in stop.lower() for path, _ in stubs):
+                continue
             raise Problem(stop or "The check for packed or protected programs failed")
+    if target == "desktop" and port["bits"] != 64:
+        raise Problem("The desktop build is for 64-bit games")
     lock = open(dest / "build.lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         raise Problem("This game is already being built")
-    Status.now = Status(dest / "progress.json", target)
+    Status.now = Status(dest / "progress.json", "mac" if target == "desktop" else target)
     child = None
 
     def cancel(*_):
@@ -820,11 +943,18 @@ def build_port(dest, target):
         except (Problem, OSError) as e:
             print(f"The Transplant app will not list this game: {e}", flush=True)
     folder = port["folder"]
+    if target == "desktop":
+        def build_started(p):
+            nonlocal child
+            child = p
+        return build_port_mac64(dest, port, folder, build_started)
     runtime, without = runtime_files(dest, port)
     added = [os.path.basename(a) for a in runtime]
     videos, silent = videos_for(dest, port)
     sdk = os.environ.get("TRANSPLANT_LIBRARY_SDK", "iphoneos") if target == "library" else ""      # another one, for tests
-    out = dest / ("mac" if target == "mac" else "iphone" if sdk in ("", "iphoneos") else sdk)       # the IPA has the same translated code
+    # the folder a 64-bit desktop app is in has the player's saves, so the Catalyst app is beside it. A package has the IPA's translated code
+    out = dest / ("catalyst" if target == "mac" and port["bits"] == 64 else target if target in ("mac", "desktop") else
+                  "iphone" if sdk in ("", "iphoneos") else sdk)
     if (out / "data").is_symlink() and os.path.realpath(out / "data") != os.path.realpath(folder):
         (out / "data").unlink()   # the game folder moved, or a copy took its place
     modules = (dest / "modules.args").read_text().splitlines()
@@ -839,12 +969,12 @@ def build_port(dest, target):
     def started(search):
         nonlocal child
         child = search
-    game_shaders(dest, port, started)
+    game_shaders(dest, port, started, target)
     shaders = kept_shaders(dest, port)
     if shaders:
         command += ["--shader-recipes", str(dest / "shaders")]
         print(f"Shaders from the game and from playing it on this Mac, ready in this app: {shaders}", flush=True)
-    library = dest / "shaders11" / "shaders.metallib"
+    library = library_place(dest, target) / "shaders.metallib"
     if port["bits"] == 64 and library.is_file() and not own_library(dest):
         command += ["--d3d11-shaders", str(library.parent)]
         print(f"Shaders from the game's files, ready in this app: {len(json.loads((library.parent / 'shaders.json').read_text()))}", flush=True)
@@ -867,6 +997,7 @@ def build_port(dest, target):
         command += ["--sdk", "iphoneos", "--build-number", str(number), "--ipa", str(ipa)]
     jobs = free_jobs()
     env = dict(os.environ, DAISY_JOBS=str(jobs))
+    env.setdefault("DAISY_BUILD_CACHE", build_cache(dest))
     print("$ " + shlex.join(command), flush=True)
     print(f"Compile jobs: {jobs}, for the memory that is free now", flush=True)
     mark = fingerprint(folder)
@@ -1227,7 +1358,7 @@ def main():
     s.add_argument("port")
     s = sub.add_parser("build")
     s.add_argument("port")
-    s.add_argument("--for", dest="target", choices=["mac", "iphone", "library"], required=True)
+    s.add_argument("--for", dest="target", choices=["mac", "iphone", "library", "desktop"], required=True)
     s = sub.add_parser("export")
     s.add_argument("port")
     s.add_argument("zip")

@@ -218,7 +218,7 @@ static NSString *runLauncher(NSURL *root, UIViewController *over) {
 
 static NSSet<UIPress *> *keysTo(NSSet<UIPress *> *presses, BOOL down) {
 #ifdef DAISY_LIBRARY_HOST
-    if (daisy_wide) { daisy_engine64.presses(presses, down); return presses; }
+    if (daisy_wide) return daisy_engine64.presses(presses, down) ? [NSSet set] : presses;
 #endif
     return front ? front->presses(presses, down) : pe2_ios_handle_presses(presses, down);
 }

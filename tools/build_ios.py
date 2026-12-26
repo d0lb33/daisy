@@ -40,7 +40,8 @@ sys.path.insert(0, os.path.join(HERE, "tools"))
 
 import build as daisy_build  # noqa: E402
 import game_data  # noqa: E402
-import sign_masks  # noqa: E402
+import buildcache  # noqa: E402
+import steamstub  # noqa: E402
 
 
 def c_str(s):
@@ -115,7 +116,7 @@ IOS_FRAMEWORKS = [
 # it by reservations. The simulator is a Mac process, in which 1 TB is free.
 DEVICE_TOP64 = 0x717f000000
 DEVICE_FLOOR64 = 0x7040000000
-SIMULATOR_BASE64 = 0x10000000000
+MAC_BASE64 = 0x10000000000         # the simulator and Mac Catalyst
 # What a Mac Catalyst app may do: the Mac's sandbox, the files the player picks, and a network connection a game opens.
 CATALYST_ENTITLEMENTS = {
     "com.apple.security.app-sandbox": True,
@@ -128,6 +129,10 @@ CATALYST_ENTITLEMENTS = {
 def xcrun_sdk(target):
     """Mac Catalyst is the iOS side of the Mac's SDK."""
     return "macosx" if target == "maccatalyst" else target
+
+
+def triple(target, min_ios):
+    return f"arm64-apple-ios{min_ios}" + {"iphonesimulator": "-simulator", "maccatalyst": "-macabi"}.get(target, "")
 
 
 def xcode_env(sdk_name="iphoneos"):
@@ -216,8 +221,7 @@ os.environ.setdefault("DAISY_A64_ORDER", "light")
 
 def _ios_cc(sdk, min_ios):
     name, path = sdk
-    triple = f"arm64-apple-ios{min_ios}" + {"iphonesimulator": "-simulator", "maccatalyst": "-macabi"}.get(name, "")
-    return ["xcrun", "--sdk", xcrun_sdk(name), "clang", "-target", triple, "-isysroot", path]
+    return ["xcrun", "--sdk", xcrun_sdk(name), "clang", "-target", triple(name, min_ios), "-isysroot", path]
 
 
 def _lift32(job):
@@ -251,7 +255,7 @@ def _compile_shard32(job):
     c, sdk, min_ios, dev_dir = job
     d = os.path.dirname(c)
     obj = c[:-2] + ".ios.o"
-    k = sign_masks.compile(
+    k = buildcache.compile_guest(
         _ios_cc(sdk, min_ios) + [
             *GUEST_CPU, "-O2", "-w", "-fno-strict-aliasing",
             "-I", os.path.join(HERE, "runtime", "arm64"),
@@ -792,12 +796,12 @@ def _compile_obj64(job):
     if dev_dir:
         env["DEVELOPER_DIR"] = dev_dir
     cmd = [
-        "xcrun", "--sdk", sdk_name, "clang",
+        "xcrun", "--sdk", xcrun_sdk(sdk_name), "clang",
         "-target", target_triple, "-isysroot", sdk_path,
         "-w", *GUEST_CPU,
     ] + extra_flags
     if os.path.basename(os.path.dirname(src)).endswith("_a64"):         # translated code
-        r = sign_masks.compile(cmd, src, obj, env=env)
+        r = buildcache.compile_guest(cmd, src, obj, env=env)
     else:
         r = subprocess.run(cmd + ["-c", src, "-o", obj], capture_output=True, text=True, env=env)
     return src, r.returncode, r.stderr
@@ -828,8 +832,8 @@ def bases64(sizes, sdk, base=None):
     """One base address for each module, in order."""
     room = [(n + 0x2ffffff) & ~0xffffff for n in sizes]
     if base is None:
-        base = SIMULATOR_BASE64 if sdk == "iphonesimulator" else (DEVICE_TOP64 - sum(room)) & ~0xffffff
-        if sdk != "iphonesimulator" and base < DEVICE_FLOOR64:
+        base = MAC_BASE64 if sdk != "iphoneos" else (DEVICE_TOP64 - sum(room)) & ~0xffffff
+        if sdk == "iphoneos" and base < DEVICE_FLOOR64:
             raise SystemExit(f"The modules need {sum(room):#x} bytes of addresses, more than an iOS app has free")
     return [base + sum(room[:i]) for i in range(len(room))]
 
@@ -912,19 +916,9 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
 
     print("Detected 64-bit Windows executable (PE32+ / w64).")
     d3d11 = d3d11_resources(args.d3d11_shaders, args.sdk)   # before the long part
-    steam_appid, helper_dir = 0, os.path.join(outdir, "helper")
-    if args.steam == "account":
-        steam_appid = args.steam_appid or detect_steam_appid(gamedir)
-        if not steam_appid:
-            raise SystemExit("--steam account: no Steam AppID found for this game. Add --steam-appid")
-        if not os.path.isfile(os.path.join(HERE, "w64", "steam_answers.h")):   # made on this Mac from Valve's own download
-            subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "tools", "steam_sdk.py"), HERE], check=True)
-        print(f"Steam: Transplant's Steam support, with ownership checked on this Mac (AppID {steam_appid})", flush=True)
-        confirm_owner(steam_appid, helper_dir)
-    else:
-        print("Steam: Transplant's stand-in, with no Steam account", flush=True)
-    exe_dir = os.path.dirname(exe_path)
-    exe_base = os.path.basename(exe_path).lower()
+    source_exe_path = exe_path
+    exe_dir = os.path.dirname(source_exe_path)
+    exe_base = os.path.basename(source_exe_path).lower()
 
     NATIVE = NATIVE64
     CEF = ("libcef.dll", "chrome_elf.dll")
@@ -934,10 +928,74 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         fp = os.path.join(exe_dir, f)
         if os.path.isfile(fp) and f.lower().endswith((".exe", ".dll")):
             files[f.lower()] = fp
-    files[exe_base] = exe_path
+    files[exe_base] = source_exe_path
 
+    explicit = []
+    if not (args.auto or list(args.dlls) == ["--auto"]):
+        for d in args.dlls:
+            dp = find_exe(exe_dir, d) if os.path.exists(os.path.join(exe_dir, d)) else find_exe(gamedir, d)
+            dn = os.path.basename(dp).lower()
+            if dn in STEAM64:
+                raise SystemExit(f"{d} is not translated: w64/steam_none.c answers for Steam on iOS. Leave it out of the list")
+            files[dn] = dp
+            explicit.append(dn)
+    original_files = dict(files)
     skip = set(STEAM64)
     skip |= {f for f in files if AC.search(f)}
+
+    protected = []
+    for name, path in files.items():
+        info = steamstub.inspect(path)
+        if info and info.get("protected"):
+            if not info.get("supported"):
+                raise SystemExit(f"{os.path.basename(path)} is protected with SteamStub: "
+                                 f"{info.get('reason', 'this version is not supported')}")
+            if not info.get("app_id"):
+                raise SystemExit(f"{os.path.basename(path)} is protected with SteamStub but has no AppID")
+            protected.append((name, path, info))
+    stub_appid = 0
+    if protected:
+        app_ids = sorted({info["app_id"] for _, _, info in protected})
+        if len(app_ids) > 1:
+            raise SystemExit("SteamStub modules use different AppIDs: " + ", ".join(map(str, app_ids)))
+        stub_appid = app_ids[0]
+        if args.steam != "account":
+            names = ", ".join(sorted(os.path.basename(path) for _, path, _ in protected))
+            verb = "is" if len(protected) == 1 else "are"
+            raise SystemExit(f"{names} {verb} protected with SteamStub x64; use --steam account so Steam verifies "
+                             "ownership before Transplant unpacks working copies")
+        if args.steam_appid and args.steam_appid != stub_appid:
+            raise SystemExit(f"--steam-appid {args.steam_appid} does not match the SteamStub AppID {stub_appid}")
+
+    steam_appid, helper_dir = 0, os.path.join(outdir, "helper")
+    if args.steam == "account":
+        steam_appid = args.steam_appid or stub_appid or detect_steam_appid(gamedir)
+        if not steam_appid:
+            raise SystemExit("--steam account: no Steam AppID found for this game. Add --steam-appid")
+        if not os.path.isfile(os.path.join(HERE, "w64", "steam_answers.h")):   # made on this Mac from Valve's own download
+            subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "tools", "steam_sdk.py"), HERE], check=True)
+        print(f"Steam: Transplant's Steam support, with ownership checked on this Mac (AppID {steam_appid})", flush=True)
+        if protected:
+            verified = False
+
+            def verify_owner(app_id):
+                nonlocal verified
+                if not verified:
+                    confirm_owner(app_id, helper_dir)
+                    verified = True
+                return True
+
+            try:
+                unpacked, _ = steamstub.prepare_paths([path for _, path, _ in protected], outdir, steam_appid, verify_owner)
+            except steamstub.SteamStubError as error:
+                raise SystemExit(str(error))
+            for name, path, _ in protected:
+                files[name] = unpacked[str(Path(path).resolve())]
+        else:
+            confirm_owner(steam_appid, helper_dir)
+    else:
+        print("Steam: Transplant's stand-in, with no Steam account", flush=True)
+
     order, seen, cef_out = [], set(), []
 
     def uses_cef(f):
@@ -969,12 +1027,9 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
     if args.auto or list(args.dlls) == ["--auto"]:
         visit(exe_base)
     else:
-        for d in args.dlls:
-            dp = find_exe(exe_dir, d) if os.path.exists(os.path.join(exe_dir, d)) else find_exe(gamedir, d)
-            dn = os.path.basename(dp).lower()
+        for dn in explicit:
             if dn in skip:
-                raise SystemExit(f"{d} is not translated: w64/steam_none.c answers for Steam on iOS. Leave it out of the list")
-            files[dn] = dp
+                raise SystemExit(f"{dn} is not translated: w64/steam_none.c answers for Steam on iOS. Leave it out of the list")
             visit(dn)
         visit(exe_base)
 
@@ -1059,7 +1114,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
     for sdk_name in sdk_modes:
         lifted_cs, asm_files, lift_dir = lifted[places[sdk_name]]
         s_env, s_path = xcode_env(sdk_name)
-        triple = f"arm64-apple-ios{args.min_ios}" + ("-simulator" if sdk_name == "iphonesimulator" else "")
+        target_triple, tool = triple(sdk_name, args.min_ios), ["xcrun", "--sdk", xcrun_sdk(sdk_name)]
         obj_dir = os.path.join(outdir, f"obj64_{sdk_name}")
         os.makedirs(obj_dir, exist_ok=True)
         c_inc = ["-I", HERE, "-I", w64_dir, "-I", os.path.join(HERE, "runtime", "arm64")]
@@ -1068,18 +1123,19 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         lifted_objs = []
         for idx, c in enumerate([mark_a] + lifted_cs + [mark_z]):
             obj = os.path.join(obj_dir, f"lift_{idx:05d}.o")
-            compile_jobs.append((c, obj, sdk_name, s_path, triple, dev_dir, ["-O2", "-fno-strict-aliasing"] + c_inc))
+            compile_jobs.append((c, obj, sdk_name, s_path, target_triple, dev_dir, ["-O2", "-fno-strict-aliasing"] + c_inc))
             lifted_objs.append(obj)
         extra_objs = []
         for s in asm_files:
             obj = os.path.join(obj_dir, os.path.basename(s) + ".o")
-            compile_jobs.append((s, obj, sdk_name, s_path, triple, dev_dir, [f"-Wa,-I{lift_dir}"]))
+            compile_jobs.append((s, obj, sdk_name, s_path, target_triple, dev_dir, [f"-Wa,-I{lift_dir}"]))
             extra_objs.append(obj)
         mods_o = os.path.join(obj_dir, "mods.o")
-        compile_jobs.append((mods_c, mods_o, sdk_name, s_path, triple, dev_dir, ["-O1"] + c_inc))
+        compile_jobs.append((mods_c, mods_o, sdk_name, s_path, target_triple, dev_dir, ["-O1"] + c_inc))
         extra_objs.append(mods_o)
 
         cworkers = build_jobs(len(compile_jobs))
+        print(f"Compiling {len(compile_jobs)} parts of the 64-bit guest code ({sdk_name})...", flush=True)
         with ProcessPoolExecutor(max_workers=cworkers) as ex:
             for src, rc, se in ex.map(_compile_obj64, compile_jobs):
                 if rc:
@@ -1088,7 +1144,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         # Combine mark_a + lifted_objs + mark_z with `ld -r` so a64lift_begin..a64lift_end stay contiguous.
         lifted_combined = os.path.join(obj_dir, "lifted_all.o")
         subprocess.run(
-            ["xcrun", "--sdk", sdk_name, "clang", "-target", triple, "-isysroot", s_path,
+            [*tool, "clang", "-target", target_triple, "-isysroot", s_path,
              "-r", "-nostdlib", "-o", lifted_combined] + lifted_objs,
             check=True, env=s_env,
         )
@@ -1097,7 +1153,7 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         if os.path.exists(guest_lib):
             os.remove(guest_lib)
         subprocess.run(
-            ["xcrun", "--sdk", sdk_name, "libtool", "-static", "-o", guest_lib, lifted_combined] + extra_objs,
+            [*tool, "libtool", "-static", "-o", guest_lib, lifted_combined] + extra_objs,
             check=True, env=s_env,
         )
         sdk_guest_libs[sdk_name] = guest_lib
@@ -1105,7 +1161,8 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
 
     write_info_plist(outdir, app_name, bundle_id, 0, args.display_name, args.build_number, args.app_version)
 
-    resources = game_resources(args, gamedir, outdir, app_name, [os.path.relpath(files[f], gamedir) for f in order])
+    code_paths = [os.path.relpath(original_files[f], gamedir) for f in order]
+    resources = game_resources(args, gamedir, outdir, app_name, code_paths)
     resources += extra_resources(None, args.asset_catalog) + launcher_art(args.launcher_art, outdir)
     resources += d3d11
     if steam_appid:
@@ -1310,15 +1367,17 @@ def d3d11_resources(folder, sdk):
     if lib.is_file():
         with lib.open("rb") as f:
             head = f.read(12)
-        want = {"iphoneos": 0x82, "iphonesimulator": 0x87}[sdk]
+        want = {"iphoneos": 0x82, "iphonesimulator": 0x87, "maccatalyst": 0x86}[sdk]
         if head[:4] != b"MTLB" or head[11] != want:
             raise SystemExit(f"{lib} was not built for {sdk} (tools/build_dx11lib.py --sdk {sdk})")
         out += [(str(lib), False), (str(names), False)]
     if stages.is_dir():
-        simulator = sdk == "iphonesimulator"
+        kinds = {"iphonesimulator": b"-simulator", "maccatalyst": b"-macabi"}
+        if sdk == "maccatalyst":        # Catalyst loads iOS libraries, which is what the converter makes for it
+            kinds.pop(sdk)
         for f in sorted(stages.glob("*.metallib")):
             b = f.read_bytes()
-            if b"air64-apple-ios" not in b or (b"-simulator" in b) != simulator:
+            if b"air64-apple-ios" not in b or any((mark in b) != (kind == sdk) for kind, mark in kinds.items()):
                 raise SystemExit(f"{f} was not built for {sdk} (tools/convert_learned_stages.py --sdk {sdk})")
         out.append((str(stages), True))
     if not out:
@@ -1434,7 +1493,7 @@ def main():
     p.add_argument("--device-family", choices=["ipad", "universal"], default="ipad")
     p.add_argument("--sdk", choices=["iphoneos", "iphonesimulator", "maccatalyst", "both"], default="iphoneos",
                    help="Target SDK. PE32 both creates separate iphoneos/ and iphonesimulator/ projects. "
-                        "maccatalyst makes the same app for a Mac (PE32)")
+                        "maccatalyst makes the same app for a Mac")
     p.add_argument("--display-name", help="Home screen label, independent of the target name")
     p.add_argument("--app-version", default="1.0", help="User-facing app version, e.g. 1.2.3")
     p.add_argument("--build-number", type=int, default=1, help="Positive CFBundleVersion for matching crash reports")
@@ -1496,8 +1555,6 @@ def main():
             p.error("--d3d8to9 requires a PE32 executable and --auto")
         daisy_build.stage_d3d8to9(gamedir, args.d3d8to9)
     if is_pe64(exe_path):
-        if args.sdk == "maccatalyst":
-            p.error("--sdk maccatalyst supports PE32 only. Use tools/daisy64.py for a 64-bit program on a Mac")
         if args.touch_input != "xinput" or args.touch_menu_escape:
             p.error("DirectInput and keyboard touch modes require a PE32 executable")
         if args.tap_pointer:

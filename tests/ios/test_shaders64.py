@@ -71,7 +71,8 @@ def asset_bundle(name, content):
 class Addresses(unittest.TestCase):
     def test_a_device_gets_what_an_ios_app_has(self):
         sizes = [0x80000, 0x220F000, 0x1BB1000, 0xA5000]
-        for sdk, low, high in (("iphoneos", 0x7040000000, 0x7180000000), ("iphonesimulator", 1 << 40, 1 << 41)):
+        for sdk, low, high in (("iphoneos", 0x7040000000, 0x7180000000), ("iphonesimulator", 1 << 40, 1 << 41),
+                               ("maccatalyst", 1 << 40, 1 << 41)):
             at = build_ios.bases64(sizes, sdk)
             self.assertTrue(all(low <= a and a + n <= high for a, n in zip(at, sizes)), [hex(a) for a in at])
             self.assertTrue(all(a + n <= b for a, n, b in zip(at, sizes, at[1:])))
@@ -111,10 +112,20 @@ class Resources(unittest.TestCase):
                              ["shaders.metallib", "shaders.json"])
             with self.assertRaises(SystemExit):
                 build_ios.d3d11_resources(root, "iphonesimulator")
+            with self.assertRaises(SystemExit):
+                build_ios.d3d11_resources(root, "maccatalyst")
             (root / "sc").mkdir()
             (root / "sc" / "vx_1_2.metallib").write_bytes(b"MTLB..air64-apple-macosx14.0.0")
             with self.assertRaises(SystemExit):
                 build_ios.d3d11_resources(root, "iphoneos")
+            (root / "shaders.metallib").write_bytes(b"MTLB\x01\x80\x02\x00\x08\x00\x00\x86")
+            for mark, good in ((b"18.0.0", True), (b"18.0.0-simulator", False), (b"18.0.0-macabi", True)):
+                (root / "sc" / "vx_1_2.metallib").write_bytes(b"MTLB..air64-apple-ios" + mark)
+                if good:
+                    self.assertEqual(len(build_ios.d3d11_resources(root, "maccatalyst")), 3)
+                else:
+                    with self.assertRaises(SystemExit):
+                        build_ios.d3d11_resources(root, "maccatalyst")
 
 
 if __name__ == "__main__":

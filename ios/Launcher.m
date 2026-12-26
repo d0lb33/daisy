@@ -378,6 +378,10 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
     if (state == Working) { retitle(_second, @"Cancel", nil); _bar.progress = 0; }
     if (state == Ready) {
         retitle(_main, @"Play", @"play.fill");
+        if (getenv("DAISY_START_AGAIN")) {      // on a Mac: the game started itself again (w64/k32.c)
+            unsetenv("DAISY_START_AGAIN");
+            dispatch_async(dispatch_get_main_queue(), ^{ [self start]; });
+        }
         _say.text = !slim ? @"Ready to play." : streamed ? [NSString stringWithFormat:@"Ready to play from %@.", _source.place ?: @"the zip"] : @"Ready to play.";
         _zipNote.text = streamed ? [NSString stringWithFormat:@"%@ on %@. %@ stays inside it, so keep it there.", zip, place, sizeText(_files.streamedBytes)]
                                  : [NSString stringWithFormat:@"Off. The game is installed on %@ and uses %@.", thisDevice(), sizeText(_files.totalBytes)];

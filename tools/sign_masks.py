@@ -118,22 +118,22 @@ def fix(asm):
 
 def compile(cc, src, obj, **kw):
     """Run cc (a compiler command with its options) for one C file. Returns the CompletedProcess that ends it."""
-    r = subprocess.run([*cc, '-c', src, '-o', obj], capture_output=True, text=True, **kw)
+    r = subprocess.run([*cc, '-c', src, '-o', obj], capture_output=True, text=True, encoding='utf-8', errors='replace', **kw)
     if r.returncode: return r
     with open(obj, 'rb') as f:
         if not NEGATION.search(f.read()): return r
     s = obj + '.s'
     try:
-        r = subprocess.run([*cc, '-S', src, '-o', s], capture_output=True, text=True, **kw)
+        r = subprocess.run([*cc, '-S', src, '-o', s], capture_output=True, text=True, encoding='utf-8', errors='replace', **kw)
         if r.returncode: return r
-        with open(s) as f: text = f.read()
+        with open(s, encoding='utf-8', errors='surrogateescape', newline='') as f: text = f.read()
         try: text, n = fix(text)
         except ValueError as e:
             os.remove(obj)
             return subprocess.CompletedProcess(cc, 1, '', f'{src}: {e}')
         if not n: return r
-        with open(s, 'w') as f: f.write(text)
-        return subprocess.run([*cc, '-c', s, '-o', obj], capture_output=True, text=True, **kw)
+        with open(s, 'w', encoding='utf-8', errors='surrogateescape', newline='') as f: f.write(text)
+        return subprocess.run([*cc, '-c', s, '-o', obj], capture_output=True, text=True, encoding='utf-8', errors='replace', **kw)
     finally:
         if os.path.exists(s): os.remove(s)
 

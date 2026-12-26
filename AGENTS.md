@@ -36,6 +36,8 @@ A successful port should be reproducible from a clean checkout, a private game d
 | Pairing with a Mac and sending games to a device | `ios/Nearby.h`, `ios/Nearby.m`, `ios/LibraryUI.m` (`DaisyFromMac`), `app/transplant/Nearby.swift`, `app/transplant/SendSheet.swift`, `tests/ios/nearby.sh` |
 | One app that holds many games, packages, signing on the device | `docs/IOS.md` (Many games in one app), `tools/build_library.py`, `runtime/game_library.h`, `runtime/arm64/game_library.c`, `runtime/arm64/game_library64.c`, `ios/Engine64.h`, `ios/Library.m`, `ios/GameSign.m`, `tests/ios/library.sh` |
 | A launcher that starts the game | `runtime/process.inc`, `runtime/guest_launch.h`, `ios/GuestHost.h`, `ios/GuestLauncher.m`, `tests/ios/launcher.sh` |
+| Direct3D 11 pipelines kept for the next launch | `w64/d3d11_pipes.h`, `tests/ios/test_pipes64.py` |
+| A 64-bit game in a Mac Catalyst app | `docs/IOS.md` (On a Mac), `w64/mac_pointer.h`, `w64/picture.h`, `tools/port_setup.py` |
 | Addresses a 64-bit game reserves | `w64/k32.c` (`VirtualAlloc`), `w64/vm_free.h`, `tools/unity_regions.py` |
 | D3D9, Metal and audio | `runtime/d3d9_device.m`, `runtime/d3d9_draw.m`, `runtime/d3d9_shader.c`, `runtime/d3d9_ff.c`, `runtime/dsound.c` |
 | Windows Media videos | `ios/WmvReader.m`, `tools/movies.py`, `docs/IOS.md` |
@@ -70,6 +72,7 @@ The SDK smoke test builds both PE formats for both SDKs, checks the device archi
 
 - Compile with the correct SDK for each target. PE32 `--sdk both` emits separate projects. PE32+ emits one dual-SDK project. `--device-family universal` controls phone and tablet support.
 - Build a game that has a `work/app` folder with `tools/port_setup.py build private/games/<title>/work/app --for mac` or `--for iphone`. The person can then follow the build in the Transplant app. The tools below do not show there.
+- Keep build improvements in sync between Mac and iPhone or iPad. When you make one faster, safer or clearer, do the same for the other in the same change, for 32-bit and 64-bit games. This covers caching, progress, error messages and shader handling. Prefer one shared function over two copies, such as `compile_guest` in `tools/buildcache.py`, which compiles translated code for both. If it cannot apply to one of them, say why in the commit.
 - After a change in `ios/`, `runtime/` or `w64/`, use `tools/rebuild_ios.py <project folder> build` on the existing project, 32-bit or 64-bit. It keeps the translated game. When switching DLL variants, verify that cached translations match the selected files. Retranslate affected modules when guest code, the translator, or a CPU header changes.
 - Use `--external-data` for repeated device installs of a large game. Keep the bundle ID, signing team and `--name` so the imported files survive.
 - Use `--shader-recipes` for captured PE32 D3D9 workloads. Keep on-demand compilation for unseen variants. Preserve the encoder and earlier transient allocations when a draw fills a buffer.

@@ -13,7 +13,7 @@ typedef struct {
     /* From its entry point to its end, on a thread of its own with 8 MB of stack. It runs once in a process. ended comes once. */
     void (*run)(NSURL *root, void (^ended)(NSString *summary));
     void (*sized)(UIView *view);
-    void (*presses)(NSSet<UIPress *> *presses, BOOL down);
+    BOOL (*presses)(NSSet<UIPress *> *presses, BOOL down);  /* YES: they are the game's, and nobody else gets them */
     int (*wantsLock)(void);
     /* the names ios/TouchController.m and ios/PerfMonitor.m know them by */
     void (*key)(int vk, int down, int ch);

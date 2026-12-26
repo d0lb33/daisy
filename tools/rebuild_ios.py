@@ -140,7 +140,7 @@ def archive(out, state):
     env, sdk = build_ios.xcode_env(state["sdk"])
     obj = out / f"obj64_{state['sdk']}"
     combined, lib = obj / "lifted_all.o", out / state["archive"]
-    run = ["xcrun", "--sdk", state["sdk"]]
+    run = ["xcrun", "--sdk", build_ios.xcrun_sdk(state["sdk"])]
     subprocess.run(run + ["clang", "-target", triple(state), "-isysroot", sdk, "-r", "-nostdlib", "-o", combined]
                    + [obj / o for _, o in state["objects"]], check=True, env=env)
     fresh = lib.with_suffix(".new.a")
@@ -151,7 +151,7 @@ def archive(out, state):
 
 
 def triple(state):
-    return f"arm64-apple-ios{state['min_ios']}" + ("-simulator" if state["sdk"] == "iphonesimulator" else "")
+    return build_ios.triple(state["sdk"], state["min_ios"])
 
 
 def translate(out, state, pfx, base, path):
@@ -235,8 +235,8 @@ def load_position(name, needs, order):
 def free_base(size, mods, sdk):
     """An address for one more module that moves none of the others."""
     room = (size + 0x2ffffff) & ~0xffffff
-    if sdk == "iphonesimulator":
-        return max([build_ios.SIMULATOR_BASE64] + [(b + n + 0x2ffffff) & ~0xffffff for b, n in mods])
+    if sdk != "iphoneos":
+        return max([build_ios.MAC_BASE64] + [(b + n + 0x2ffffff) & ~0xffffff for b, n in mods])
     floor = build_ios.DEVICE_FLOOR64
     base = (min([build_ios.DEVICE_TOP64] + [b for b, _ in mods if b >= floor]) - room) & ~0xffffff
     if base < floor:

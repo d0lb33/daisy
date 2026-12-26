@@ -4,9 +4,9 @@
   find_d3d11_shaders.py <game folder> <new folder>
 
 Compiled Direct3D 11 bytecode is a container that starts with DXBC and says its own length, so it is found in any file:
-as it is, in a ZIP member, in a zlib stream inside an archive of the game's own, or in Unity's files
-(tools/unity_shaders.py). Encrypted files, bytecode packed another way (Oodle, LZMA, LZX) and Direct3D 12 shaders are
-not found. The app makes a shader that is missing as it runs (docs/IOS.md). Writes <kind>_<hash>.dxbc for
+as it is, in a ZIP member, in a zlib or LZMA stream inside an archive of the game's own, or in Unity's files
+(tools/unity_shaders.py). Encrypted files, bytecode packed another way (Oodle, LZX) and Direct3D 12 shaders are not
+found. The app makes a shader that is missing as it runs (docs/IOS.md). Writes <kind>_<hash>.dxbc for
 tools/build_dx11lib.py. Reads the game only."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor

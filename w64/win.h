@@ -147,7 +147,10 @@ U(ShowWindow, int, void *h, int c) { w64win *w = W(h); if (!w) return 0; int was
     if (!cmd) { if (!was) return; wsend(o, 0x18, 0, 0); o->shown = 0; o->style &= ~0x10000000; on_main(^{ [o->win orderOut:nil]; }); if (W(g_focus) && top(g_focus) == o) { w64win *ow = W(o->owner); if (ow && ow->shown) activate(ow); } return; }
     int noact = cmd == 4 || cmd == 8 || (o->ex & 0x08000000) || ((o->style & 0x80000000) && !(o->style & 0xc00000) && (o->ex & 0x80)); if (!was) wsend(o, 0x18, 1, 0); on_main(^{ if (noact) [o->win orderFront:nil]; else { [NSApp activateIgnoringOtherApps:YES]; [o->win makeKeyAndOrderFront:nil]; } if (cmd == 3 && !o->win.zoomed && o->win.styleMask & NSWindowStyleMaskResizable) [o->win zoom:nil]; }); o->shown = 1; o->style |= 0x10000000; if (!was) { int cw, ch; csize(o, &cw, &ch); invalall(o); wsend(o, 5, cmd == 3 ? 2 : 0, (int64_t)ch << 16 | cw); poschanged(o); }
     if (!noact) { wsend(o, 0x1c, 1, 0); wsend(o, 0x86, 1, 0); wsend(o, 6, 1, 0); if (!W(g_focus) || top(g_focus) != o) setfocus(o); } }
-U(ShowWindow, int, void *h, int c) { w64win *w = W(h); if (!w) return 0; int was = w->parent ? (w->style & 0x10000000) != 0 : w->shown; if (c == 6 || c == 7 || c == 2) { if (w->win) on_main(^{ [w->win miniaturize:nil]; }); return was; } showwin(w, c); return was; }
+/* A window without a frame has no minimize button, and macOS ignores miniaturize: for it unless its style allows it. A
+   full-screen SDL game minimizes itself when another app comes to the front, and left an empty window there. */
+static void minimize(NSWindow *n) { n.styleMask |= NSWindowStyleMaskMiniaturizable; [n miniaturize:nil]; }
+U(ShowWindow, int, void *h, int c) { w64win *w = W(h); if (!w) return 0; int was = w->parent ? (w->style & 0x10000000) != 0 : w->shown; if (c == 6 || c == 7 || c == 2) { if (w->win) on_main(^{ minimize(w->win); }); return was; } showwin(w, c); return was; }
 #endif
 U(ShowWindowAsync, int, void *h, int c) { return w_user32_ShowWindow(h, c); }
 U(AnimateWindow, int, void *h, uint32_t t, uint32_t f) { return w_user32_ShowWindow(h, f & 0x10000 ? 0 : 5) | 1; }
@@ -235,13 +238,18 @@ U(IsWindowVisible, int, void *h) { if (FW(h)) return FWL(h) != 0; w64win *w = W(
 U(IsWindowEnabled, int, void *h) { if (FW(h)) return FWL(h) != 0; w64win *w = W(h); return w && !(w->style & 0x08000000); }
 U(EnableWindow, int, void *h, int e) { w64win *w = W(h); if (!w) return 0; int was = (w->style & 0x08000000) != 0; if (e) w->style &= ~0x08000000; else w->style |= 0x08000000; if (was == !!e) { if (!e && g_focus == w) setfocus(w->parent); wsend(w, 0xa, e != 0, 0); invalall(w); if (w->clear) under(w); } return was; }
 #if TARGET_OS_IOS
+static int iconic(w64win *w) { return 0; }
 U(IsIconic, int, void *h) { w64win *w = W(h); return w && w->win && w->win.hidden; }
 U(IsZoomed, int, void *h) { (void)h; return 0; }
 #else
-U(IsIconic, int, void *h) { w64win *w = W(h); return w && w->win && w->win.miniaturized; }
+/* A minimized window has no client area, and one given a new size stays minimized: WM_SIZE says so again. SDL gives its
+   window another size as it is minimized. Told it was restored then, it did nothing when it really was, and a full-screen
+   game came back in a small window (Farming Simulator 2019). */
+static int iconic(w64win *w) { return !w->parent && w->win && w->win.miniaturized; }
+U(IsIconic, int, void *h) { w64win *w = W(h); return w && iconic(w); }
 U(IsZoomed, int, void *h) { w64win *w = W(h); return w && w->win && (w->win.styleMask & NSWindowStyleMaskResizable) && w->win.zoomed; }
 #endif
-U(GetClientRect, int, void *h, int32_t *r) { fwin *f_ = FWL(h); if (f_) { r[0] = r[1] = 0; r[2] = f_->w; r[3] = f_->h; return 1; } if (h == &g_desk) h = 0; w64win *w = W(h); r[0] = r[1] = r[2] = r[3] = 0; if (!w) { if (!h) { NSSize s = w64_screen(); r[2] = s.width; r[3] = s.height; return 1; } return 0; } csize(w, r + 2, r + 3); return 1; }
+U(GetClientRect, int, void *h, int32_t *r) { fwin *f_ = FWL(h); if (f_) { r[0] = r[1] = 0; r[2] = f_->w; r[3] = f_->h; return 1; } if (h == &g_desk) h = 0; w64win *w = W(h); r[0] = r[1] = r[2] = r[3] = 0; if (!w) { if (!h) { NSSize s = w64_screen(); r[2] = s.width; r[3] = s.height; return 1; } return 0; } if (!iconic(w)) csize(w, r + 2, r + 3); return 1; }
 U(GetWindowRect, int, void *h, int32_t *r) { fwin *f_ = FWL(h); if (f_) { r[0] = f_->x; r[1] = f_->y; r[2] = f_->x + f_->w; r[3] = f_->y + f_->h; return 1; } if (h == &g_desk) h = 0; w64win *w = W(h); if (!w) { memset(r, 0, 16); if (!h) { NSSize s = w64_screen(); r[2] = s.width; r[3] = s.height; } return !h; } int x, y; w64win *t = top(w); wo(w, &x, &y); r[0] = x + t->rx; r[1] = y + t->ry; r[2] = r[0] + w->rw; r[3] = r[1] + w->rh; return 1; }
 U(ClientToScreen, int, void *h, int32_t *p) { fwin *f_ = FWL(h); if (f_) { p[0] += f_->x; p[1] += f_->y; return 1; } w64win *w = W(h); if (!w) return 0; int x, y; cscreen(w, &x, &y); p[0] += x; p[1] += y; return 1; }
 U(ScreenToClient, int, void *h, int32_t *p) { fwin *f_ = FWL(h); if (f_) { p[0] -= f_->x; p[1] -= f_->y; return 1; } w64win *w = W(h); if (!w) return 0; int x, y; cscreen(w, &x, &y); p[0] -= x; p[1] -= y; return 1; }
@@ -389,7 +397,7 @@ static int64_t defp(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { if (!W(w))
 #if TARGET_OS_IOS
     case 0x47: { int32_t f = I32(lp, 32); int cw, ch; csize(w, &cw, &ch); if (!(f & 2)) wsend(w, 3, 0, (int64_t)(int32_t)((uint32_t)(uint16_t)w->ry << 16 | (uint16_t)w->rx)); if (!(f & 1)) { w->lcw = cw; w->lch = ch; w->lcset = 1; wsend(w, 5, 0, (int64_t)ch << 16 | cw); } return 0; }
 #else
-    case 0x47: { int32_t f = I32(lp, 32); int cw, ch; csize(w, &cw, &ch); if (!(f & 2)) wsend(w, 3, 0, (int64_t)(int32_t)((uint32_t)(uint16_t)w->ry << 16 | (uint16_t)w->rx)); if (!(f & 1)) { w->lcw = cw; w->lch = ch; w->lcset = 1; wsend(w, 5, w->win && !w->parent && (w->win.styleMask & NSWindowStyleMaskResizable) && 0 ? 2 : 0, (int64_t)ch << 16 | cw); } return 0; }
+    case 0x47: { int32_t f = I32(lp, 32); int cw, ch; csize(w, &cw, &ch); if (!(f & 2)) wsend(w, 3, 0, (int64_t)(int32_t)((uint32_t)(uint16_t)w->ry << 16 | (uint16_t)w->rx)); if (!(f & 1)) { w->lcw = cw; w->lch = ch; w->lcset = 1; int ic = iconic(w); wsend(w, 5, ic, ic ? 0 : (int64_t)ch << 16 | cw); } return 0; }
 #endif
     case 0x84: return 1; case 0x83: return 0; case 0x86: return 1; case 0x21: if (w->parent) { int64_t r = wsend(w->parent, 0x21, wp, lp); if (r) return r; } return 1; case 6: if (wp & 0xffff && !w->parent && (!W(g_focus) || top(g_focus) != w)) { } return 0;
     case 0xa1: case 0xa3: if (wp == 7 || wp == 6) { int vert = wp == 7, l, t, r, b, x, y; inset(w, &l, &t, &r, &b); wo(w, &x, &y); w64win *tp = top(w); int at = vert ? (int16_t)(lp >> 16) - tp->ry - y - l : (int16_t)lp - tp->rx - x - l; int len = vert ? w->rh - t - b : w->rw - l - r; sbtrack(w, vert, l, len, at, &w->sb[vert], w, 0); } return 0;
@@ -399,7 +407,7 @@ static int64_t defp(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { if (!W(w))
 #if TARGET_OS_IOS
     case 0x112: if ((wp & 0xfff0) == 0xf060) wsend(w, 0x10, 0, 0); return 0;
 #else
-    case 0x112: if ((wp & 0xfff0) == 0xf060) wsend(w, 0x10, 0, 0); else if ((wp & 0xfff0) == 0xf020) on_main(^{ [w->win miniaturize:nil]; }); else if ((wp & 0xfff0) == 0xf030 || (wp & 0xfff0) == 0xf120) on_main(^{ if (w->win.miniaturized) [w->win deminiaturize:nil]; else [w->win zoom:nil]; }); return 0;
+    case 0x112: if ((wp & 0xfff0) == 0xf060) wsend(w, 0x10, 0, 0); else if ((wp & 0xfff0) == 0xf020) on_main(^{ minimize(w->win); }); else if ((wp & 0xfff0) == 0xf030 || (wp & 0xfff0) == 0xf120) on_main(^{ if (w->win.miniaturized) [w->win deminiaturize:nil]; else [w->win zoom:nil]; }); return 0;
 #endif
     case 0x104: if (wp == 0x73) wsend(top(w), 0x10, 0, 0); return 0; case 0x31: return 0; case 0x7f: return 0; case 0x129: return 0; case 0x55: return 2; } return 0; }
 U(DefWindowProcA, int64_t, void *w, uint32_t m, uint64_t wp, int64_t lp) { return defp(W(w), m, wp, lp); }

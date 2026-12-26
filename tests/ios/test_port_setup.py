@@ -104,6 +104,62 @@ class ScanTest(Case):
             (steam / f"appmanifest_{app}.acf").write_text(f'"AppState"\n{{\n"appid" "{app}"\n"installdir" "{name}"\n}}\n')
             self.assertEqual(build_ios.detect_steam_appid(str(self.game)), 0 if app == 228980 else 787860)
 
+    def test_says_to_open_steam_when_it_is_closed(self):
+        said = port_setup.explain(["Steam helper stopped: Steam initialization failed (1): Could not determine Steam client install directory.",
+                                   "Steam did not confirm that this account owns the game"])
+        self.assertIn("Open Steam on this Mac", said)
+        self.assertIn("own this game: no licence", port_setup.explain(["Steam helper stopped: no licence "]))
+
+    def test_steamstub_requires_account_and_unpacks_at_build(self):
+        shutil.copy(PROBE64, self.game)
+        stub = {"protected": True, "supported": True, "version": "3.1.2", "app_id": 787860}
+        real = port_setup.intake
+
+        def fake(*args):
+            if args and args[0] == "--packer-stop":
+                return 0, f"{PROBE64.name} is protected with SteamStub (copy protection). DAISY never removes or works around copy protection, so this program cannot be converted.", ""
+            return real(*args)
+
+        before = self.snapshot()
+        with mock.patch.object(port_setup.steamstub, "inspect", return_value=stub), \
+                mock.patch.object(port_setup, "intake", side_effect=fake):
+            found = port_setup.scan(self.game, PROBE64.name)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(found["stop"], "")
+        self.assertEqual(found["steam"]["app_id"], 787860)
+        self.assertEqual(found["suggested"]["steam"], "account")
+        self.assertEqual(found["steam"]["choices"]["account"], "")
+        self.assertIn("SteamStub", found["steam"]["choices"]["none"])
+        self.assertIn("SteamStub v3.1.2", " ".join(found["notes"]))
+
+        dest = port_setup.save(self.tmp / "port" / "work" / "app", settings(
+            self.game, exe=PROBE64.name, bits=64, files=[], steam="none"))
+        with mock.patch.object(port_setup.steamstub, "inspect", return_value=stub):
+            with self.assertRaisesRegex(port_setup.Problem, "Choose My Steam account"):
+                port_setup.build_port(dest, "iphone")
+        port_setup.save(dest, settings(self.game, exe=PROBE64.name, bits=64, files=[], steam="account", steam_app_id=228980))
+        with mock.patch.object(port_setup.steamstub, "inspect", return_value=stub):
+            with self.assertRaisesRegex(port_setup.Problem, "Rescan the game"):
+                port_setup.build_port(dest, "iphone")
+
+    def test_steamstub_protected_dll_is_handled(self):
+        shutil.copy(PROBE64, self.game)
+        shutil.copy(PROBE64, self.game / "Game.dll")
+        stub = {"protected": True, "supported": True, "version": "3.1.2", "app_id": 787860}
+        real = port_setup.intake
+
+        def fake(*args):
+            if args and args[0] == "--packer-stop":
+                return 0, "Game.dll is protected with SteamStub (copy protection). DAISY never removes or works around copy protection, so this program cannot be converted.", ""
+            return real(*args)
+
+        with mock.patch.object(port_setup.steamstub, "inspect", return_value=stub), \
+                mock.patch.object(port_setup, "intake", side_effect=fake):
+            found = port_setup.scan(self.game, PROBE64.name)
+        self.assertEqual(found["stop"], "")
+        self.assertEqual(found["steam"]["app_id"], 787860)
+        self.assertIn("Game.dll", " ".join(found["notes"]))
+
     def test_no_program(self):
         (self.game / "loader-test.exe").unlink()
         with self.assertRaisesRegex(SystemExit, "No Windows program"):
@@ -458,11 +514,11 @@ class BuildTest(Case):
                 for n in found:
                     (Path(args[1]) / f"{n}.dxbc").touch()
             else:
-                self.assertEqual(args[2:4], ["--sdk", "iphoneos"])
+                self.assertEqual(args[2:4], ["--sdk", sdk[0]])
                 (Path(args[1]) / "shaders.metallib").write_text(" ".join(found))
                 (Path(args[1]) / "shaders.json").write_text("{}")
             return mock.Mock(wait=lambda: int(name in fails), stdout=io.StringIO("500/900 compiled\n"))
-        library = self.tmp / "shaders11"
+        library, sdk = self.tmp / "shaders11", ["iphoneos"]
         with mock.patch.object(port_setup.subprocess, "Popen", tool), mock.patch.object(port_setup, "say") as say:
             fails.append("build_dx11lib.py")
             port_setup.game_shaders(self.tmp, port)             # a failure does not end the build, and is tried again
@@ -477,6 +533,14 @@ class BuildTest(Case):
             (self.game / "b.pak").write_bytes(b"2")
             port_setup.game_shaders(self.tmp, port)
             self.assertEqual((library / "shaders.metallib").read_text(), "ps_1 ps_2")
+            sdk[0] = "maccatalyst"                              # a Mac's library is its own, beside the iPhone's
+            for _ in range(2):
+                port_setup.game_shaders(self.tmp, port, target="mac")
+            self.assertEqual(ran[-2:], ["find_d3d11_shaders.py", "build_dx11lib.py"])
+            self.assertEqual(len(ran), 8)
+            self.assertTrue((self.tmp / "shaders11-mac" / "shaders.metallib").is_file())
+            self.assertTrue(library.exists())
+            sdk[0] = "iphoneos"
             found.clear()
             (self.game / "b.pak").write_bytes(b"33")
             port_setup.game_shaders(self.tmp, port)
@@ -540,6 +604,34 @@ class ProgressTest(Case):
 
     def read(self):
         return json.loads((self.dest / "progress.json").read_text())
+
+    def test_follows_a_64_bit_build(self):
+        """Its builder names every stage in other words, and keeps its objects in another folder."""
+        said, out = [], self.tmp / "out"
+        (out / "obj64_iphoneos").mkdir(parents=True)
+        with mock.patch.object(port_setup, "say", lambda *a: said.append(a)):
+            p = port_setup.Progress(out, 2, "blocks")
+            self.addCleanup(p.stop.set)
+            for text in ("Detected 64-bit Windows executable (PE32+ / w64).", "64-bit modules: engine.dll game.exe other.dll",
+                         "engine.dll: base 0x7178000000, lifted 248421 insns in 57782 blocks, 221 unlifted",
+                         "Game.exe: base 0x717b000000, lifted 2039342 insns in 445817 blocks", "Generated iOS Arm64 thunks for 51 w64 runtime files."):
+                p.line(text)
+            self.assertEqual([words for _, _, words in said], ["Translating the game", "Translated engine.dll", "Translated Game.exe"])
+            self.assertAlmostEqual(said[-1][1], 0.02 + 0.28 * 2 / 3)
+            for n in range(3):
+                (out / "obj64_iphoneos" / f"lift_{n}.o").touch()
+            os.utime(out / "obj64_iphoneos" / "lift_2.o", (1, 1))          # of an earlier build
+            p.line("Compiling 4 parts of the 64-bit guest code (iphoneos)...")
+            for _ in range(100):
+                if said[-1][0] == "compile":
+                    break
+                time.sleep(0.1)
+            self.assertEqual(said[-1], ("compile", 0.55, "Compiled 2 of 4 parts"))
+            p.line("Archived 64-bit guest code (iphoneos): /x/libGame.a")
+            self.assertTrue(p.stop.is_set())
+            self.assertEqual(said[-1][2], "Compressing the game files")
+            p.line("Generated 64-bit Xcode project: /x/Game.xcodeproj")
+            self.assertEqual(said[-1][2], "Building the app")
 
     def test_finishes(self):
         p = self.start()

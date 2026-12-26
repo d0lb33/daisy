@@ -116,6 +116,8 @@ int main(void) {
     s.hidden = 1; assert(pointer_mode(&s) == PointerFree);                              // a controller game's menus
     s.clipped = 1; memcpy(s.clip, (int32_t[]){0, 0, 1280, 720}, 16); assert(pointer_mode(&s) == PointerConfined);
     memcpy(s.clip, (int32_t[]){640, 360, 641, 361}, 16); assert(pointer_mode(&s) == PointerLocked);
+    memcpy(s.clip, (int32_t[]){639, 359, 641, 361}, 16); assert(pointer_mode(&s) == PointerLocked);   // SDL's relative mouse
+    memcpy(s.clip, (int32_t[]){638, 358, 642, 362}, 16); assert(pointer_mode(&s) == PointerConfined);
     s.hidden = 0; assert(pointer_mode(&s) == PointerConfined);
     s.hidden = 1; s.clipped = 0; assert(pointer_mode(&s) == PointerFree);
     for (int i = 0; i < 3; i++) pointer_set(&s, 640, 360, 1 + i * .016);

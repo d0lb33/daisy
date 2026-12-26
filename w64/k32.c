@@ -297,7 +297,7 @@ K(VirtualFree, int, uint64_t a, uint64_t n, uint32_t t) { if (getenv("W64_VA")) 
             if (e > s && mmap((void *)s, e - s, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) break; } ok = 1; break; } while (g_vatop && !g_va[g_vatop - 1].n) g_vatop--; pthread_mutex_unlock(&g_vam); return ok; }
 K(DisableThreadLibraryCalls, int, void *h) { return 1; }
 const char *w64_pgetenv(const char *); char **w64_penv(void); void w64_penv_changed(void);
-K(GetEnvironmentVariableA, uint32_t, const char *n, char *b, uint32_t c) { const char *v = w64_pgetenv(n); if (!v) { err(203); return 0; } return snprintf(b, c, "%s", v); }
+K(GetEnvironmentVariableA, uint32_t, const char *n, char *b, uint32_t c) { const char *v = w64_pgetenv(n); if (!v) { err(203); return 0; } uint32_t l = (uint32_t)strlen(v); if (l >= c) return l + 1; memcpy(b, v, l + 1); return l; }   /* too small a buffer: the size with the 0 (SDL asks with none first) */
 K(OutputDebugStringA, void, const char *s) { fprintf(stderr, "%s", s); }
 K(GetVersion, uint32_t, void) { return 0x4a61000a; }
 K(lstrcmpiA, int, const char *a, const char *b) { return strcasecmp(a, b); }
@@ -685,9 +685,12 @@ static int fnext(fobj *f, uint8_t *o, int w) { while (f->at < f->n) { const char
 static uint64_t ffirst(const char *n, uint8_t *o, int w) { char p[1024]; if (!hpath(n, p, 1024)) return ~0ull; fobj *f = calloc(1, sizeof *f); char *s = strrchr(p, '/'); snprintf(f->pat, 256, "%s", s ? s + 1 : p); if (s) { *s = 0; snprintf(f->dir, 1024, "%s", s == p ? "/" : p); } else strcpy(f->dir, ".");   /* "C:\*" is "/*": the directory is the root, not "" */ if (!strcmp(f->pat, "*.*")) strcpy(f->pat, "*"); f->d = daisy_mod_open(f->dir); if (!f->d) { free(f); err(3); return ~0ull; } flist(f); if (!fnext(f, o, w)) { for (int i = 0; i < f->n; i++) free(f->names[i]); free(f->names); daisy_mod_close(f->d); free(f); err(2); return ~0ull; } return (uint64_t)f; }
 K(FindFirstFileA, uint64_t, const char *n, uint8_t *o) { return ffirst(n, o, 0); }
 K(FindFirstFileW, uint64_t, const uint16_t *n, uint8_t *o) { char b[1024]; return wide(n, b, 1024) ? ffirst(b, o, 1) : ~0ull; }
-K(FindNextFileA, int, fobj *f, uint8_t *o) { return fnext(f, o, 0); }
-K(FindNextFileW, int, fobj *f, uint8_t *o) { return fnext(f, o, 1); }
-K(FindClose, int, fobj *f) { for (int i = 0; i < f->n; i++) free(f->names[i]); free(f->names); daisy_mod_close(f->d); free(f); return 1; }
+/* a search that found nothing gave INVALID_HANDLE_VALUE, and programs close it all the same (Farming Simulator 2019):
+   0 and ERROR_INVALID_HANDLE, as on Windows */
+static int nofind(const fobj *f) { if ((uint64_t)f + 1 > 0x10000) return 0; err(6); return 1; }
+K(FindNextFileA, int, fobj *f, uint8_t *o) { return nofind(f) ? 0 : fnext(f, o, 0); }
+K(FindNextFileW, int, fobj *f, uint8_t *o) { return nofind(f) ? 0 : fnext(f, o, 1); }
+K(FindClose, int, fobj *f) { if (nofind(f)) return 0; for (int i = 0; i < f->n; i++) free(f->names[i]); free(f->names); daisy_mod_close(f->d); free(f); return 1; }
 K(GetFullPathNameW, uint32_t, const uint16_t *n, uint32_t c, uint16_t *o, uint16_t **fp) { char b[1024], t[1100]; if (!wide(n, b, 1024)) return 0; int k = w64_fullpath(b, t, 1100); if (!o || c <= (uint32_t)k) return k + 1; w_KERNEL32_MultiByteToWideChar(65001, 0, (uint8_t *)t, -1, o, c); if (fp) { uint16_t *r = o; for (uint16_t *q = o; *q; q++) if (*q == '\\') r = q + 1; *fp = r; } return k; }
 K(GetTempPathW, uint32_t, uint32_t n, uint16_t *o) { char t[200]; int k = tmpw(t, sizeof t); if (!o || (uint32_t)k + 1 > n) return k + 1; return w_KERNEL32_MultiByteToWideChar(65001, 0, (uint8_t *)t, -1, o, n) - 1; }
 K(GetCurrentDirectoryW, uint32_t, uint32_t n, uint16_t *o) { return w_KERNEL32_MultiByteToWideChar(65001, 0, (uint8_t *)w64_cwdwin(), -1, o, n) - 1; }
@@ -835,6 +838,7 @@ K(GetEnvironmentVariableW, uint32_t, const uint16_t *n, uint16_t *o, uint32_t c)
 K(SetEnvironmentVariableW, int, const uint16_t *n, const uint16_t *v) { char a[256], b[2048]; if (!wide(n, a, 256)) return 0; int r = !v ? !unsetenv(a) : wide(v, b, 2048) && !setenv(a, b, 1); w64_penv_changed(); return r; }
 K(ExpandEnvironmentStringsW, uint32_t, const uint16_t *s, uint16_t *o, uint32_t n) { uint32_t l = w_KERNEL32_lstrlenW(s); if (o && l < n) memcpy(o, s, l * 2 + 2); return l + 1; }
 K(SetCurrentDirectoryW, int, const uint16_t *p) { char b[1024], q[1024]; return wide(p, b, 1024) && hpath(b, q, 1024) && !chdir(q); }
+K(FindFirstFileExA, uint64_t, const char *n, int l, uint8_t *o, int s, void *f, uint32_t fl) { return w_KERNEL32_FindFirstFileA(n, o); }
 K(FindFirstFileExW, uint64_t, const uint16_t *n, int l, uint8_t *o, int s, void *f, uint32_t fl) { return w_KERNEL32_FindFirstFileW(n, o); }
 K(GetFileTime, int, uint64_t h, uint64_t *a, uint64_t *b, uint64_t *c) { struct stat s; if (fstat(FD(h), &s)) { herr(); return 0; } if (a) *a = ft(s.st_ctime); if (b) *b = ft(s.st_atime); if (c) *c = ft(s.st_mtime); return 1; }
 K(SetFileTime, int, uint64_t h, void *a, void *b, const uint64_t *c) { if (c) { struct timeval t[2]; t[0].tv_sec = t[1].tv_sec = (time_t)((*c - 116444736000000000ull) / 10000000); t[0].tv_usec = t[1].tv_usec = 0; futimes(FD(h), t); } return 1; }
@@ -1055,7 +1059,37 @@ K(PeekNamedPipe, int, void *h, void *b, uint32_t n, uint32_t *r, uint32_t *a, ui
         if (b && n && av) { ssize_t k = recv(fd, b, n, MSG_PEEK | MSG_DONTWAIT); if (k < 0 && S_ISFIFO(st.st_mode)) k = 0; if (r) *r = k > 0 ? (uint32_t)k : 0; }
         if (!av && S_ISSOCK(st.st_mode)) { char c; if (recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0) { if (a) *a = 0; err(109); return 0; } } } }
     if (a) *a = (uint32_t)av; return 1; }
-K(CreateProcessW, int, void *a, void *b, void *c, void *d, int e, uint32_t f, void *g, void *h, void *i, void *j) { err(50); return 0; }
+/* A program that starts itself again, as games do after a change of display settings: the Mac app is started again with the
+   same options. 0 for any other program, and on iOS, where an app cannot start one. */
+#if !TARGET_OS_IOS || TARGET_OS_MACCATALYST
+#include <mach-o/dyld.h>
+#include <spawn.h>
+extern char **environ;
+static const char *cmd_word(const char *s, char *o, size_t n) {   /* one word of a command line, as Windows splits it but for \" */
+    size_t k = 0; int q = 0; while (*s == ' ' || *s == '\t') s++; if (!*s) return 0;
+    for (; *s && (q || (*s != ' ' && *s != '\t')); s++) if (*s == '"') q = !q; else if (k + 1 < n) o[k++] = *s;
+    o[k] = 0; return s; }
+int w64_start_again(const char *app, const char *cmd, void *pi) {
+    char w[2048], me[2048], *args[64]; int n = 0; uint32_t size = sizeof me; const char *s = cmd ? cmd_word(cmd, w, sizeof w) : 0;
+    if (app) snprintf(w, sizeof w, "%s", app); else if (!s) return 0;
+    const char *b = w; for (const char *p = w; *p; p++) if (*p == '\\' || *p == '/') b = p + 1;
+    if (!w64_main || strcasecmp(b, w64_main->name) || _NSGetExecutablePath(me, &size)) return 0;
+    args[n++] = me; while (s && n < 63 && (s = cmd_word(s, w, sizeof w))) args[n++] = strdup(w); args[n] = 0;
+#if TARGET_OS_MACCATALYST       /* the options go as the app host takes them (ios/AppHost64.m), and the launcher plays at once */
+    char all[4096] = ""; for (int i = 1; i < n; i++) { if (i > 1) strlcat(all, ",", sizeof all); strlcat(all, args[i], sizeof all); }
+    setenv("W64_ARGS", all, 1); setenv("DAISY_START_AGAIN", "1", 1);
+#endif
+    pid_t pid = 0; int e = posix_spawn(&pid, me, 0, 0, args, environ); for (int i = 1; i < n; i++) free(args[i]);
+    fprintf(stderr, "w64: the program starts itself again: %s\n", e ? strerror(e) : "done"); if (e) return 0;
+    if (pi) { void *w64_native_fn(const char *, const char *); WINAPI64 void *(*ev)(void *, int, int, const char *) = w64_native_fn("KERNEL32.dll", "CreateEventA");
+        void *h[2] = {ev ? ev(0, 1, 0, 0) : 0, ev ? ev(0, 1, 0, 0) : 0}; uint32_t id[2] = {(uint32_t)pid, (uint32_t)pid}; memcpy(pi, h, 16); memcpy((char *)pi + 16, id, 8); }
+    return 1; }
+#else
+int w64_start_again(const char *app, const char *cmd, void *pi) { return 0; }
+#endif
+K(CreateProcessW, int, const uint16_t *a, const uint16_t *b, void *c, void *d, int e, uint32_t f, void *g, void *h, void *i, void *j) {
+    char t[2][2048]; const uint16_t *in[2] = {a, b}; for (int k = 0; k < 2; k++) if (in[k]) w_KERNEL32_WideCharToMultiByte(65001, 0, in[k], -1, (uint8_t *)t[k], sizeof t[k], 0, 0);
+    if (w64_start_again(a ? t[0] : 0, b ? t[1] : 0, j)) return 1; err(50); return 0; }
 K(OpenProcess, void *, uint32_t a, int i, uint32_t p) { if (p == (uint32_t)getpid()) return (void *)-1; err(5); return 0; }   /* this process: steam_api.dll checks "Steam" is alive this way */
 K(ReadConsoleW, int, void *h, uint16_t *o, uint32_t n, uint32_t *r, void *c) { char b[512]; if (!fgets(b, n < 512 ? n : 512, stdin)) { *r = 0; return 1; } int k = 0; for (; b[k]; k++) o[k] = (uint8_t)b[k]; *r = k; return 1; }
 

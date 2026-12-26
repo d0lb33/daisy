@@ -35,7 +35,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
   -sdk iphoneos CODE_SIGNING_ALLOWED=NO build
 ```
 
-For a Steam game that requires Steam at launch, add `--provision-steam` to verify ownership with Steam running and signed in on your Mac (or `--prepare-wifi` for live verification over Wi-Fi). Without either, Steam calls fail straight away: the build tool warns, and when the game stops the app shows why. Pass `--steam-appid 0` for a Steam game that runs without Steam. `--steam none`, `account` or `game` picks what answers Steam calls in one option ([the three choices](WINDOWS-GAME-PORTING.md#use-the-transplant-app-instead)).
+For a 32-bit Steam game that requires Steam at launch, add `--provision-steam` to verify ownership with Steam running and signed in on your Mac (or `--prepare-wifi` for live verification over Wi-Fi). For a 64-bit Steam game, use `--steam account`; the build verifies ownership with Steam on this Mac before translating. Without a profile, Steam calls fail straight away: the build tool warns, and when the game stops the app shows why. Pass `--steam-appid 0` for a Steam game that runs without Steam. `--steam none`, `account` or `game` picks what answers Steam calls in one option ([the three choices](WINDOWS-GAME-PORTING.md#use-the-transplant-app-instead)).
 
 The build tool's own checks run without Xcode: `python3 -m unittest discover -s tests/ios -v`.
 
@@ -66,7 +66,7 @@ If you want to test the AOT memory layout, PE loader, and GUI/touch/storage pipe
 
 ## On a Mac
 
-`--sdk maccatalyst --build` makes the iPhone and iPad app into a Mac app, with Mac Catalyst. It is new and takes PE32 only. The game code, the settings, the mods, the logs and the launcher are the ones of the iOS app, and everything is native ARM64: no Rosetta. The Mac app from `tools/build.py` stays the compatibility check, because it can run the game's x86 code as it is.
+`--sdk maccatalyst --build` makes the iPhone and iPad app into a Mac app, with Mac Catalyst. It is new, and takes 32-bit and 64-bit programs. The game code, the settings, the mods, the logs and the launcher are the ones of the iOS app, and everything is native ARM64: no Rosetta. The Mac app from `tools/build.py` stays the compatibility check, because it can run the game's x86 code as it is.
 
 ```bash
 python3 tools/build_ios.py /path/to/Game work/mac @games/simpsons-hit-and-run.args \
@@ -76,12 +76,15 @@ open work/mac/Derived/Build/Products/Release-maccatalyst/SimpsonsHitAndRun.app
 
 - Give it a bundle ID of its own, so its files and saves are apart from other builds. They are in `~/Library/Containers/<bundle ID>/Data`: the game under `Library/Application Support`, the logs in `Documents/DAISY Logs`.
 - The app runs in the Mac's sandbox and is signed for the Mac that built it. Another Mac needs a build signed with a Developer ID.
-- Shader libraries are per platform. `--shader-recipes` compiles them for Catalyst, and an iOS `shaders.metallib` does not load.
+- Shader libraries are per platform. `--shader-recipes` compiles them for Catalyst, and an iOS `shaders.metallib` does not load. For Direct3D 11 use `tools/build_dx11lib.py --sdk maccatalyst`. `tools/port_setup.py build --for mac` does this for both kinds of game, and keeps the 64-bit library in `shaders11-mac`. `tools/convert_learned_stages.py --sdk maccatalyst` makes the geometry stages. Those are iOS libraries, because Apple's converter has no Catalyst target, and Catalyst loads them.
 - The on-screen controls start hidden. The gear shows them.
-- A game that takes the mouse holds the pointer in its window. **Control+Command** frees it, and a click on the game gives it back. **Command+comma** opens the settings sheet, which also frees the pointer while it is open. Both work with an iPad's keyboard too, in 32-bit games.
-- UIKit on a Mac cancels a key press that no view takes. `pe2_ios_handle_presses` therefore keeps the presses the game uses to itself.
+- A game that takes the mouse holds the pointer in its window. **Control+Command** frees it, and a click on the game gives it back. **Command+comma** opens the settings sheet, which also frees the pointer while it is open. Both work with an iPad's keyboard too, in 32-bit games. `ios/CatalystMouse.inc` does this for 32-bit programs and `w64/mac_pointer.h` for 64-bit ones.
+- UIKit on a Mac cancels a key press that no view takes. `pe2_ios_handle_presses` and `w64_ios_handle_presses` therefore keep the presses the game uses to themselves.
+- A 64-bit game that starts itself again after a change of its display settings gets a new copy of the app, which plays at once. An iPhone or iPad cannot do that, so the app closes there.
+- A 64-bit game that does not take a new window size keeps its picture and its shape, with bars beside it, until it starts again.
+- `tools/port_setup.py build --for desktop` makes the older Mac app of a 64-bit game with `tools/daisy64.py`. It has no launcher and no shaders built in, and makes each one the first time the game draws with it.
 
-The Simpsons: Hit & Run has run this way in a scripted test on a Mac with its screen locked: key events took it through the menus, on foot into level 1, to a saved game and back to it after a relaunch, at 60 fps. The pictures checked were the frames the game drew. Not done yet: watching it on a lit screen, holding the mouse pointer for a game that turns its camera with it, a check with a controller, full screen, and 64-bit programs, which need their Direct3D 11 shaders built for Catalyst.
+The Simpsons: Hit & Run has run this way in a scripted test on a Mac with its screen locked: key events took it through the menus, on foot into level 1, to a saved game and back to it after a relaunch, at 60 fps. The pictures checked were the frames the game drew. Not done yet: watching it on a lit screen, holding the mouse pointer for a game that turns its camera with it, a check with a controller, and full screen.
 
 ## 64-bit Windows (`PE32+` / `w64`) on iPadOS & iPad Simulator
 
@@ -147,7 +150,7 @@ Three things are not made on the device:
 - Shaders that the game compiles from HLSL text while it runs (`D3DCompile`). That needs a compiler the iOS app does not have.
 - Direct3D 12 shaders.
 
-Shaders built into the app avoid the waits of the first run. `tools/port_setup.py`, and so the Transplant app, does this in every 64-bit build: `tools/find_d3d11_shaders.py` searches the game's files, and what it finds goes in as `shaders11` in the port folder. It searches again when the game folder changes. It finds bytecode that is stored as it is, in a ZIP file, in a zlib stream or in Unity's files. It does not find it in encrypted files or in ones packed another way (Oodle, LZMA, LZX), and it leaves a game with more than 25,000 shaders to the device. Name a `--d3d11-shaders` folder in the port's `options.args` to use your own instead.
+Shaders built into the app avoid the waits of the first run. `tools/port_setup.py`, and so the Transplant app, does this in every 64-bit build: `tools/find_d3d11_shaders.py` searches the game's files, and what it finds goes in as `shaders11` in the port folder. It searches again when the game folder changes. It finds bytecode that is stored as it is, in a ZIP file, in a zlib or LZMA stream or in Unity's files. It does not find it in encrypted files or in ones packed another way (Oodle, LZX), and it leaves a game with more than 25,000 shaders to the device. Name a `--d3d11-shaders` folder in the port's `options.args` to use your own instead.
 
 By hand, and for the geometry and tessellation stages of a Unity game, which need a Mac run:
 
@@ -157,6 +160,8 @@ python3 tools/build_dx11lib.py work/dxbc work/shaders --sdk iphoneos --jobs 8
 python3 tools/convert_learned_stages.py /path/to/mac/learn work/shaders/sc --sdk iphoneos --stages work/dxbc
 python3 tools/build_ios.py ... --sdk iphoneos --d3d11-shaders work/shaders
 ```
+
+A pipeline, which joins a vertex and a pixel shader with the state of a draw, takes 5 to 50 ms the first time it is needed. It cannot be made with the app, because only the running game says which ones it uses. Each one is written down (`w64/d3d11_pipes.h`), and later runs make them again in the background while the game loads. The log says `d3d11: preparing … pipelines from earlier runs`.
 
 Pixel and compute shaders are compiled with relaxed maths, which Direct3D 11 allows and which lets the GPU join and drop operations. Vertex shaders keep exact maths: a game often draws a triangle in two passes, and both must put it in the same place.
 
@@ -171,13 +176,15 @@ There is no Steam client on iOS, so `w64/steam_none.c` answers for `steam_api64.
 - `--steam account --steam-appid <ID>`: Steam on the Mac, open and signed in, confirms during the build that the account owns the game. The app then keeps that profile in the Keychain (`ios/SteamProfile.m`), and `w64/steam_account.c` answers as Steam does offline. The player is known and owns this game. There are no friends, achievements, cloud saves, DLC or online servers, and no ticket is made up.
 - Without it, starting Steam fails, nobody is signed in and nothing is owned. A game that continues without Steam runs; one that requires it stops.
 
+A 64-bit program protected with SteamStub v3 needs `--steam account`. Transplant verifies ownership first, then unpacks working copies of the executable and any protected DLLs under the build output for translation; the game folder is not changed. Supported versions are x64 3.0.0, 3.1.0 and 3.1.2.
+
 `--prepare-wifi` and `--steam game` are for 32-bit programs. `tests/ios/steam64.sh <booted simulator UDID> <App ID you own>` checks both cases with a small program.
 
 ## Scope & License
 
 - **32-bit Windows (`x86` → `arm64`):** Supported end-to-end via `pe2mac/lift_a64.py`, `ios/`, and `tools/build_ios.py` (including Keychain-backed `--provision-steam` and `--prepare-wifi`).
-- **64-bit Windows (`PE32+` / `w64` → `arm64`):** Supported end-to-end in `tools/build_ios.py` (`--sdk iphoneos | iphonesimulator | both`) via `pe2mac/lift_a64.py`, `tools/a64thunks.py`, iOS-ported `w64/`, and `ios/AppHost64.m` (D3D9/D3D11/D3D12, GDI/GDI+, WASAPI/WinMM, XInput). Desktop OpenGL (WGL) is not supported yet. A Unity game runs on an iPhone at the default module addresses ([results](../games/README.md)).
-- **License:** Inherited from upstream DAISY (**PolyForm Noncommercial 1.0.0**). Personal/non-commercial use only; never redistribute game assets or bypass copy protection/DRM.
+- **64-bit Windows (`PE32+` / `w64` → `arm64`):** Supported end-to-end in `tools/build_ios.py` (`--sdk iphoneos | iphonesimulator | both`) via `pe2mac/lift_a64.py`, `tools/a64thunks.py`, iOS-ported `w64/`, and `ios/AppHost64.m` (D3D9/D3D11/D3D12, GDI/GDI+, WASAPI/WinMM, XInput), with Keychain-backed Steam ownership verification through `--steam account`. Desktop OpenGL (WGL) is not supported yet. A Unity game runs on an iPhone at the default module addresses ([results](../games/README.md)).
+- **License:** Inherited from upstream DAISY (**PolyForm Noncommercial 1.0.0**). Personal/non-commercial use only; never redistribute game assets or bypass copy protection/DRM. SteamStub unpacking is only for games you own, after Steam confirms ownership.
 
 ### Keeping game files out of the app
 

@@ -13,7 +13,8 @@ import sys
 import tempfile
 
 
-OS = {"iphoneos": "1", "iphonesimulator": "3"}   # Apple's converter's numbers for the systems
+# Apple's converter's numbers for the systems. It has none for Mac Catalyst, which loads what is made for iOS.
+OS = {"iphoneos": "1", "iphonesimulator": "3", "maccatalyst": "1"}
 
 
 def fnv(b):

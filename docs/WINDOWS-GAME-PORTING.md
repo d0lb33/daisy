@@ -82,7 +82,7 @@ intake_dir="$(mktemp -d "$HOME/Downloads/daisy-intake.XXXXXXXX")"
 python3 -m json.tool "$intake_dir/result.json"
 ```
 
-Unpacking can stop when the game's EXE is locked by Steam's DRM (SteamStub). Another route gives the same EXE and does not change that.
+Unpacking can stop when the game's EXE is locked by Steam's DRM (SteamStub). Another route gives the same EXE and does not change that. In Transplant, a 64-bit SteamStub v3 program can be built with the Steam account option: ownership is verified first, then working copies of the executable and any protected DLLs are unpacked in the build folder.
 
 **Route 3: run the installer through DAISY.** If the log says `converting the installer itself`, the chosen program is Setup.exe and not the game. Dropping Setup.exe on DAISY then makes a Mac app of the installer. Run it, choose an install path, and look for the installed game under that app's data folder, which `Contents/Resources/daisy-root` names. If the installer does not start or finish, use route 4.
 
@@ -227,6 +227,10 @@ Test with `tests/pe32/resize.sh` on an ARM64 Mac with a GUI session. Check a wid
 
 For a PE32+ game built with `tools/daisy64.py`, add `--retina` and select the desired resolution in the game. The option enables the Mac app's high-resolution mode and sets `W64_RETINA=1` in its launch environment. When repackaging, preserve both `NSHighResolutionCapable` and the `LSEnvironment` entries before signing. When testing the bare binary, set `W64_RETINA=1` yourself.
 
+A 1920 × 1080 window is then only 960 × 540 points. `--scale 1.5` (`W64_SCALE=1.5`) takes any number from 1 to 2: at 1.5 the same window is 1280 × 720 points, and an 1800 × 1169 screen has room for every size up to 2560 × 1440. For a build with `port_setup.py`, put such options in `mac.args` in the port folder, one word on a line.
+
+On a Mac with a notch the program's screen begins below the menu bar, so a full-screen game keeps its first lines.
+
 The runtime takes its scale from the primary display at launch. On a 2× display a 2560 × 1440 client occupies 1280 × 720 Mac points. On a 1× display it still needs 2560 × 1440 points. Choose a smaller mode if necessary. Relaunch after changing primary displays. The existing single-display model cannot switch scales per window. Disabled by default.
 
 Check the D3D11 log for the requested swap chain, window size in points, backing dimensions and final IOSurface. Compare the same scene at both resolutions. Check menu clicks near opposite edges and after moving the window. Run `tests/w64/retina.sh` for coordinate checks and `tests/w64/context_views.sh` for a translated Windows probe and app metadata checks.
@@ -322,7 +326,7 @@ ipa="$work/$name-$number.ipa"
 | Fast simulator iteration | `--sdk iphonesimulator --build` | Simulator Release app only |
 | Unsigned device export | `--sdk iphoneos --ipa /new/path/Game.ipa` | Device Release app, verified archive, checksum and symbols |
 | Small IPA for repeated device installs | `--external-data --game-zip /new/path/Files.zip --ipa /new/path/Game.ipa` | IPA without game files, plus the zip it [plays from or installs](IOS.md#keeping-game-files-out-of-the-app). Later builds omit `--game-zip` |
-| The same app on a Mac (PE32, new) | `--sdk maccatalyst --build --bundle-id <its own ID>` | [Mac Catalyst app](IOS.md#on-a-mac) in the sandbox, signed for this Mac only |
+| The same app on a Mac (new) | `--sdk maccatalyst --build --bundle-id <its own ID>` | [Mac Catalyst app](IOS.md#on-a-mac) in the sandbox, signed for this Mac only |
 | Both targets in one run | `--sdk both --build --ipa /new/path/Game.ipa` | Two Release apps and the device archive |
 
 For a **single SDK** the project lives directly in `$out`. For **both SDKs**, PE32 has independent projects at `$out/iphoneos` and `$out/iphonesimulator`. PE32+ has one project at `$out` with SDK-specific guest archives. Each product is at `<project directory>/Derived/Build/Products/Release-<sdk>/<name>.app`. The device and simulator use different Mach-O platforms even on the same ARM64 CPU. Build against the correct SDK. Relabeling device objects can conceal an ABI mismatch.
@@ -351,13 +355,15 @@ Store data, profiles, generated files and DerivedData separately for each title.
 - **This Mac**, **iPhone and iPad** and **Separate App** choose what is built. iPhone and iPad makes a `.transplant` file for [the Transplant app of many games](IOS.md#many-games-in-one-app), in `packages/` of the same title, and a new build replaces it. **Send** then sends it with its zip [over the air to a paired device](IOS.md#sending-games-from-the-mac), or shares it with AirDrop. Separate App makes an IPA of only this game. The Transplant app takes 64-bit games, games with a 32-bit launcher, and the same Steam settings as a separate app. This Mac is for 32-bit games only.
 - 64-bit games build as a separate app for iPhone and iPad only. The d3d8to9 bridge and Unity's geometry and tessellation shaders still need the commands in this guide.
 
-**Steam** has three choices. A 64-bit game has the first two. They are `--steam none`, `account` and `game` of `tools/build_ios.py`.
+**Steam** has three choices. They are `--steam none`, `account` and `game` of `tools/build_ios.py`.
 
 | Choice | What answers the game's Steam calls |
 |---|---|
 | No Steam | Transplant's stand-in, without an account |
-| My Steam account | Transplant's Steam support, after Steam on this Mac confirms ownership. This runs before translation, so Steam must be open and signed in when the build starts |
-| The game's own Steam files | The `steam_api.dll` in the game folder, translated as it is. Valve's original expects the Steam program, which iOS does not have. Files of the Steam program itself, such as `steamclient.dll`, are listed and stay out unless you switch them on |
+| My Steam account | Transplant's Steam support, after Steam on this Mac confirms ownership. This runs before translation, so Steam must be open and signed in when the build starts. Available for 32-bit and 64-bit games |
+| The game's own Steam files | The `steam_api.dll` in the game folder, translated as it is. Valve's original expects the Steam program, which iOS does not have. Files of the Steam program itself, such as `steamclient.dll`, are listed and stay out unless you switch them on. 32-bit games only |
+
+A 64-bit game protected with SteamStub v3 needs **My Steam account**. Transplant verifies ownership with Steam first, then unpacks working copies of the executable and any protected DLLs under the build output; the game folder is not changed.
 
 ## 5. Run an isolated simulator test
 

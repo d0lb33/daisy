@@ -28,7 +28,7 @@ typedef struct w64win { uint32_t magic; W64HostWin *win; wndproc proc; int lcw, 
 #include <ctype.h>
 void *w64_native_fn(const char *, const char *); extern const w64_mod *w64_main; static const uint8_t *w_base(void) { return (const uint8_t *)(w64_main ? w64_main->base : 0); }
 static w64win *g_w[NWIN]; static int g_nw; static msg64 g_q[4096]; static uint32_t g_qr, g_qw; static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER; static int g_quit = -1; static uint8_t g_key[256]; static double g_mx, g_my; static int g_ox, g_oy;   /* the pointer in its window, and that window's place on the screen (iOS) */
- static int g_hide, g_raw; static w64win *g_focus;
+ static int g_hide, g_nocurs, g_raw; static w64win *g_focus;   /* g_nocurs: SetCursor(NULL), which hides the pointer as ShowCursor does */
 static struct { int32_t dx, dy; uint32_t btn, wheel, vk, scan, up, kind; } g_rawq[256]; static uint32_t g_rawn;
 #define U(n, r, ...) W64(user32, n, r, __VA_ARGS__)
 #define BOTH(n, r, args, body) W64(user32, n##A, r, args) body W64(user32, n##W, r, args) body
@@ -133,18 +133,21 @@ static int hid_to_mac(UIKeyboardHIDUsage u) {
     }
 }
 
-void w64_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down) {
-    w64win *w = input_window();
-    if (!w) return;
+/* YES: they are the program's. UIKit on a Mac cancels a key press that no view takes, so its host keeps those to itself. */
+BOOL w64_ios_handle_presses(NSSet<UIPress *> *presses, BOOL down) {
+    w64win *w = input_window(); BOOL all = YES;
+    if (!w) return NO;
     for (UIPress *p in presses) {
-        UIKey *k = p.key; if (!k) continue;
-        int mc = hid_to_mac(k.keyCode); if (mc < 0) continue;
+        UIKey *k = p.key; if (!k) { all = NO; continue; }
+        if (k.modifierFlags & UIKeyModifierCommand && down) { all = NO; continue; }   /* the system's own, as Command+Q */
+        int mc = hid_to_mac(k.keyCode); if (mc < 0) { all = NO; continue; }
         if (down && k.characters.length) {
             unichar ch = [k.characters characterAtIndex:0];
             g_typed[mc & 127] = (ch >= 32 && ch < 0xf700 && ch != 127) ? (uint16_t)ch : 0;
         }
         keyev(w, mc, down ? 1 : 0, 0);
     }
+    return all;
 }
 /* A key of the on-screen keyboard or its toolbar (ios/TouchController.m). ch is the character typed with it, or 0 to let
    TranslateMessage find one; vk is 0 for a character no key has. */
@@ -164,11 +167,22 @@ static int daisy_lines(void) { return 720; }
 static uint64_t daisy_frames(void) { return 0; }
 #endif
 static _Atomic uint64_t g_hostsize;   /* the app's view in points, width << 32 | height; read from any thread */
+static _Atomic uint64_t g_kept;       /* the size of a program that did not take another one (w64_ios_keep_size), or 0 */
+#include "picture.h"
+#include <stdatomic.h>
 CGSize w64_ios_guest(void) {
+    uint64_t kept = g_kept; if (kept) return CGSizeMake(kept >> 32, (uint32_t)kept);
     uint64_t v = g_hostsize; double w = v >> 32, h = (uint32_t)v;
     if (!v) { CGSize s = UIScreen.mainScreen.bounds.size; w = MAX(s.width, s.height); h = MIN(s.width, s.height); }   /* before the view is laid out: landscape */
     double k = daisy_lines() / MAX(1, MIN(w, h)); return CGSizeMake(2 * lround(w * k / 2), 2 * lround(h * k / 2)); }
 static void ios_relayout(UIView *host) { for (UIView *v in host.subviews) [v setNeedsLayout]; }
+static PictureRect ios_picture(CGSize b) { uint64_t k = g_kept; return picture_fit(b.width, b.height, k >> 32, (uint32_t)k); }
+CGRect w64_ios_picture(CGRect b) { PictureRect r = ios_picture(b.size); return CGRectMake(b.origin.x + r.x, b.origin.y + r.y, r.w, r.h); }
+/* The program goes on drawing w by h whatever the view's size becomes. Its window has to stay that size too: told another
+   one it would not draw to, it placed its buttons by the one and drew them by the other (Farming Simulator 2019). */
+void w64_ios_keep_size(int w, int h) {
+    uint64_t none = 0; if (w < 1 || h < 1 || !atomic_compare_exchange_strong(&g_kept, &none, (uint64_t)(uint32_t)w << 32 | (uint32_t)h)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ ios_relayout(w64_ios_host_view()); }); }
 /* called by the app host whenever its view has a new size */
 void w64_ios_host_sized(UIView *host) {
     CGSize s = host.bounds.size; if (s.width < 1 || s.height < 1) return;
@@ -176,7 +190,7 @@ void w64_ios_host_sized(UIView *host) {
     static int once; if (!once++) [NSNotificationCenter.defaultCenter addObserverForName:@"DaisyResolutionChanged" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { ios_relayout(w64_ios_host_view()); }];
 }
 /* a dialog's place, from the program's pixels to points */
-CGRect w64_ios_rect(int x, int y, int w, int h) { CGSize g = w64_ios_guest(); uint64_t v = g_hostsize; double k = v && g.width > 0 ? (v >> 32) / g.width : 1; return CGRectMake(x * k, y * k, w * k, h * k); }
+CGRect w64_ios_rect(int x, int y, int w, int h) { CGSize g = w64_ios_guest(); uint64_t v = g_hostsize; PictureRect r = ios_picture(CGSizeMake(v >> 32, (uint32_t)v)); double k = v && g.width > 0 ? r.w / g.width : 1; return CGRectMake(r.x + x * k, r.y + y * k, w * k, h * k); }
 
 /* ---- what the program's cursor calls ask of a finger and of an iPad's mouse (w64/pointer_state.h) */
 #include "pointer_state.h"
@@ -189,7 +203,7 @@ __attribute__((weak)) int daisy_covered(void) { return 0; }   /* the settings sh
 #endif
 static void pointer_update(void) {
     static int was;
-    pthread_mutex_lock(&g_seen_lock); g_seen.hidden = g_hide; int m = pointer_mode(&g_seen), now = m * 2 + (g_hide != 0), new = now != was; was = now; g_mode = m; pthread_mutex_unlock(&g_seen_lock);
+    pthread_mutex_lock(&g_seen_lock); g_seen.hidden = g_hide || g_nocurs; int m = pointer_mode(&g_seen), now = m * 2 + (g_seen.hidden != 0), new = now != was; was = now; g_mode = m; pthread_mutex_unlock(&g_seen_lock);
     if (new) dispatch_async(dispatch_get_main_queue(), ^{ pointer_apply(); }); }
 static int pointer_held(void) { pthread_mutex_lock(&g_seen_lock); int p = pointer_point(&g_seen); pthread_mutex_unlock(&g_seen_lock); return p; }
 /* movement without a place: a finger's drag or a locked mouse while the program holds the pointer */
@@ -202,9 +216,13 @@ static void pointer_turn(double dx, double dy) {
 static void pointer_button(w64win *w, int b, int down, int twice) {
     static const uint32_t m[] = {0x201, 0x204, 0x207}, raw[] = {1, 4, 0x10}, vk[] = {1, 2, 4};
     mouse(w, m[b] + (down ? twice ? 2 : 0 : 1), (int)vk[b], down, raw[b] << !down, 0); }
+int w64_ios_wants_lock(void) { return g_mode == PointerLocked && !daisy_covered(); }
+#if TARGET_OS_MACCATALYST
+#include "mac_pointer.h"
+static void pointer_apply(void) { mac_start(); mac_hold(); for (UIView *v in w64_ios_host_view().subviews) for (id<UIInteraction> i in v.interactions) if ([i isKindOfClass:UIPointerInteraction.class]) [(UIPointerInteraction *)i invalidate]; }
+#else
 /* iPadOS has given the pointer to this app: UIKit reports no movement then, and GCMouse does */
 static int pointer_locked(void) { return w64_ios_host_view().window.windowScene.pointerLockState.locked; }
-int w64_ios_wants_lock(void) { return g_mode == PointerLocked && !daisy_covered(); }
 static void mouse_found(GCMouse *found) {
     GCMouseInput *in = found.mouseInput; if (!in) return;
     in.mouseMovedHandler = ^(GCMouseInput *i, float dx, float dy) { if (pointer_locked()) pointer_turn(dx, -dy); };
@@ -222,13 +240,14 @@ static void pointer_apply(void) {   /* main thread */
         [NSNotificationCenter.defaultCenter addObserverForName:@"DaisyCovered" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { pointer_apply(); }]; }
     [host.window.rootViewController setNeedsUpdateOfPrefersPointerLocked];
     for (UIView *v in host.subviews) for (id<UIInteraction> i in v.interactions) if ([i isKindOfClass:UIPointerInteraction.class]) [(UIPointerInteraction *)i invalidate]; }
+#endif
 
 @interface W64View : UIView <UIPointerInteractionDelegate> { @public w64win *w; int rightDown; CGPoint lastPt; int hasLast; FingerMouse finger; UITouch *first; int ticking, mouseDown; }
 - (void)setupGestures;
 @end
 @implementation W64View
 /* a program that hides its cursor hides the iPad's arrow too; any other keeps the system's */
-- (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)i styleForRegion:(UIPointerRegion *)r { return g_hide ? UIPointerStyle.hiddenPointerStyle : nil; }
+- (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)i styleForRegion:(UIPointerRegion *)r { return g_hide || g_nocurs ? UIPointerStyle.hiddenPointerStyle : nil; }
 - (void)setupGestures {
     UIPointerInteraction *pi = [[UIPointerInteraction alloc] initWithDelegate:self]; [self addInteraction:pi]; [pi release];
     UIHoverGestureRecognizer *hv = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(onHover:)];
@@ -240,15 +259,15 @@ static void pointer_apply(void) {   /* main thread */
 }
 - (CGPoint)mapPoint:(CGPoint)p {
     if (!w) return p;
-    CGSize b = self.bounds.size;
-    double gx = b.width > 0 ? p.x * (double)(w->rw > 0 ? w->rw : b.width) / b.width : p.x;
-    double gy = b.height > 0 ? p.y * (double)(w->rh > 0 ? w->rh : b.height) / b.height : p.y;
-    return CGPointMake(gx, gy);
+    CGSize b = self.bounds.size; double x = p.x, y = p.y;
+    if (g_kept && !w->owner) picture_point(ios_picture(b), w->rw, w->rh, &x, &y);
+    else { if (b.width > 0 && w->rw > 0) x = x * w->rw / b.width; if (b.height > 0 && w->rh > 0) y = y * w->rh / b.height; }
+    return CGPointMake(x, y);
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
     for (CALayer *sub in self.layer.sublayers) {
-        if ([sub isKindOfClass:[CAMetalLayer class]]) sub.frame = self.layer.bounds;
+        if ([sub isKindOfClass:[CAMetalLayer class]]) sub.frame = w && w->owner ? self.layer.bounds : w64_ios_picture(self.layer.bounds);
     }
     if (w && self.bounds.size.width > 0 && self.bounds.size.height > 0 && !w->owner) {
         CGSize g = w64_ios_guest(); int nw = (int)g.width, nh = (int)g.height;
@@ -303,6 +322,9 @@ static void pointer_apply(void) {   /* main thread */
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (!w) return;
     UITouch *m = [self mouseOf:touches];
+#if TARGET_OS_MACCATALYST
+    if (m && g_freed) { mac_free(NO); return; }     /* a click on the game gives the mouse back, and does nothing else */
+#endif
     if (m && !pointer_locked()) {
         [self put:[self mapPoint:[m locationInView:self]]]; mouseDown = 1;
         if ((event.buttonMask & UIEventButtonMaskSecondary) || [event touchesForView:self].count >= 2) { rightDown = 1; mouse(w, 0x204, 2, 1, 4, 0); }
@@ -358,6 +380,23 @@ void w64_main_loop(void) { for (;;) @autoreleasepool { CFRunLoopRunInMode(kCFRun
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
 - (void)keyDown:(NSEvent *)e {}
 @end
+/* Read before the program runs, on the main thread, and only true for the display it was read from. */
+static struct { CGDirectDisplayID id; CGSize size; double top; } g_notch;
+static void notch_read(void) {
+    NSScreen *s = NSScreen.screens.firstObject; if (!s) return; double top = 0;
+    if (@available(macOS 12.0, *)) if (s.safeAreaInsets.top > 0) top = MAX(s.safeAreaInsets.top, NSMaxY(s.frame) - NSMaxY(s.visibleFrame));
+    g_notch.id = CGMainDisplayID(); g_notch.size = CGDisplayBounds(g_notch.id).size; g_notch.top = top; }
+__attribute__((constructor)) static void notch_first(void) { @autoreleasepool { notch_read(); } }
+double w64_notch(void) {
+    if (!g_notch.top) return 0; CGDirectDisplayID d = CGMainDisplayID();
+    return d == g_notch.id && CGSizeEqualToSize(CGDisplayBounds(d).size, g_notch.size) ? g_notch.top : 0; }
+/* A window without a frame that fills the screen is a game's full screen: the Dock leaves it alone, and so does the menu
+   bar where there is no notch for it to sit beside. AppKit drops this while another app is in front. */
+static void fills_screen(NSWindow *w) {
+    CGSize s = w64_screen(); CGFloat k = w64_backing_scale(); NSSize z = w.frame.size;
+    int full = !(w.styleMask & NSWindowStyleMaskTitled) && z.width * k >= s.width - 2 && z.height * k >= s.height - 2;
+    NSApplicationPresentationOptions o = !full ? NSApplicationPresentationDefault : NSApplicationPresentationAutoHideDock | (w64_notch() ? 0 : NSApplicationPresentationAutoHideMenuBar);
+    if (NSApp.presentationOptions != o) NSApp.presentationOptions = o; }
 @interface W64Win : NSWindow @end
 @implementation W64Win
 - (BOOL)canBecomeKeyWindow { return YES; }
@@ -366,7 +405,7 @@ void w64_main_loop(void) { for (;;) @autoreleasepool { CFRunLoopRunInMode(kCFRun
 @interface W64Del : NSObject <NSWindowDelegate> { @public w64win *w; } @end
 @implementation W64Del
 - (BOOL)windowShouldClose:(id)s { post(w, 0x10, 0, 0); return NO; }
-- (void)windowDidBecomeKey:(id)n { void w64_bar(w64win *); w64_bar(w); post(w, 0x7fe0, 0, 0); }
+- (void)windowDidBecomeKey:(id)n { void w64_bar(w64win *); w64_bar(w); fills_screen(w->win); post(w, 0x7fe0, 0, 0); }
 - (void)quitw:(id)s {
     if (getenv("PE2_INPUTLOG")) fprintf(stderr, "w64: Mac Quit requested, sending WM_CLOSE\n");
     post(w, 0x10, 0, 0);
@@ -392,10 +431,19 @@ void w64_main_loop(void) { for (;;) @autoreleasepool { CFRunLoopRunInMode(kCFRun
     CGFloat k = w64_backing_scale();
     int x = c.origin.x * k, y = w64_screen().height - NSMaxY(c) * k;
     int width = c.size.width * k, height = c.size.height * k;
+    /* a size that is no whole number of points was rounded: the program's own is the right one */
+    if (k != 1 && fabs(c.size.width * k - w->rw) < 2 && fabs(c.size.height * k - w->rh) < 2) { width = w->rw; height = w->rh; }
+    if (w->win.isKeyWindow) fills_screen(w->win);
     post(w, 0x7fe1, (uint64_t)(uint32_t)x << 32 | (uint32_t)y,
          (int64_t)((uint64_t)(uint32_t)width << 32 | (uint32_t)height));
 }
 - (void)windowDidResize:(id)n { [self moved]; }
+/* WM_SIZE: SIZE_MINIMIZED, and SIZE_RESTORED with the client size when it comes back. SDL games leave full screen on the
+   first and return to it on the second. */
+- (void)windowDidMiniaturize:(id)n { post(w, 5, 1, 0); }
+- (void)windowDidDeminiaturize:(id)n {
+    NSSize s = [w->win contentRectForFrameRect:w->win.frame].size; CGFloat k = w64_backing_scale();
+    post(w, 5, 0, (int64_t)(s.height * k) << 16 | (int64_t)(s.width * k)); }
 - (void)windowDidMove:(id)n { [self moved]; }
 @end
 /* Mac key code -> {virtual key, scan code}; scan bit 0x100 = extended */
@@ -414,7 +462,7 @@ static int g_app; static unichar g_chars; static uint16_t g_typed[128];
 /* W64_CLICK="secs:x,y secs:x,y": clicks in the window's client area, for test runs */
 static void autoclick(void) { static const char *c; static int init; static double t0; if (!init) { init = 1; c = getenv("W64_CLICK"); t0 = CFAbsoluteTimeGetCurrent(); } if (!c || !*c) return;
     int s, x, y, n = 0; if (sscanf(c, "%d:%d,%d %n", &s, &x, &y, &n) != 3) { c = 0; return; } double t = CFAbsoluteTimeGetCurrent() - t0; w64win *w = g_focus; if (t < s || !w || !w->win) return; static int st; static double tn; if (t < tn) return;
-    NSRect f = w->win.contentView.bounds; NSPoint p = w64_host_point(x, f.size.height * w64_backing_scale() - y), g = [w->win convertPointToScreen:p]; CGPoint q = {g.x, w64_screen().height / w64_backing_scale() - g.y}; NSEventType ty[4] = {NSEventTypeMouseMoved, NSEventTypeMouseMoved, NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp};
+    NSRect f = w->win.contentView.bounds; NSPoint p = w64_host_point(x, f.size.height * w64_backing_scale() - y), g = [w->win convertPointToScreen:p]; CGPoint q = {g.x, CGDisplayBounds(CGMainDisplayID()).size.height - g.y}; NSEventType ty[4] = {NSEventTypeMouseMoved, NSEventTypeMouseMoved, NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp};
     if (!st) CGWarpMouseCursorPosition(q); [NSApp postEvent:[NSEvent mouseEventWithType:ty[st] location:p modifierFlags:0 timestamp:0 windowNumber:w->win.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1] atStart:NO];
     tn = t + .3; if (++st == 4) { st = 0; c += n; } }
 /* The mouse is the game's only while it is the active app and the player has not reached for Command, as with a Mac
@@ -422,7 +470,8 @@ static void autoclick(void) { static const char *c; static int init; static doub
    game's window takes it again. Games re-centre the pointer every frame, which otherwise froze it for the whole Mac. */
 static int g_clip, g_letgo, g_cursor_hidden; static volatile int g_owned = 1;
 /* A window-sized clip is a boundary, not a request for relative motion.
-   Keep the host pointer connected. Only a single point can request a lock. */
+   Keep the host pointer connected. Only a clip that
+   leaves no room to move can request a lock. */
 static int32_t g_clip_rect[4];
 static pthread_mutex_t g_clip_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_point_clip, g_detached;
@@ -433,6 +482,7 @@ static int free_mouse(void) {
     return enabled;
 }
 #include "mouse_bounds.h"
+#include "pointer_state.h"
 static int confine_mouse(void) {
     static int enabled;
     static dispatch_once_t once;
@@ -470,16 +520,19 @@ static void mouse_apply(void) {   /* main thread */
         fprintf(stderr, "w64: mouse %s\n", own ? "taken by the game" : "given back");
     g_owned = own;
     pthread_mutex_lock(&g_clip_lock);
-    int clip = g_clip, point = g_point_clip;
+    int clip = g_clip, point = g_point_clip, hidden = g_hide || g_nocurs; int32_t at[4]; memcpy(at, g_clip_rect, sizeof at);
     pthread_mutex_unlock(&g_clip_lock);
     int bounded = confine_mouse();
     int edges = bounded && own && g_clicked && clip;
     mouse_edges(edges);
-    int detach = !bounded && own && point && g_hide;
-    if (detach != g_detached && CGAssociateMouseAndMouseCursorPosition(!detach) == kCGErrorSuccess)
+    int detach = !bounded && own && point && hidden;
+    if (detach != g_detached && CGAssociateMouseAndMouseCursorPosition(!detach) == kCGErrorSuccess) {
         g_detached = detach;
-    if (getenv("PE2_INPUTLOG")) fprintf(stderr, "mouse: free=%d active=%d owned=%d clip=%d point=%d detached=%d hideRequest=%d edges=%d\n", free_mouse(), NSApp.isActive, own, clip, point, g_detached, g_hide, edges);
-    int hide = own && g_hide && (!bounded || edges); if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
+        /* held where the program asked, as on Windows: left outside the window, its clicks went to other programs */
+        if (detach) CGWarpMouseCursorPosition(w64_cg_point((at[0] + at[2]) / 2, (at[1] + at[3]) / 2));
+    }
+    if (getenv("PE2_INPUTLOG")) fprintf(stderr, "mouse: free=%d active=%d owned=%d clip=%d point=%d detached=%d hideRequest=%d edges=%d\n", free_mouse(), NSApp.isActive, own, clip, point, g_detached, hidden, edges);
+    int hide = own && hidden && (!bounded || edges); if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
 }
 static void mouse_watch(void) {   /* main thread, once */
     static int once; if (once) return; once = 1; NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -598,7 +651,7 @@ U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] =
     pthread_mutex_lock(&g_seen_lock); pointer_set(&g_seen, x, y, CACurrentMediaTime()); pthread_mutex_unlock(&g_seen_lock); pointer_update(); return 1; }
 #else
 U(GetCursorPos, int, int32_t *p) { if (g_tcur_on) { p[0] = g_tcur[0]; p[1] = g_tcur[1]; return 1; } NSPoint m = w64_guest_point([NSEvent mouseLocation]); p[0] = m.x; p[1] = w64_screen().height - m.y; return 1; }
-U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if ((getenv("W64_TRACE") || getenv("PE2_INPUTLOG")) && n++ < 8) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (free_mouse() || confine_mouse() || !g_owned) return 1; CGWarpMouseCursorPosition(w64_host_point(x, y)); return 1; }
+U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if ((getenv("W64_TRACE") || getenv("PE2_INPUTLOG")) && n++ < 8) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (free_mouse() || confine_mouse() || !g_owned) return 1; CGWarpMouseCursorPosition(w64_cg_point(x, y)); return 1; }
 #endif
 U(ShowCursor, int, int s) { static int c; c += s ? 1 : -1; int h = c < 0; if (h != g_hide) { g_hide = h; on_main(^{ mouse_apply(); }); } return c; }
 U(ClipCursor, int, const int32_t *r) {
@@ -609,7 +662,7 @@ U(ClipCursor, int, const int32_t *r) {
     pointer_update();
 #else
     if (r && (r[2] < r[0] || r[3] < r[1])) return 0;
-    int point = r && (int64_t)r[2] - r[0] <= 1 && (int64_t)r[3] - r[1] <= 1;
+    int point = r && pointer_still(r);
     pthread_mutex_lock(&g_clip_lock);
     int changed = (r != NULL) != g_clip || point != g_point_clip;
     if (r) memcpy(g_clip_rect, r, sizeof g_clip_rect);

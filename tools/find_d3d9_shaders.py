@@ -4,14 +4,16 @@
   find_d3d9_shaders.py <game folder> <recipe folder>
 
 A game compiles its shaders when it is made and ships the bytecode. It starts with a version word and ends with a
-fixed one, so it is found by its shape in any file: as it is, in a ZIP member, or in a zlib stream inside an archive
-of the game's own. Bytecode packed another way (LZMA, LZX) is not found, nor is a shader the game makes as it runs:
+fixed one, so it is found by its shape in any file: as it is, in a ZIP member, or in a zlib or LZMA stream inside an
+archive of the game's own. Bytecode packed another way (LZX) is not found, nor is a shader the game makes as it runs:
 playing on the Mac finds those (docs/IOS.md). Writes the recipes tools/ios_shaderlib.py compiles. Reads the game only."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+import lzma
 import mmap
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -24,6 +26,7 @@ VERSIONS = [struct.pack("<I", kind << 16 | v) for kind in (0xFFFF, 0xFFFE)
             for v in ((0x300, 0x201, 0x200, 0x104, 0x103, 0x102, 0x101) if kind == 0xFFFF else (0x300, 0x201, 0x200, 0x101))]
 END, COMMENT, PHASE, DEF, DEFB, DEFI = 0xFFFF, 0xFFFE, 0xFFFD, 81, 47, 48
 ZLIB = [bytes((0x78, level)) for level in (0x01, 0x5E, 0x9C, 0xDA)]
+LZMA = re.compile(rb"\x5d\0(?:\0[\x01\x02\x04\x08\x10\x20\x40\x80]\0|\0\0[\x01\x02\x04\x08\x10])", re.S)     # the usual settings, and a window of 64 KB to 256 MB
 LARGEST = 256 << 20            # of one packed piece, unpacked
 MOST = 12000                   # a build with more would take many minutes and hundreds of megabytes
 
@@ -94,6 +97,36 @@ def streams(b, found, shaders):
                 at[y] = b.find(y, after)
 
 
+def unlzma(head, b, i):
+    """what the LZMA stream whose data starts at i holds, as far as it unpacks. Its end is often not marked, and what
+    follows it in the file then stops the decoder: the bytes before that are good."""
+    d, parts, size, p, step = lzma.LZMADecompressor(lzma.FORMAT_ALONE), [], 0, i, 4096
+    d.decompress(head)
+    while not d.eof and p < len(b) and size <= LARGEST:
+        try:
+            parts.append(d.decompress(b[p:p + step]))
+        except lzma.LZMAError:
+            if step == 1:
+                break
+            d, step = lzma.LZMADecompressor(lzma.FORMAT_ALONE), 1       # a failed call keeps what it had: get here again, then go by bytes
+            d.decompress(head)
+            d.decompress(b[i:p])
+            continue
+        size += len(parts[-1])
+        p += step
+    return b"".join(parts)
+
+
+def lzma_streams(b, found, shaders):
+    for m in LZMA.finditer(b):
+        i, unknown = m.end(), b"\xff" * 8
+        size = b[i:i + 8]                       # an .lzma file says how much it holds. An archive of a game's own often leaves that out
+        if b[i + 8:i + 9] == b"\0" and (size == unknown or 0 < int.from_bytes(size, "little") <= LARGEST):
+            shaders(unlzma(m[0] + size, b, i + 8), found)
+        if b[i:i + 1] == b"\0":                 # the data itself starts with a zero
+            shaders(unlzma(m[0] + unknown, b, i), found)
+
+
 def look(path, shaders=shaders):
     """the shaders in one file. shaders: adds those in some bytes to a set"""
     found = set()
@@ -110,10 +143,12 @@ def look(path, shaders=shaders):
                             continue
                         shaders(b, found)
                         streams(b, found, shaders)
+                        lzma_streams(b, found, shaders)
         else:
             with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as b:
                 shaders(b, found)
                 streams(b, found, shaders)
+                lzma_streams(b, found, shaders)
     except (OSError, ValueError, zipfile.BadZipFile) as e:
         print(f"{path} cannot be searched: {e}", file=sys.stderr)
     return found
