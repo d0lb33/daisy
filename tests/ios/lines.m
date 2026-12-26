@@ -41,6 +41,14 @@ int main(void) {
     for (int i = 0; i < 218; i++) took[i] = i < 131 ? .0167 : .0333;
     want("many long frames", hold(60, 1, daisy_steady_fps(took, 218), 20, 2, &(daisy_pace){0}), 40);
     want("no frames", (int)daisy_steady_fps(took, 0), 0);
+    // a program that did not take the new size gets the old one back, and no other
+    daisy_set_lines(900, 1080);
+    want("chosen", daisy_lines(), 900);
+    daisy_keep_lines(720);
+    want("back to the size of its picture", daisy_lines(), 720);
+    daisy_set_lines(1080, 1080);
+    daisy_keep_lines(540);
+    want("kept", daisy_lines(), 720);
     // looks as if there were room, but there is not: tried less and less often
     daisy_pace p = {0};
     int rate = 60, turns = 0;

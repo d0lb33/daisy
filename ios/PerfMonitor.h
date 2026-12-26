@@ -31,6 +31,7 @@ typedef struct {
 enum { DAISY_LINES = 720 };
 int daisy_lines(void);
 void daisy_set_lines(int lines, int most);                       // most: the screen's own, never exceeded
+void daisy_keep_lines(int lines);                                // the program cannot follow a new size: these (0: what they are now) until it ends
 int daisy_lines_used(void);                                      // whether the renderer asks for them
 typedef struct { int calm, hold, wait; } daisy_steps;
 int daisy_next_lines(int lines, int most, double busy, double fps, uint32_t free_mb, daisy_steps *s);

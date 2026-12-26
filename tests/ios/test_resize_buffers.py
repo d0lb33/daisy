@@ -19,16 +19,16 @@ typedef struct obj { int ref; void *priv; struct obj *back; uint32_t st[20]; CAM
 static void end_enc(void) {} static void layer_changed(void) {} static void swbufs(obj *s) {} static void sw12_count(obj *s, uint32_t n) {}
 static void swsize(void *h, uint32_t *w, uint32_t *g) {}
 static int gone; static void c_release(obj *o) { if (!--o->ref) gone++; }
-static obj made = {.ref = 1};
+static obj made = {.ref = 1}; static int kept; static void size_stays(const obj *s) { kept++; }
 static uint32_t mktex(int a, uint32_t w, uint32_t h, int b, int c, int d, uint32_t f, int e, int g, int i, int j, int k, void *l, obj **o) { *o = &made; return 0; }
 """ + body + """
 int main(void) {
     obj first = {.ref = 2}, s = {.ref = 1, .back = &first, .st = {640, 480}, .layer = [CAMetalLayer layer]};
     uint32_t r = ResizeBuffers(&s, 2, 800, 600, 0, 0);
-    if (r != 0x887a0001u || s.back != &first || s.st[0] != 640 || first.ref != 2) { puts("a held buffer was replaced"); return 1; }
+    if (r != 0x887a0001u || s.back != &first || s.st[0] != 640 || first.ref != 2 || kept != 1) { puts("a held buffer was replaced"); return 1; }
     c_release(&first);
     r = ResizeBuffers(&s, 2, 800, 600, 0, 0);
-    if (r || s.back != &made || s.st[0] != 800 || gone != 1) { puts("a free buffer was not replaced"); return 1; }
+    if (r || s.back != &made || s.st[0] != 800 || gone != 1 || kept != 1) { puts("a free buffer was not replaced"); return 1; }
     puts("passed"); return 0;
 }
 """)

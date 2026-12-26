@@ -938,7 +938,7 @@ static const CGFloat smallest = .6, largest = 1.6;
 #endif
     NSString *even = @"Frame rate Auto holds the highest rate that stays even, which looks smoother and keeps the device cooler.";
     if (daisy_lines_used()) [groups addObject:@[@"Picture", @[[self row:@"Frame Rate" with:_rate], [self row:@"Resolution" with:_lines]],
-        [even stringByAppendingString:@" Resolution Auto lowers the resolution when the graphics chip can't keep up and raises it when there is room. The game may pause briefly when it changes."]]];
+        [even stringByAppendingString:@" Resolution Auto lowers the resolution when the graphics chip can't keep up and raises it when there is room. The game may pause briefly when it changes. Some games keep the resolution they started with and take a new one the next time they start."]]];
     else [groups addObject:@[@"Picture", @[[self row:@"Frame Rate" with:_rate]], even]];
     [groups addObject:@[@"Performance", @[[self row:@"FPS Counter" with:_counter], [self row:@"Performance Details" with:_stats],
         [self row:@"Metal HUD" with:_metal]],

@@ -769,10 +769,22 @@ static void swsize(void *hwnd, uint32_t *w, uint32_t *h) {
 /* A program's thread never sleeps in a run loop, so what it changes on a layer stays in a transaction nobody commits, and
    then every drawable of that layer is dropped (presentedTime 0): a black window over a running game. Send it now. */
 static void layer_changed(void) { [CATransaction flush]; }
+/* Windows programs mean sRGB by an 8-bit picture: said, so that no wide-gamut screen takes it for its own colours. */
+static void layer_format(CAMetalLayer *l, MTLPixelFormat f) {
+    l.pixelFormat = f; CGColorSpaceRef c = f == MTLPixelFormatRGBA16Float ? 0 : CGColorSpaceCreateWithName(kCGColorSpaceSRGB); l.colorspace = c; if (c) CGColorSpaceRelease(c); }
+/* The automatic resolution gives the window another size and counts on the program to follow. One that was refused goes on
+   drawing into the picture it has, and what is past the edge of that is lost (Farming Simulator 2019, whose menu slid off
+   the screen). The resolution then stays the one of its picture until the program starts again. */
+static void size_stays(const obj *s) {
+#if TARGET_OS_IOS && defined(DAISY_TOUCH_CONTROLLER)
+    CGSize g = w64_ios_guest(); double w = s->st[0], h = s->st[1];
+    daisy_keep_lines(g.height > 0 && h > 0 && fabs(g.width * h - g.height * w) <= 2 * (g.width + g.height) ? (int)MIN(w, h) : 0);
+#endif
+}
 static obj *mkswap(const uint32_t *d) { /* DXGI_SWAP_CHAIN_DESC: w h refresh(2) fmt order scaling samples qual usage bufs pad hwnd(8) windowed effect flags */
     obj *s = mk(K_SWAP, "IDXGISwapChain1", "IDXGIObject IDXGIDeviceSubObject IDXGISwapChain"); memcpy(s->st, d, 72); void *h = *(void **)(d + 12); W64NativeView *v = w64_view(h); uint32_t aw = s->st[0], ah = s->st[1]; swsize(h, &s->st[0], &s->st[1]);
     fprintf(stderr, "d3d11: swap chain %ux%u (asked %ux%u), format %u, view %s\n", s->st[0], s->st[1], aw, ah, s->st[4], v ? "ok" : "MISSING");
-    s->layer = [CAMetalLayer layer]; s->layer.device = g_dev; s->layer.pixelFormat = MTLPixelFormatBGRA8Unorm; s->layer.framebufferOnly = NO; s->layer.drawableSize = CGSizeMake(s->st[0], s->st[1]);
+    s->layer = [CAMetalLayer layer]; s->layer.device = g_dev; layer_format(s->layer, MTLPixelFormatBGRA8Unorm); s->layer.framebufferOnly = NO; s->layer.drawableSize = CGSizeMake(s->st[0], s->st[1]);
     CAMetalLayer *ly = [s->layer retain]; __block W64NativeWindow *wn = nil;
 #if TARGET_OS_IOS
     void (^at)(void) = ^{ [CATransaction begin]; [CATransaction setDisableActions:YES];
@@ -801,7 +813,7 @@ M(IDXGISwapChain, GetDesc, uint32_t, obj *s, uint32_t *d) { memcpy(d, s->st, 72)
 /* A program that still holds the back buffer (a view of it counts) is refused and goes on drawing into the same one, as on
    Windows. Given a new one it never asked for, the window showed that, empty, for good (Farming Simulator 2019). */
 M(IDXGISwapChain, ResizeBuffers, uint32_t, obj *s, uint32_t n, uint32_t w, uint32_t h, uint32_t f, uint32_t fl) { POOL; end_enc();
-    if (!s->priv && s->back && s->back->ref > 1) { static int said; if (!said++) fprintf(stderr, "d3d11: buffers not resized: the program still holds the back buffer\n"); return 0x887a0001u; }
+    if (!s->priv && s->back && s->back->ref > 1) { static int said; if (!said++) fprintf(stderr, "d3d11: buffers not resized: the program still holds the back buffer\n"); size_stays(s); return 0x887a0001u; }
     swsize(*(void **)(s->st + 12), &w, &h); s->st[0] = w; s->st[1] = h; if (f) s->st[4] = f; if (s->priv) { s->layer.drawableSize = CGSizeMake(w, h); layer_changed(); sw12_count(s, n); swbufs(s); return 0; } c_release(s->back); s->layer.drawableSize = CGSizeMake(w, h); layer_changed(); return mktex(2, w, h, 1, 1, 1, s->st[4], 1, 0, 0x28, 0, 0, 0, &s->back); }
 W64ADDR(IDXGISwapChain, ResizeTarget, c_zero) W64ADDR(IDXGISwapChain, SetFullscreenState, c_zero)
 M(IDXGISwapChain, GetFullscreenState, uint32_t, obj *s, int *f, obj **t) { if (f) *f = 0; if (t) *t = 0; return 0; }
@@ -849,7 +861,7 @@ M(IDXGISwapChain, Present, uint32_t, obj *s, uint32_t sync, uint32_t fl) { WAIT_
     if (dr) { MTLPixelFormat p = s->back->tex.pixelFormat; id<MTLTexture> src = s->back->tex;
         /* a window layer takes BGRA, not RGBA (Apple's drivers refuse RGBA8 and keep the old format) */
         MTLPixelFormat lf = p == MTLPixelFormatRGBA8Unorm ? MTLPixelFormatBGRA8Unorm : p == MTLPixelFormatRGBA8Unorm_sRGB ? MTLPixelFormatBGRA8Unorm_sRGB : p;
-        if (lf != s->layer.pixelFormat) { s->layer.pixelFormat = lf; layer_changed(); }
+        if (lf != s->layer.pixelFormat) { layer_format(s->layer, lf); layer_changed(); }
         if (dr.texture.pixelFormat == src.pixelFormat && dr.texture.width == src.width && dr.texture.height == src.height) {
             id<MTLBlitCommandEncoder> e = [cb() blitCommandEncoder]; [e copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(src.width, src.height, 1) toTexture:dr.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)]; [e endEncoding];
         } else present_draw(src, dr.texture);   /* another format or size (Retina, a resized window): drawn, not copied; nothing was shown before */

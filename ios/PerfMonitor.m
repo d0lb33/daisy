@@ -423,14 +423,20 @@ void daisy_set_rate(int rate) {
     rateChosen = rate;
     if (rate) rateNow = rate;
 }
-static _Atomic int linesNow = DAISY_LINES, linesChosen, linesMost = 900, linesUsed;
+static _Atomic int linesNow = DAISY_LINES, linesChosen, linesMost = 900, linesUsed, linesKept;
 static void useLines(int n) {
-    if (n == linesNow) return;
+    if (n == linesNow || linesKept) return;
     linesNow = n;
     dispatch_async(dispatch_get_main_queue(), ^{ [NSNotificationCenter.defaultCenter postNotificationName:@"DaisyResolutionChanged" object:nil]; });
 }
 int daisy_lines(void) { linesUsed = 1; return linesNow; }
 int daisy_lines_used(void) { return linesUsed; }
+void daisy_keep_lines(int lines) {
+    if (linesKept) return;
+    if (lines) useLines(lines);
+    linesKept = 1;
+    fprintf(stderr, "perf: resolution: stays at %d lines, the program did not take a new size\n", linesNow);
+}
 void daisy_set_lines(int lines, int most) {
     BOOL changed = lines != linesChosen;
     linesChosen = lines;
@@ -577,7 +583,7 @@ static void report(mark *m, double now, uint32_t hitchesNow) {
         if (next == 40 && !forty) next = 30;
         if (next != was) { fprintf(stderr, "perf: frame rate: held at %d, was %d\n", next, was); rateNow = next; steps.calm = 0; }
     }
-    if (linesUsed && !linesChosen && s.n >= 15) {     // three frames a second: a scene this slow needs it most
+    if (linesUsed && !linesChosen && !linesKept && s.n >= 15) {     // three frames a second: a scene this slow needs it most
         int was = linesNow, next = daisy_next_lines(was, linesMost, s.gpu / s.seconds, fps, available, &steps);
         if (next != was) fprintf(stderr, "perf: resolution: %d lines, was %d (graphics busy %.0f%% of the time)\n", next, was, 100 * s.gpu / s.seconds);
         useLines(next);

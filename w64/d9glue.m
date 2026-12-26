@@ -144,6 +144,10 @@ int pe2_present_surface(CAMetalLayer *ly, id<MTLTexture> src, id<MTLCommandBuffe
         for (int i = 0; i < 3; i++) {
             NSDictionary *pr = @{(id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')};
             r->s[i] = IOSurfaceCreate((__bridge CFDictionaryRef)pr); if (!r->s[i]) { fprintf(stderr, "d3d: IOSurface %dx%d not made\n", w, h); return 0; }
+            /* Windows programs mean sRGB. Without a name for its colours a surface gets the display's own, and a wide-gamut
+               screen shows everything too saturated. */
+            CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); CFTypeRef named = CGColorSpaceCopyPropertyList(srgb);
+            if (named) { IOSurfaceSetValue(r->s[i], kIOSurfaceColorSpace, named); CFRelease(named); } CGColorSpaceRelease(srgb);
             MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO]; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
             d.storageMode = cb.device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
             r->t[i] = [cb.device newTextureWithDescriptor:d iosurface:r->s[i] plane:0]; if (!r->t[i]) { fprintf(stderr, "d3d: no texture on IOSurface %dx%d format %lu\n", w, h, (unsigned long)f); return 0; }
