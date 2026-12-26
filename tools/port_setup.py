@@ -815,6 +815,8 @@ def build_port_mac64(dest, port, folder, started):
     launch = launch_args(port["launch"])
     if launch:
         command.append("--args=" + ",".join(launch))
+    if (own := dest / "mac.args").is_file():        # options of daisy64.py for this game, one on a line, as in options.args
+        command += [line.strip() for line in own.read_text().splitlines() if line.strip()]
     jobs = free_jobs()
     env = dict(os.environ, DAISY_ARCH="arm64", DAISY_OUT=str(out), DAISY_JOBS=str(jobs))
     env.setdefault("DAISY_SYS", "/Applications/DAISY.app/Contents/Resources/kit/sys")

@@ -227,6 +227,10 @@ Test with `tests/pe32/resize.sh` on an ARM64 Mac with a GUI session. Check a wid
 
 For a PE32+ game built with `tools/daisy64.py`, add `--retina` and select the desired resolution in the game. The option enables the Mac app's high-resolution mode and sets `W64_RETINA=1` in its launch environment. When repackaging, preserve both `NSHighResolutionCapable` and the `LSEnvironment` entries before signing. When testing the bare binary, set `W64_RETINA=1` yourself.
 
+A 1920 × 1080 window is then only 960 × 540 points. `--scale 1.5` (`W64_SCALE=1.5`) takes any number from 1 to 2: at 1.5 the same window is 1280 × 720 points, and an 1800 × 1169 screen has room for every size up to 2560 × 1440. For a build with `port_setup.py`, put such options in `mac.args` in the port folder, one word on a line.
+
+On a Mac with a notch the program's screen begins below the menu bar, so a full-screen game keeps its first lines.
+
 The runtime takes its scale from the primary display at launch. On a 2× display a 2560 × 1440 client occupies 1280 × 720 Mac points. On a 1× display it still needs 2560 × 1440 points. Choose a smaller mode if necessary. Relaunch after changing primary displays. The existing single-display model cannot switch scales per window. Disabled by default.
 
 Check the D3D11 log for the requested swap chain, window size in points, backing dimensions and final IOSurface. Compare the same scene at both resolutions. Check menu clicks near opposite edges and after moving the window. Run `tests/w64/retina.sh` for coordinate checks and `tests/w64/context_views.sh` for a translated Windows probe and app metadata checks.

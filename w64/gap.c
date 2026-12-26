@@ -261,7 +261,8 @@ void w64_sleep_ms(uint32_t ms);
 /* bWait: a connect or read still pending on its helper thread (named pipes) is waited for */
 K(GetOverlappedResult, int, void *h, uint64_t *o, uint32_t *n, int w) { if (!o) { err(87); return 0; } while (w && __atomic_load_n(&o[0], __ATOMIC_ACQUIRE) == 0x103) w64_sleep_ms(1); if (n) *n = (uint32_t)o[1]; if (o[0] == 0x103) { err(996); return 0; } if (o[0]) { err((uint32_t)o[0]); return 0; } return 1; }
 K(GetOverlappedResultEx, int, void *h, uint64_t *o, uint32_t *n, uint32_t t, int a) { return w_KERNEL32_GetOverlappedResult(h, o, n, t != 0); }
-K(CreateProcessA, int, const char *a, char *c, void *pa, void *ta, int i, uint32_t f, void *e, const char *d, void *si, void *pi) { err(2); return 0; }   /* no Windows programs are started from here */
+int w64_start_again(const char *app, const char *cmd, void *pi);   /* k32.c */
+K(CreateProcessA, int, const char *a, char *c, void *pa, void *ta, int i, uint32_t f, void *e, const char *d, void *si, void *pi) { if (w64_start_again(a, c, pi)) return 1; err(2); return 0; }   /* no other Windows programs are started from here */
 K(DebugActiveProcess, int, uint32_t p) { err(5); return 0; }
 K(GetSystemDefaultLCID, uint32_t, void) { return 0x409; }
 W64(USER32, ToAscii, int, uint32_t vk, uint32_t sc, const uint8_t *ks, uint16_t *o, uint32_t f) { uint16_t w[4] = {0}; H int (*g)(uint32_t, uint32_t, const uint8_t *, uint16_t *, int, uint32_t) = w64_native_fn("USER32.dll", "ToUnicode");

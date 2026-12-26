@@ -18,25 +18,32 @@ static inline CGSize w64_screen(void) { return w64_ios_guest(); }
 /* Win32 sees one primary display. In Retina mode its coordinates are backing
    pixels, while AppKit and CoreGraphics cursor positions stay in points.
    Query the display mode without calling AppKit on a guest thread. Keep the
-   scale stable for the session, including while a window changes screens. */
+   scale stable for the session, including while a window changes screens.
+   W64_RETINA=1 is the display's own 2; W64_SCALE is a number between 1 and 2,
+   for a screen with room for 1920 x 1080 whose windows do not get small. */
 static inline CGFloat w64_backing_scale(void) {
     static dispatch_once_t once;
     static CGFloat scale = 1;
     dispatch_once(&once, ^{
-        const char *v = getenv("W64_RETINA");
-        if (!v || !atoi(v)) return;
+        const char *v = getenv("W64_RETINA"), *s = getenv("W64_SCALE");
+        double want = s ? atof(s) : v && atoi(v) ? 2 : 1;
+        if (!(want > 1)) return;
         CGDisplayModeRef m = CGDisplayCopyDisplayMode(CGMainDisplayID());
         if (!m) return;
         size_t w = CGDisplayModeGetWidth(m);
-        if (w && CGDisplayModeGetPixelWidth(m) >= w * 2) scale = 2;
+        if (w && CGDisplayModeGetPixelWidth(m) >= w * 2) scale = want < 2 ? want : 2;
         CGDisplayModeRelease(m);
     });
     return scale;
 }
+/* Points at the top of the main display that the camera's notch and the menu bar beside it take (user32.m). The
+   program's screen begins below them: a full-screen game lost its first lines there. AppKit counts from the bottom,
+   so only positions that CoreGraphics counts from the top need to add it: w64_cg_point. */
+double w64_notch(void);
 static inline CGSize w64_screen(void) {
     CGSize z = CGDisplayBounds(CGMainDisplayID()).size;
     CGFloat k = w64_backing_scale();
-    return CGSizeMake(z.width * k, z.height * k);
+    return CGSizeMake(z.width * k, (z.height - w64_notch()) * k);
 }
 static inline CGPoint w64_guest_point(CGPoint p) {
     CGFloat k = w64_backing_scale();
@@ -45,6 +52,10 @@ static inline CGPoint w64_guest_point(CGPoint p) {
 static inline CGPoint w64_host_point(CGFloat x, CGFloat y) {
     CGFloat k = w64_backing_scale();
     return CGPointMake(x / k, y / k);
+}
+static inline CGPoint w64_cg_point(CGFloat x, CGFloat y) {
+    CGPoint p = w64_host_point(x, y);
+    return CGPointMake(p.x, p.y + w64_notch());
 }
 static inline CGRect w64_host_rect(CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
     CGFloat k = w64_backing_scale();

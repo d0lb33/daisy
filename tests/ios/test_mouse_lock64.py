@@ -26,7 +26,7 @@ static int32_t g_clip_rect[4]; static pthread_mutex_t g_clip_lock = PTHREAD_MUTE
 static int hidden, connected = 1, warps; static CGPoint at;
 static int free_mouse(void) { return 0; } static int confine_mouse(void) { return 0; } static void mouse_edges(int on) {}
 static void on_main(void (^b)(void)) { b(); }
-static CGPoint w64_host_point(CGFloat x, CGFloat y) { return CGPointMake(x, y); }
+static CGPoint w64_cg_point(CGFloat x, CGFloat y) { return CGPointMake(x, y); }
 static CGError associate(int on) { connected = on; return 0; } static CGError warp(CGPoint p) { at = p; warps++; return 0; }
 #define CGAssociateMouseAndMouseCursorPosition associate
 #define CGWarpMouseCursorPosition warp

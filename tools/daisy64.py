@@ -279,9 +279,11 @@ if sc and os.path.isdir(sc):
     if g.returncode or c.returncode: print(f'shaders: merge rc={g.returncode}, convert rc={c.returncode}; some recorded shaders were not built')
     if os.path.isdir(sc + '/out'): shutil.copytree(sc + '/out', res + '/sc', dirs_exist_ok=True); print('shaders: %d converted' % len([f for f in os.listdir(sc + '/out') if f.endswith('.metallib')]))
 host = os.environ.get('DAISY_HOST', 'local'); R = f'pe2mac-run/app_{name}'
-# Opt in per app. Direct launches of bin can use W64_RETINA=1.
-retina = ('<true/><key>LSEnvironment</key><dict><key>W64_RETINA</key><string>1</string></dict>'
-          if '--retina' in sys.argv else '<false/>')
+# Opt in per app. Direct launches of bin can use W64_RETINA=1 or W64_SCALE=1.5.
+scale = opt('--scale')
+if scale and not _re.fullmatch(r'1(\.\d+)?|2(\.0+)?', scale): raise SystemExit(f'daisy64: --scale takes a number from 1 to 2, not {scale}')
+retina = (f'<true/><key>LSEnvironment</key><dict><key>{"W64_SCALE" if scale else "W64_RETINA"}</key><string>{scale or 1}</string></dict>'
+          if scale or '--retina' in sys.argv else '<false/>')
 def shader_helpers(L, name, order, files):
     """Make a directly built ARM64 Mac app able to rewrite a D3D11 shader it meets while it runs, as convert.sh does.
     A precompiled library is not needed on the Mac: the program's bytecode is enough. The learn folder is what

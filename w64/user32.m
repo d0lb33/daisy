@@ -354,6 +354,23 @@ void w64_main_loop(void) { for (;;) @autoreleasepool { CFRunLoopRunInMode(kCFRun
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
 - (void)keyDown:(NSEvent *)e {}
 @end
+/* Read before the program runs, on the main thread, and only true for the display it was read from. */
+static struct { CGDirectDisplayID id; CGSize size; double top; } g_notch;
+static void notch_read(void) {
+    NSScreen *s = NSScreen.screens.firstObject; if (!s) return; double top = 0;
+    if (@available(macOS 12.0, *)) if (s.safeAreaInsets.top > 0) top = MAX(s.safeAreaInsets.top, NSMaxY(s.frame) - NSMaxY(s.visibleFrame));
+    g_notch.id = CGMainDisplayID(); g_notch.size = CGDisplayBounds(g_notch.id).size; g_notch.top = top; }
+__attribute__((constructor)) static void notch_first(void) { @autoreleasepool { notch_read(); } }
+double w64_notch(void) {
+    if (!g_notch.top) return 0; CGDirectDisplayID d = CGMainDisplayID();
+    return d == g_notch.id && CGSizeEqualToSize(CGDisplayBounds(d).size, g_notch.size) ? g_notch.top : 0; }
+/* A window without a frame that fills the screen is a game's full screen: the Dock leaves it alone, and so does the menu
+   bar where there is no notch for it to sit beside. AppKit drops this while another app is in front. */
+static void fills_screen(NSWindow *w) {
+    CGSize s = w64_screen(); CGFloat k = w64_backing_scale(); NSSize z = w.frame.size;
+    int full = !(w.styleMask & NSWindowStyleMaskTitled) && z.width * k >= s.width - 2 && z.height * k >= s.height - 2;
+    NSApplicationPresentationOptions o = !full ? NSApplicationPresentationDefault : NSApplicationPresentationAutoHideDock | (w64_notch() ? 0 : NSApplicationPresentationAutoHideMenuBar);
+    if (NSApp.presentationOptions != o) NSApp.presentationOptions = o; }
 @interface W64Win : NSWindow @end
 @implementation W64Win
 - (BOOL)canBecomeKeyWindow { return YES; }
@@ -362,7 +379,7 @@ void w64_main_loop(void) { for (;;) @autoreleasepool { CFRunLoopRunInMode(kCFRun
 @interface W64Del : NSObject <NSWindowDelegate> { @public w64win *w; } @end
 @implementation W64Del
 - (BOOL)windowShouldClose:(id)s { post(w, 0x10, 0, 0); return NO; }
-- (void)windowDidBecomeKey:(id)n { void w64_bar(w64win *); w64_bar(w); post(w, 0x7fe0, 0, 0); }
+- (void)windowDidBecomeKey:(id)n { void w64_bar(w64win *); w64_bar(w); fills_screen(w->win); post(w, 0x7fe0, 0, 0); }
 - (void)quitw:(id)s {
     if (getenv("PE2_INPUTLOG")) fprintf(stderr, "w64: Mac Quit requested, sending WM_CLOSE\n");
     post(w, 0x10, 0, 0);
@@ -388,6 +405,9 @@ void w64_main_loop(void) { for (;;) @autoreleasepool { CFRunLoopRunInMode(kCFRun
     CGFloat k = w64_backing_scale();
     int x = c.origin.x * k, y = w64_screen().height - NSMaxY(c) * k;
     int width = c.size.width * k, height = c.size.height * k;
+    /* a size that is no whole number of points was rounded: the program's own is the right one */
+    if (k != 1 && fabs(c.size.width * k - w->rw) < 2 && fabs(c.size.height * k - w->rh) < 2) { width = w->rw; height = w->rh; }
+    if (w->win.isKeyWindow) fills_screen(w->win);
     post(w, 0x7fe1, (uint64_t)(uint32_t)x << 32 | (uint32_t)y,
          (int64_t)((uint64_t)(uint32_t)width << 32 | (uint32_t)height));
 }
@@ -416,7 +436,7 @@ static int g_app; static unichar g_chars; static uint16_t g_typed[128];
 /* W64_CLICK="secs:x,y secs:x,y": clicks in the window's client area, for test runs */
 static void autoclick(void) { static const char *c; static int init; static double t0; if (!init) { init = 1; c = getenv("W64_CLICK"); t0 = CFAbsoluteTimeGetCurrent(); } if (!c || !*c) return;
     int s, x, y, n = 0; if (sscanf(c, "%d:%d,%d %n", &s, &x, &y, &n) != 3) { c = 0; return; } double t = CFAbsoluteTimeGetCurrent() - t0; w64win *w = g_focus; if (t < s || !w || !w->win) return; static int st; static double tn; if (t < tn) return;
-    NSRect f = w->win.contentView.bounds; NSPoint p = w64_host_point(x, f.size.height * w64_backing_scale() - y), g = [w->win convertPointToScreen:p]; CGPoint q = {g.x, w64_screen().height / w64_backing_scale() - g.y}; NSEventType ty[4] = {NSEventTypeMouseMoved, NSEventTypeMouseMoved, NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp};
+    NSRect f = w->win.contentView.bounds; NSPoint p = w64_host_point(x, f.size.height * w64_backing_scale() - y), g = [w->win convertPointToScreen:p]; CGPoint q = {g.x, CGDisplayBounds(CGMainDisplayID()).size.height - g.y}; NSEventType ty[4] = {NSEventTypeMouseMoved, NSEventTypeMouseMoved, NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp};
     if (!st) CGWarpMouseCursorPosition(q); [NSApp postEvent:[NSEvent mouseEventWithType:ty[st] location:p modifierFlags:0 timestamp:0 windowNumber:w->win.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1] atStart:NO];
     tn = t + .3; if (++st == 4) { st = 0; c += n; } }
 /* The mouse is the game's only while it is the active app and the player has not reached for Command, as with a Mac
@@ -483,7 +503,7 @@ static void mouse_apply(void) {   /* main thread */
     if (detach != g_detached && CGAssociateMouseAndMouseCursorPosition(!detach) == kCGErrorSuccess) {
         g_detached = detach;
         /* held where the program asked, as on Windows: left outside the window, its clicks went to other programs */
-        if (detach) CGWarpMouseCursorPosition(w64_host_point((at[0] + at[2]) / 2, (at[1] + at[3]) / 2));
+        if (detach) CGWarpMouseCursorPosition(w64_cg_point((at[0] + at[2]) / 2, (at[1] + at[3]) / 2));
     }
     if (getenv("PE2_INPUTLOG")) fprintf(stderr, "mouse: free=%d active=%d owned=%d clip=%d point=%d detached=%d hideRequest=%d edges=%d\n", free_mouse(), NSApp.isActive, own, clip, point, g_detached, hidden, edges);
     int hide = own && hidden && (!bounded || edges); if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
@@ -605,7 +625,7 @@ U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] =
     pthread_mutex_lock(&g_seen_lock); pointer_set(&g_seen, x, y, CACurrentMediaTime()); pthread_mutex_unlock(&g_seen_lock); pointer_update(); return 1; }
 #else
 U(GetCursorPos, int, int32_t *p) { if (g_tcur_on) { p[0] = g_tcur[0]; p[1] = g_tcur[1]; return 1; } NSPoint m = w64_guest_point([NSEvent mouseLocation]); p[0] = m.x; p[1] = w64_screen().height - m.y; return 1; }
-U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if ((getenv("W64_TRACE") || getenv("PE2_INPUTLOG")) && n++ < 8) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (free_mouse() || confine_mouse() || !g_owned) return 1; CGWarpMouseCursorPosition(w64_host_point(x, y)); return 1; }
+U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if ((getenv("W64_TRACE") || getenv("PE2_INPUTLOG")) && n++ < 8) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (free_mouse() || confine_mouse() || !g_owned) return 1; CGWarpMouseCursorPosition(w64_cg_point(x, y)); return 1; }
 #endif
 U(ShowCursor, int, int s) { static int c; c += s ? 1 : -1; int h = c < 0; if (h != g_hide) { g_hide = h; on_main(^{ mouse_apply(); }); } return c; }
 U(ClipCursor, int, const int32_t *r) {
