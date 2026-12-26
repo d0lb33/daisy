@@ -209,6 +209,7 @@ struct Progress: Decodable {
             if let d = try? Data(contentsOf: saved.appending(path: "done-\(t).json")), let f = try? JSONDecoder().decode(Finished.self, from: d), f.isThere { made[t] = f }
         }
         if scan.bits == 64, made["library"] == nil, made["iphone"] != nil { target = "iphone" }      // built before the library took these
+        else if scan.bits == 64, made["library"] == nil, macApp != nil { target = "mac" }
         lookForCover()
     }
 
@@ -254,8 +255,8 @@ struct Progress: Decodable {
         return missing.isEmpty ? .notBuilt : .attention
     }
     var canBuild: Bool { !building && !looking && scan.stop.isEmpty }
-    /// What a game can be built for. Transplant makes no Mac app of a 64-bit game.
-    var targets: [String] { scan.bits == 64 ? ["library", "iphone"] : ["mac", "library", "iphone"] }
+    /// What a game can be built for.
+    let targets = ["mac", "library", "iphone"]
     /// What the picker calls each target.
     static func name(_ target: String) -> String { ["mac": "This Mac", "library": "iPhone and iPad", "iphone": "Separate App"][target] ?? target }
     /// The finished game for the Transplant app, and its files if they are apart, ready to send.
@@ -376,7 +377,8 @@ struct Progress: Decodable {
     /// The app that the last Mac build made.
     var macApp: URL? {
         if Demo.on { return finished("mac").map { URL(fileURLWithPath: $0.app) } }
-        let products = place.appending(path: "mac/Derived/Build/Products/Release-maccatalyst")
+        // tools/port_setup.py keeps the older desktop app of a 64-bit game in mac/
+        let products = place.appending(path: (scan.bits == 64 ? "catalyst" : "mac") + "/Derived/Build/Products/Release-maccatalyst")
         return (try? FileManager.default.contentsOfDirectory(at: products, includingPropertiesForKeys: nil))?.first { $0.pathExtension == "app" }
     }
     var playing = false     // the game that open() started
@@ -475,7 +477,6 @@ struct Progress: Decodable {
                     : (found.launcherFiles ?? []).filter { f in same && known?.contains(f.id) ?? true ? isOnForLauncher(f) : f.on }.map(\.name)
             }
             scan = found; settings = new
-            if found.bits == 64, target == "mac" { target = "library" }
             saveSoon()
         } catch { problem = error.localizedDescription }
     }
