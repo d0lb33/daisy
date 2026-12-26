@@ -104,6 +104,56 @@ class ScanTest(Case):
             (steam / f"appmanifest_{app}.acf").write_text(f'"AppState"\n{{\n"appid" "{app}"\n"installdir" "{name}"\n}}\n')
             self.assertEqual(build_ios.detect_steam_appid(str(self.game)), 0 if app == 228980 else 787860)
 
+    def test_steamstub_requires_account_and_unpacks_at_build(self):
+        shutil.copy(PROBE64, self.game)
+        stub = {"protected": True, "supported": True, "version": "3.1.2", "app_id": 787860}
+        real = port_setup.intake
+
+        def fake(*args):
+            if args and args[0] == "--packer-stop":
+                return 0, f"{PROBE64.name} is protected with SteamStub (copy protection). DAISY never removes or works around copy protection, so this program cannot be converted.", ""
+            return real(*args)
+
+        before = self.snapshot()
+        with mock.patch.object(port_setup.steamstub, "inspect", return_value=stub), \
+                mock.patch.object(port_setup, "intake", side_effect=fake):
+            found = port_setup.scan(self.game, PROBE64.name)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(found["stop"], "")
+        self.assertEqual(found["steam"]["app_id"], 787860)
+        self.assertEqual(found["suggested"]["steam"], "account")
+        self.assertEqual(found["steam"]["choices"]["account"], "")
+        self.assertIn("SteamStub", found["steam"]["choices"]["none"])
+        self.assertIn("SteamStub v3.1.2", " ".join(found["notes"]))
+
+        dest = port_setup.save(self.tmp / "port" / "work" / "app", settings(
+            self.game, exe=PROBE64.name, bits=64, files=[], steam="none"))
+        with mock.patch.object(port_setup.steamstub, "inspect", return_value=stub):
+            with self.assertRaisesRegex(port_setup.Problem, "Choose My Steam account"):
+                port_setup.build_port(dest, "iphone")
+        port_setup.save(dest, settings(self.game, exe=PROBE64.name, bits=64, files=[], steam="account", steam_app_id=228980))
+        with mock.patch.object(port_setup.steamstub, "inspect", return_value=stub):
+            with self.assertRaisesRegex(port_setup.Problem, "Rescan the game"):
+                port_setup.build_port(dest, "iphone")
+
+    def test_steamstub_protected_dll_is_handled(self):
+        shutil.copy(PROBE64, self.game)
+        shutil.copy(PROBE64, self.game / "Game.dll")
+        stub = {"protected": True, "supported": True, "version": "3.1.2", "app_id": 787860}
+        real = port_setup.intake
+
+        def fake(*args):
+            if args and args[0] == "--packer-stop":
+                return 0, "Game.dll is protected with SteamStub (copy protection). DAISY never removes or works around copy protection, so this program cannot be converted.", ""
+            return real(*args)
+
+        with mock.patch.object(port_setup.steamstub, "inspect", return_value=stub), \
+                mock.patch.object(port_setup, "intake", side_effect=fake):
+            found = port_setup.scan(self.game, PROBE64.name)
+        self.assertEqual(found["stop"], "")
+        self.assertEqual(found["steam"]["app_id"], 787860)
+        self.assertIn("Game.dll", " ".join(found["notes"]))
+
     def test_no_program(self):
         (self.game / "loader-test.exe").unlink()
         with self.assertRaisesRegex(SystemExit, "No Windows program"):

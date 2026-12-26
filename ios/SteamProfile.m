@@ -3,6 +3,7 @@
  * SteamProfile.plist in the app. The first launch keeps it in this device's Keychain. */
 #import "SteamProfile.h"
 #import <Security/Security.h>
+#include <stdio.h>
 
 static NSDictionary *item(void) {
     return @{

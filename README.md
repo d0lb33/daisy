@@ -92,7 +92,7 @@ DirectX 10 is not supported yet.
 **What won't work**
 
 - Kernel anti-cheat (EasyAntiCheat, BattlEye, Vanguard)
-- Encrypted or packed programs (Denuvo, SecuROM, SteamStub)
+- Encrypted or packed programs (Denuvo, SecuROM, and SteamStub games without a verified Steam account)
 - Programs that write their own machine code while they run
 - Desktop OpenGL in 64-bit games on iOS
 

@@ -35,7 +35,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
   -sdk iphoneos CODE_SIGNING_ALLOWED=NO build
 ```
 
-For a Steam game that requires Steam at launch, add `--provision-steam` to verify ownership with Steam running and signed in on your Mac (or `--prepare-wifi` for live verification over Wi-Fi). Without either, Steam calls fail straight away: the build tool warns, and when the game stops the app shows why. Pass `--steam-appid 0` for a Steam game that runs without Steam. `--steam none`, `account` or `game` picks what answers Steam calls in one option ([the three choices](WINDOWS-GAME-PORTING.md#use-the-transplant-app-instead)).
+For a 32-bit Steam game that requires Steam at launch, add `--provision-steam` to verify ownership with Steam running and signed in on your Mac (or `--prepare-wifi` for live verification over Wi-Fi). For a 64-bit Steam game, use `--steam account`; the build verifies ownership with Steam on this Mac before translating. Without a profile, Steam calls fail straight away: the build tool warns, and when the game stops the app shows why. Pass `--steam-appid 0` for a Steam game that runs without Steam. `--steam none`, `account` or `game` picks what answers Steam calls in one option ([the three choices](WINDOWS-GAME-PORTING.md#use-the-transplant-app-instead)).
 
 The build tool's own checks run without Xcode: `python3 -m unittest discover -s tests/ios -v`.
 
@@ -171,13 +171,15 @@ There is no Steam client on iOS, so `w64/steam_none.c` answers for `steam_api64.
 - `--steam account --steam-appid <ID>`: Steam on the Mac, open and signed in, confirms during the build that the account owns the game. The app then keeps that profile in the Keychain (`ios/SteamProfile.m`), and `w64/steam_account.c` answers as Steam does offline. The player is known and owns this game. There are no friends, achievements, cloud saves, DLC or online servers, and no ticket is made up.
 - Without it, starting Steam fails, nobody is signed in and nothing is owned. A game that continues without Steam runs; one that requires it stops.
 
+A 64-bit program protected with SteamStub v3 needs `--steam account`. Transplant verifies ownership first, then unpacks working copies of the executable and any protected DLLs under the build output for translation; the game folder is not changed. Supported versions are x64 3.0.0, 3.1.0 and 3.1.2.
+
 `--prepare-wifi` and `--steam game` are for 32-bit programs. `tests/ios/steam64.sh <booted simulator UDID> <App ID you own>` checks both cases with a small program.
 
 ## Scope & License
 
 - **32-bit Windows (`x86` → `arm64`):** Supported end-to-end via `pe2mac/lift_a64.py`, `ios/`, and `tools/build_ios.py` (including Keychain-backed `--provision-steam` and `--prepare-wifi`).
-- **64-bit Windows (`PE32+` / `w64` → `arm64`):** Supported end-to-end in `tools/build_ios.py` (`--sdk iphoneos | iphonesimulator | both`) via `pe2mac/lift_a64.py`, `tools/a64thunks.py`, iOS-ported `w64/`, and `ios/AppHost64.m` (D3D9/D3D11/D3D12, GDI/GDI+, WASAPI/WinMM, XInput). Desktop OpenGL (WGL) is not supported yet. A Unity game runs on an iPhone at the default module addresses ([results](../games/README.md)).
-- **License:** Inherited from upstream DAISY (**PolyForm Noncommercial 1.0.0**). Personal/non-commercial use only; never redistribute game assets or bypass copy protection/DRM.
+- **64-bit Windows (`PE32+` / `w64` → `arm64`):** Supported end-to-end in `tools/build_ios.py` (`--sdk iphoneos | iphonesimulator | both`) via `pe2mac/lift_a64.py`, `tools/a64thunks.py`, iOS-ported `w64/`, and `ios/AppHost64.m` (D3D9/D3D11/D3D12, GDI/GDI+, WASAPI/WinMM, XInput), with Keychain-backed Steam ownership verification through `--steam account`. Desktop OpenGL (WGL) is not supported yet. A Unity game runs on an iPhone at the default module addresses ([results](../games/README.md)).
+- **License:** Inherited from upstream DAISY (**PolyForm Noncommercial 1.0.0**). Personal/non-commercial use only; never redistribute game assets or bypass copy protection/DRM. SteamStub unpacking is only for games you own, after Steam confirms ownership.
 
 ### Keeping game files out of the app
 

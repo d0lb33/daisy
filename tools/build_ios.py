@@ -40,6 +40,7 @@ sys.path.insert(0, os.path.join(HERE, "tools"))
 import build as daisy_build  # noqa: E402
 import game_data  # noqa: E402
 import sign_masks  # noqa: E402
+import steamstub  # noqa: E402
 
 
 def c_str(s):
@@ -911,19 +912,9 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
 
     print("Detected 64-bit Windows executable (PE32+ / w64).")
     d3d11 = d3d11_resources(args.d3d11_shaders, args.sdk)   # before the long part
-    steam_appid, helper_dir = 0, os.path.join(outdir, "helper")
-    if args.steam == "account":
-        steam_appid = args.steam_appid or detect_steam_appid(gamedir)
-        if not steam_appid:
-            raise SystemExit("--steam account: no Steam AppID found for this game. Add --steam-appid")
-        if not os.path.isfile(os.path.join(HERE, "w64", "steam_answers.h")):   # made on this Mac from Valve's own download
-            subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "tools", "steam_sdk.py"), HERE], check=True)
-        print(f"Steam: Transplant's Steam support, with ownership checked on this Mac (AppID {steam_appid})", flush=True)
-        confirm_owner(steam_appid, helper_dir)
-    else:
-        print("Steam: Transplant's stand-in, with no Steam account", flush=True)
-    exe_dir = os.path.dirname(exe_path)
-    exe_base = os.path.basename(exe_path).lower()
+    source_exe_path = exe_path
+    exe_dir = os.path.dirname(source_exe_path)
+    exe_base = os.path.basename(source_exe_path).lower()
 
     NATIVE = NATIVE64
     CEF = ("libcef.dll", "chrome_elf.dll")
@@ -933,10 +924,74 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
         fp = os.path.join(exe_dir, f)
         if os.path.isfile(fp) and f.lower().endswith((".exe", ".dll")):
             files[f.lower()] = fp
-    files[exe_base] = exe_path
+    files[exe_base] = source_exe_path
 
+    explicit = []
+    if not (args.auto or list(args.dlls) == ["--auto"]):
+        for d in args.dlls:
+            dp = find_exe(exe_dir, d) if os.path.exists(os.path.join(exe_dir, d)) else find_exe(gamedir, d)
+            dn = os.path.basename(dp).lower()
+            if dn in STEAM64:
+                raise SystemExit(f"{d} is not translated: w64/steam_none.c answers for Steam on iOS. Leave it out of the list")
+            files[dn] = dp
+            explicit.append(dn)
+    original_files = dict(files)
     skip = set(STEAM64)
     skip |= {f for f in files if AC.search(f)}
+
+    protected = []
+    for name, path in files.items():
+        info = steamstub.inspect(path)
+        if info and info.get("protected"):
+            if not info.get("supported"):
+                raise SystemExit(f"{os.path.basename(path)} is protected with SteamStub: "
+                                 f"{info.get('reason', 'this version is not supported')}")
+            if not info.get("app_id"):
+                raise SystemExit(f"{os.path.basename(path)} is protected with SteamStub but has no AppID")
+            protected.append((name, path, info))
+    stub_appid = 0
+    if protected:
+        app_ids = sorted({info["app_id"] for _, _, info in protected})
+        if len(app_ids) > 1:
+            raise SystemExit("SteamStub modules use different AppIDs: " + ", ".join(map(str, app_ids)))
+        stub_appid = app_ids[0]
+        if args.steam != "account":
+            names = ", ".join(sorted(os.path.basename(path) for _, path, _ in protected))
+            verb = "is" if len(protected) == 1 else "are"
+            raise SystemExit(f"{names} {verb} protected with SteamStub x64; use --steam account so Steam verifies "
+                             "ownership before Transplant unpacks working copies")
+        if args.steam_appid and args.steam_appid != stub_appid:
+            raise SystemExit(f"--steam-appid {args.steam_appid} does not match the SteamStub AppID {stub_appid}")
+
+    steam_appid, helper_dir = 0, os.path.join(outdir, "helper")
+    if args.steam == "account":
+        steam_appid = args.steam_appid or stub_appid or detect_steam_appid(gamedir)
+        if not steam_appid:
+            raise SystemExit("--steam account: no Steam AppID found for this game. Add --steam-appid")
+        if not os.path.isfile(os.path.join(HERE, "w64", "steam_answers.h")):   # made on this Mac from Valve's own download
+            subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "tools", "steam_sdk.py"), HERE], check=True)
+        print(f"Steam: Transplant's Steam support, with ownership checked on this Mac (AppID {steam_appid})", flush=True)
+        if protected:
+            verified = False
+
+            def verify_owner(app_id):
+                nonlocal verified
+                if not verified:
+                    confirm_owner(app_id, helper_dir)
+                    verified = True
+                return True
+
+            try:
+                unpacked, _ = steamstub.prepare_paths([path for _, path, _ in protected], outdir, steam_appid, verify_owner)
+            except steamstub.SteamStubError as error:
+                raise SystemExit(str(error))
+            for name, path, _ in protected:
+                files[name] = unpacked[str(Path(path).resolve())]
+        else:
+            confirm_owner(steam_appid, helper_dir)
+    else:
+        print("Steam: Transplant's stand-in, with no Steam account", flush=True)
+
     order, seen, cef_out = [], set(), []
 
     def uses_cef(f):
@@ -968,12 +1023,9 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
     if args.auto or list(args.dlls) == ["--auto"]:
         visit(exe_base)
     else:
-        for d in args.dlls:
-            dp = find_exe(exe_dir, d) if os.path.exists(os.path.join(exe_dir, d)) else find_exe(gamedir, d)
-            dn = os.path.basename(dp).lower()
+        for dn in explicit:
             if dn in skip:
-                raise SystemExit(f"{d} is not translated: w64/steam_none.c answers for Steam on iOS. Leave it out of the list")
-            files[dn] = dp
+                raise SystemExit(f"{dn} is not translated: w64/steam_none.c answers for Steam on iOS. Leave it out of the list")
             visit(dn)
         visit(exe_base)
 
@@ -1104,7 +1156,8 @@ def build_ios_64(args, gamedir, outdir, app_name, bundle_id, env, dev_dir, exe_p
 
     write_info_plist(outdir, app_name, bundle_id, 0, args.display_name, args.build_number, args.app_version)
 
-    resources = game_resources(args, gamedir, outdir, app_name, [os.path.relpath(files[f], gamedir) for f in order])
+    code_paths = [os.path.relpath(original_files[f], gamedir) for f in order]
+    resources = game_resources(args, gamedir, outdir, app_name, code_paths)
     resources += extra_resources(None, args.asset_catalog) + launcher_art(args.launcher_art, outdir)
     resources += d3d11
     if steam_appid:

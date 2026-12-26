@@ -38,6 +38,7 @@ import build as daisy_build  # noqa: E402
 import build_ios  # noqa: E402
 import movies  # noqa: E402
 import ms_runtime  # noqa: E402
+import steamstub  # noqa: E402
 
 PORT = "port.json"
 GIVEN = "added"       # in a port folder: libraries the person added. "runtime" has those from the game's own installers
@@ -248,6 +249,21 @@ def files32(folder, exe, listed, near=None):
     return groups, steam, "d3d8.dll" in asked
 
 
+def steamstub_status(folder, exe):
+    modules = steamstub.inspect_folder(folder, exe)
+    if not modules:
+        return [], False, 0, ""
+    for path, info in modules:
+        if not info.get("supported"):
+            return modules, False, 0, f"{path.name}: {info.get('reason', 'unsupported')}"
+    app_ids = sorted({info.get("app_id") for _, info in modules})
+    if not app_ids or not app_ids[0]:
+        return modules, False, 0, "SteamStub header has no AppID"
+    if len(app_ids) > 1:
+        return modules, False, 0, "SteamStub modules use different AppIDs: " + ", ".join(map(str, app_ids))
+    return modules, True, app_ids[0], ""
+
+
 def scan(folder, exe=None, launcher="", dest=None):
     folder = game_folder(folder)
     rows = programs(folder)
@@ -263,6 +279,7 @@ def scan(folder, exe=None, launcher="", dest=None):
         if launcher == exe:
             raise Problem("The launcher and the game cannot be the same program")
     bits = 64 if build_ios.is_pe64(str(path)) else 32
+    stubs, stub_supported, stub_app_id, stub_problem = steamstub_status(folder, exe) if bits == 64 else ([], False, 0, "")
     known = preset(exe)
     tested = preset_values(known[1]) if known else None
     source = bits == 32 and (path.parent / "bin" / "engine.dll").is_file()
@@ -292,19 +309,36 @@ def scan(folder, exe=None, launcher="", dest=None):
         if row["launcher"] and row["exe"] != exe and (row["problem"] or bits == 64):
             why = f"is {row['problem']}" if row["problem"] else "cannot run here. A launcher works with 32-bit games only so far"
             notes.append(f"{row['exe']} looks like a launcher, but {why}. The game starts without it")
+    handled_stub = bool(stubs and stub_supported)
+    if handled_stub:
+        names = ", ".join(path.name for path, _ in stubs)
+        versions = "/".join(sorted({info["version"] for _, info in stubs}))
+        verb = "is" if len(stubs) == 1 else "are"
+        notes.append(f"{names} {verb} protected with SteamStub v{versions} x64. "
+                     "Transplant will verify Steam ownership and unpack working copies when building.")
+    elif stubs:
+        notes.append(f"{stubs[0][0].name} is protected with SteamStub: {stub_problem}")
     rc, stop, err = intake("--packer-stop", folder, exe)
     if rc:
         stop = "The check for packed or protected programs failed" + (f": {err.splitlines()[-1]}" if err else "")
+    elif handled_stub and stop and "SteamStub" in stop and any(path.name.lower() in stop.lower() for path, _ in stubs):
+        stop = ""
     app_id = build_ios.detect_steam_appid(str(folder))
     if tested and tested.steam_appid.isdigit() and int(tested.steam_appid):
         app_id = int(tested.steam_appid)
+    if handled_stub and stub_app_id:
+        app_id = stub_app_id
     needs = missing = absent = []
     extra = launcher_files(folder, launcher, {f["path"] for g in groups for f in g["files"]} | {f["path"] for f in steam}) if launcher and bits == 32 else []
     if bits == 32:
         with tempfile.TemporaryDirectory() as tmp:       # a scan writes nothing. The build takes them out again to keep them
             needs, missing, absent = lacking(folder, exe, [f["name"] for g in groups for f in g["files"]] + [f["name"] for f in steam if f["name"].lower() == STEAM_API],
                                              launcher, [f["name"] for f in extra], Path(dest) if dest else None, Path(tmp))
-    choice = "account" if tested and (tested.provision_steam or int(tested.steam_appid or 0)) else "none"
+    choice = "account" if handled_stub or (tested and (tested.provision_steam or int(tested.steam_appid or 0))) else "none"
+    choices = steam_choices(bits, steam)
+    if handled_stub:
+        choices["none"] = ("This game is protected with SteamStub. Choose My Steam account so Steam can verify "
+                           "ownership and Transplant can unpack a working copy.")
     args = tested.args.split(",") if tested and tested.args else SOURCE_ARGS if source and not tested else []
     return {
         "folder": str(folder), "title": name, "bits": bits, "engine": "Source engine" if source else "",
@@ -313,7 +347,7 @@ def scan(folder, exe=None, launcher="", dest=None):
         "launcher": launcher, "launcher_files": extra,
         "runtime": {"needs": [{k: v for k, v in n.items() if k != "path"} for n in needs],
                     "missing": [{"product": "", "source": "", **n} for n in missing], "absent": [n["name"] for n in absent if n["name"] != "d3d8.dll"]},
-        "steam": {"files": steam, "app_id": app_id or 0, "choices": steam_choices(bits, steam)},
+        "steam": {"files": steam, "app_id": app_id or 0, "choices": choices},
         "suggested": {
             "steam": choice, "launch": shlex.join(args),
             "touch": (tested.touch_input if tested else "") or "xinput",
@@ -826,8 +860,23 @@ def build_port(dest, target):
     except (OSError, ValueError) as e:
         raise Problem(f"The port's settings cannot be read: {e}")
     for exe in filter(None, (port["exe"], launcher_of(port))):
+        exe_path = Path(port["folder"]) / exe
+        stubs, stub_supported, stub_app_id, stub_problem = (
+            steamstub_status(port["folder"], exe) if port["bits"] == 64 and exe_path.is_file() else ([], False, 0, ""))
+        handled_stub = bool(stubs and stub_supported)
+        if stubs and not stub_supported:
+            raise Problem(f"This game is protected with SteamStub: {stub_problem}")
+        if handled_stub:
+            if port["steam"] != "account":
+                raise Problem("This game is protected with SteamStub. Choose My Steam account so Steam can verify "
+                              "ownership and Transplant can unpack working copies")
+            if port["steam_app_id"] != stub_app_id:
+                raise Problem(f"This game's Steam App ID is {port['steam_app_id']}, but its SteamStub header says "
+                              f"{stub_app_id}. Rescan the game and build again")
         rc, stop, _ = intake("--packer-stop", port["folder"], exe)
         if rc or stop:
+            if handled_stub and "SteamStub" in stop and any(path.name.lower() in stop.lower() for path, _ in stubs):
+                continue
             raise Problem(stop or "The check for packed or protected programs failed")
     lock = open(dest / "build.lock", "w")
     try:
