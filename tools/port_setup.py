@@ -693,7 +693,7 @@ def explain(lines):
     for text in reversed(lines):
         for pattern, words in ERRORS:
             if m := re.search(pattern, text):
-                return words.format(m[1].strip())
+                return words.format(*(g.strip() for g in m.groups()))
     for text in reversed(lines):
         if text.strip() and not text.startswith((" ", "Traceback", "@P")):
             return text.strip()[:400]

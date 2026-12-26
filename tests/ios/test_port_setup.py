@@ -104,6 +104,12 @@ class ScanTest(Case):
             (steam / f"appmanifest_{app}.acf").write_text(f'"AppState"\n{{\n"appid" "{app}"\n"installdir" "{name}"\n}}\n')
             self.assertEqual(build_ios.detect_steam_appid(str(self.game)), 0 if app == 228980 else 787860)
 
+    def test_says_to_open_steam_when_it_is_closed(self):
+        said = port_setup.explain(["Steam helper stopped: Steam initialization failed (1): Could not determine Steam client install directory.",
+                                   "Steam did not confirm that this account owns the game"])
+        self.assertIn("Open Steam on this Mac", said)
+        self.assertIn("own this game: no licence", port_setup.explain(["Steam helper stopped: no licence "]))
+
     def test_steamstub_requires_account_and_unpacks_at_build(self):
         shutil.copy(PROBE64, self.game)
         stub = {"protected": True, "supported": True, "version": "3.1.2", "app_id": 787860}
