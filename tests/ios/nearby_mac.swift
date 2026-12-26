@@ -1,4 +1,5 @@
-// The Mac's side of the test in nearby.sh. pair <port> [no] | send <port> <kind> <file> <game> [stop after bytes] | wrong <port> | raw <port> <json>…
+// The Mac's side of the test in nearby.sh. pair <port> [no] | send <port> <kind> <file> <game> [stop after bytes] | wrong <port> | raw <port> <json>… | send-all <port> <file> <title> [seconds a stop comes after]
+// watch <port> <seconds>: follows the log, says what it is, and keeps its place in $TRANSPLANT_LOGS
 import Foundation
 import Network
 
@@ -29,6 +30,20 @@ import Network
                     if let at, at >= stop { print("stopped at \(at)"); exit(0) }
                 }
                 print("sent in \(Date().timeIntervalSince(began))")
+            case "send-all":           // as the app does, with its tries
+                let u = URL(fileURLWithPath: a[3])
+                await Nearby.shared.send([Parcel(kind: u.pathExtension == "ipa" ? .app : .files, file: u, game: "test.game", version: "")], title: a[4], to: Device.kept()[0], at: to)
+                print("ended \(Nearby.shared.job.map { "\($0.phase)" } ?? "none") build \(Nearby.shared.builds)")
+            case "watch":
+                let l = DeviceLog(Device.kept()[0], Nearby.shared)
+                l.follow(true, at: to)
+                for _ in 0..<Int(Double(a[3])! * 10) {
+                    try await Task.sleep(for: .milliseconds(100))
+                    if let go = ProcessInfo.processInfo.environment["WATCH_TO"], let p = (try? String(contentsOfFile: go, encoding: .utf8)).flatMap({ NWEndpoint.Port($0.trimmingCharacters(in: .whitespacesAndNewlines)) }), p.rawValue != UInt16(a[2]), l.state == .away {
+                        l.follow(false); try await Task.sleep(for: .milliseconds(300)); l.follow(true, at: .hostPort(host: "127.0.0.1", port: p))
+                    }
+                }
+                print("state \(l.state)"); l.lines.forEach { print("line \($0)") }
             case "raw":
                 let w = Wire(to, Wire.parameters(Device.kept()[0], mac: id))
                 try await w.open()

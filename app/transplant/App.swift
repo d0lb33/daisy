@@ -13,13 +13,23 @@ final class Delegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
         let busy = Delegate.library.ports.filter { $0.building && $0.outside == nil && !Demo.on }      // one from outside goes on without the app
-        guard let port = busy.first else { return .terminateNow }
+        let phone = PhoneApp.shared.making && !Demo.on
+        if let job = Nearby.shared.job, !job.over, !Demo.on {
+            let ask = NSAlert()
+            ask.messageText = "Stop sending \(job.title) to \(job.device.name)?"
+            ask.informativeText = "What is there already is kept, so sending it again goes on from there."
+            ask.addButton(withTitle: "Keep Sending"); ask.addButton(withTitle: "Stop and Quit")
+            guard ask.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+            Nearby.shared.cancel()
+        }
+        guard phone || !busy.isEmpty else { return .terminateNow }
         let ask = NSAlert()
-        ask.messageText = "Stop building \(port.settings.title)?"
+        ask.messageText = "Stop building \(busy.first?.settings.title ?? "Transplant for iPhone and iPad")?"
         ask.informativeText = "Finished parts are kept, so the next build continues from there."
         ask.addButton(withTitle: "Keep Building"); ask.addButton(withTitle: "Stop and Quit")
         guard ask.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
         busy.forEach { $0.stop() }
+        if phone { PhoneApp.shared.stop() }
         return .terminateNow
     }
 }
@@ -32,11 +42,14 @@ final class Delegate: NSObject, NSApplicationDelegate {
             .commands {
                 CommandGroup(replacing: .newItem) {
                     Button("Add Game…") { Delegate.library.choose() }.keyboardShortcut("o")
+                    Divider()
+                    Button("Get Transplant for iPhone and iPad…") { Delegate.library.gettingApp = true }
                 }
                 CommandGroup(after: .textEditing) {
                     Button("Find Game") { findGame() }.keyboardShortcut("f")
                 }
                 CommandGroup(before: .toolbar) {
+                    Button("Devices") { let n = Nearby.shared.devices; Delegate.library.show(n.first.map { .one($0.id) } ?? .new) }.keyboardShortcut("d", modifiers: [.command, .shift])
                     Button("Library") { Delegate.library.selected = nil }.keyboardShortcut("[")
                     Divider()
                 }

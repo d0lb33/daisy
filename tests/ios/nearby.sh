@@ -3,13 +3,15 @@
 # this Mac over 127.0.0.1. Finding each other with Bonjour and peer-to-peer Wi-Fi need the apps and a device.
 set -eu
 cd "$(dirname "$0")"; top="$(cd ../.. && pwd)"
-d=$(mktemp -d); pid=; trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; fi; rm -r "$d"' EXIT
-clang -fobjc-arc -fmodules -Wall -Wextra -Werror -DDAISY_NEARBY_TEST nearby.m "$top/ios/Nearby.m" -framework Foundation -framework Network -framework Security -o "$d/device" &
-swiftc -O -swift-version 5 -target arm64-apple-macos14.0 -parse-as-library "$top/app/transplant/Nearby.swift" nearby_mac.swift -o "$d/mac" & wait %1; wait %2
-export DAISY_NEARBY_TEST_DIR="$d/in" TRANSPLANT_DEVICES="$d/devices.plist"; mkdir "$d/in"
+d=$(mktemp -d); pid=; trap 'defaults delete transplant-test-mac 2>/dev/null; defaults delete transplant-test-device 2>/dev/null; if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; fi; rm -r "$d"' EXIT
+clang -fobjc-arc -fmodules -Wall -Wextra -Werror -DDAISY_NEARBY_TEST nearby.m "$top/ios/Nearby.m" -framework Foundation -framework Network -framework Security -o "$d/transplant-test-device" &
+swiftc -O -swift-version 5 -target arm64-apple-macos14.0 -parse-as-library "$top/app/transplant/Nearby.swift" nearby_mac.swift -o "$d/transplant-test-mac" & wait %1; wait %2
+ln -s transplant-test-mac "$d/mac"
+defaults delete transplant-test-mac 2>/dev/null || true      # what a run by hand left
+export DAISY_NEARBY_TEST_DIR="$d/in" TRANSPLANT_LOGS="$d/logs" TRANSPLANT_DEVICES="$d/devices.plist"; mkdir "$d/in"
 fail() { echo "FAILED: $1"; cat "$d/log"; exit 1; }
 port() { sed -n "s/.*$1._tcp on port \([0-9]*\)/\1/p" "$d/log" | tail -1; }
-device() { "$d/device" > "$d/log" 2>&1 & pid=$!; for _ in $(seq 50); do [ -n "$(port _transplant-pair)" ] && return; sleep .1; done; fail "no listener"; }
+device() { "$d/transplant-test-device" > "$d/log" 2>&1 & pid=$!; for _ in $(seq 50); do [ -n "$(port _transplant-pair)" ] && return; sleep .1; done; fail "no listener"; }
 
 DAISY_NEARBY_TEST_NO=1 device
 if "$d/mac" pair "$(port _transplant-pair)" > "$d/out"; then fail "paired although the device said no"; fi
@@ -49,4 +51,32 @@ if "$d/mac" send "$to" game "$d/Game.transplant" test.game > "$d/out"; then fail
 "$d/mac" send "$to" game "$d/Game.transplant" test.game > "$d/out" || fail "$(cat "$d/out")"
 ! ls "$d/in" | grep part || fail "parts are left"
 kill -0 "$pid" || fail "the device's side ended"
+
+# Transplant itself, with a title, by the code that the app sends with
+all() { "$d/transplant-test-mac" send-all "$to" "$1" "$2" -NearbyID test-mac > "$d/out"; }
+cp "$d/Game.transplant" "$d/Transplant-7.ipa"; all "$d/Transplant-7.ipa" "Transplant 7"; grep -q "^ended done build \[.*: 0\]" "$d/out" || fail "$(cat "$d/out")"
+cmp "$d/Transplant-7.ipa" "$d/in/got-Transplant-7.ipa"; grep -q "took app Transplant-7.ipa: Transplant 7, 1 of 1" "$d/log" || fail "the title is wrong"
+# a person who stops it on the device: the Mac does not come back by itself, and the next one goes through
+dd if=/dev/urandom of="$d/Big.zip" bs=1m count=900 2>/dev/null; touch "$d/in/stop"; all "$d/Big.zip" Big; grep -q "stopped on the device" "$d/out" || fail "it was not stopped: $(cat "$d/out")"
+all "$d/Big.zip" Big; grep -q "^ended done" "$d/out" || fail "$(cat "$d/out")"; cmp "$d/Big.zip" "$d/in/got-Big.zip"; rm "$d/Big.zip" "$d/in/got-Big.zip"
+
+# the log: only with leave, also while a game runs, and the end of a run that crashed
+watch() { "$d/transplant-test-mac" watch "$@" -NearbyID test-mac > "$d/watched"; }
+seen() { sed -n 's/^line //p' "$d/watched"; }
+mkdir "$d/in/logs"; seq 1 50000 > "$d/in/logs/Current.log"
+watch "$to" 1; grep -q "state notAllowed" "$d/watched" && [ -z "$(seen)" ] || fail "read the log without leave: $(head -3 "$d/watched")"
+kill "$pid"; wait "$pid" 2>/dev/null || true
+export DAISY_NEARBY_TEST_LOGS=1 DAISY_NEARBY_TEST_PLAYS=1; : > "$d/port"
+start() { "$d/transplant-test-device" > "$d/log" 2>&1 & pid=$!; for _ in $(seq 50); do to=$(port _transplant); [ -n "$to" ] && return; sleep .1; done; fail "no listener for the log"; }
+start
+if "$d/mac" send "$to" game "$d/Game.transplant" test.game > "$d/out"; then fail "took a game while one is played"; fi; grep -q "being played" "$d/out" || fail "$(cat "$d/out")"
+WATCH_TO="$d/port" watch "$to" 7 & w=$!
+sleep 1; printf 'one half' >> "$d/in/logs/Current.log"; sleep .6; printf ' and the other\n' >> "$d/in/logs/Current.log"; sleep .6
+kill "$pid"; wait "$pid" 2>/dev/null || true
+printf 'the last words\n' >> "$d/in/logs/Current.log"; mv "$d/in/logs/Current.log" "$d/in/logs/Previous.log"; echo "a new run" > "$d/in/logs/Current.log"
+start; echo "$to" > "$d/port"; wait "$w"
+[ "$(seen | tail -6 | tr '\n' '|')" = "one half and the other|the last words||Transplant was opened again||a new run|" ] || fail "the log is wrong: $(seen | tail -8)"
+[ "$(seen | wc -l)" -eq 5000 ] || fail "$(seen | wc -l) lines are kept"
+cmp "$d/in/logs/Previous.log" <(cat "$(ls "$d"/logs/*.log | head -1)") || fail "the file on the Mac is not the log"
+[ "$(ls "$d/logs" | wc -l)" -eq 2 ] || fail "not a file for each run"
 echo "nearby: passed"

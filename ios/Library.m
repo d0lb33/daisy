@@ -69,8 +69,22 @@ static BOOL isSigned(NSURL *game) {
     for (NSURL *u in codeOf(game)) if (!daisy_signed(u)) return NO;
     return YES;
 }
+/* The app holds nearly all the free addresses of an iPhone for 64-bit games. This gives some back while a library is signed or
+ * loaded: iOS maps the file, and then a second time where it stays. */
+static void room(NSURL *lib) {
+    if (!daisy_engine64.room) return;
+    NSNumber *size = nil;
+    if (lib) [lib getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+    daisy_engine64.room(lib ? 2 * size.unsignedLongLongValue + (64 << 20) : 0);
+}
 static BOOL signAll(NSURL *game, NSString *ident, NSError **error) {
-    for (NSURL *u in codeOf(game)) if (!daisy_signed(u) && !daisy_sign(u, [u.lastPathComponent isEqual:@"game.dylib"] ? ident : [ident stringByAppendingString:@".launcher"], error)) return NO;
+    for (NSURL *u in codeOf(game)) {
+        if (daisy_signed(u)) continue;
+        room(u);
+        BOOL ok = daisy_sign(u, [u.lastPathComponent isEqual:@"game.dylib"] ? ident : [ident stringByAppendingString:@".launcher"], error);
+        room(nil);
+        if (!ok) return NO;
+    }
     return YES;
 }
 
@@ -325,9 +339,12 @@ BOOL daisy_game_load(DaisyGame *game, NSError **error) {
     NSURL *lib = libraryOf(game.folder);
     if (!signAll(game.folder, game.ident, error)) return NO;
     double start = NSProcessInfo.processInfo.systemUptime;
+    room(lib);
     void *image = dlopen(lib.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    NSString *why = image ? nil : @(dlerror() ?: "no reason given");
+    if (!image && daisy_engine64.logFree) daisy_engine64.logFree();
+    room(nil);
     if (!image) {
-        NSString *why = @(dlerror() ?: "no reason given");
         fprintf(stderr, "Transplant library: %s did not load: %s\n", game.ident.UTF8String, why.UTF8String);
         /* dlopen names every path it tried. The log has them all, the message only what was wrong with the file. */
         NSString *path = lib.path.stringByResolvingSymlinksInPath, *brief = why;

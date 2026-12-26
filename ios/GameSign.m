@@ -273,14 +273,65 @@ void daisy_sign_forget(void) {
     if (who) { SecItemDelete((__bridge CFDictionaryRef)@{(__bridge id)kSecValueRef: (__bridge id)who}); CFRelease(who); }
     [NSUserDefaults.standardUserDefaults removeObjectForKey:keptKey];
 }
+static NSData *publicOf(SecKeyRef key) { return key ? CFBridgingRelease(SecKeyCopyExternalRepresentation(key, NULL)) : nil; }
+/* What a ContentInfo of plain data holds, or NO for another kind. */
+static BOOL plainContent(const item *info, item *data) {
+    item x;
+    return info->tag == 0x30 && into(info, &x) && [whole(&x) isEqual:OID_DATA] && after(&x, info, &x) && x.tag == 0xa0 &&
+        into(&x, &x) && x.tag == 4 && into(&x, data) && data->tag == 0x30;
+}
+/* The certificate and key of a .p12 that has no password and no checksum. SideStore writes these since CodeSignKit took over
+ * from OpenSSL there, whatever password it shows, and SecPKCS12Import refuses them (errSecDecode). */
+static NSData *openPlain(NSData *p12, SecKeyRef *key) {
+    item pfx, x, safes, info;
+    const uint8_t *p = p12.bytes;
+    NSMutableArray<NSData *> *certs = [NSMutableArray array];
+    SecKeyRef found = NULL;
+    if (!p12.length || !readItem(p, p + p12.length, &pfx, 0) || pfx.tag != 0x30 || !into(&pfx, &x) || x.tag != 2 || !after(&x, &pfx, &x) || !plainContent(&x, &safes)) return nil;
+    for (BOOL more = into(&safes, &info); more; more = after(&info, &safes, &info)) {
+        item bags, bag, kind, v;
+        if (!plainContent(&info, &bags)) continue;
+        for (BOOL next = into(&bags, &bag); next; next = after(&bag, &bags, &bag)) {
+            if (bag.tag != 0x30 || !into(&bag, &kind) || !after(&kind, &bag, &v) || v.tag != 0xa0 || !into(&v, &v) || v.tag != 0x30) continue;
+            NSData *type = whole(&kind);
+            item y;
+            if ([type isEqual:OID(0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 12, 10, 1, 3)]) {
+                if (into(&v, &y) && after(&y, &v, &y) && y.tag == 0xa0 && into(&y, &y) && y.tag == 4) [certs addObject:[NSData dataWithBytes:y.body length:(NSUInteger)(y.end - y.body)]];
+            } else if (!found && [type isEqual:OID(0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 12, 10, 1, 1)]) {
+                if (into(&v, &y) && after(&y, &v, &y) && after(&y, &v, &y) && y.tag == 4)          // version, algorithm, key
+                    found = SecKeyCreateWithData((__bridge CFDataRef)[NSData dataWithBytes:y.body length:(NSUInteger)(y.end - y.body)], (__bridge CFDictionaryRef)@{
+                        (__bridge id)kSecAttrKeyType: (__bridge id)kSecAttrKeyTypeRSA, (__bridge id)kSecAttrKeyClass: (__bridge id)kSecAttrKeyClassPrivate}, NULL);
+            }
+        }
+    }
+    SecKeyRef half = found ? SecKeyCopyPublicKey(found) : NULL;
+    NSData *mine = publicOf(half), *fits = nil;
+    if (half) CFRelease(half);
+    for (NSData *d in certs) {
+        SecCertificateRef c = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)d);
+        SecKeyRef k = c ? SecCertificateCopyKey(c) : NULL;
+        if (!fits && mine && [publicOf(k) isEqual:mine]) fits = d;
+        if (k) CFRelease(k);
+        if (c) CFRelease(c);
+    }
+    if (fits) *key = found; else if (found) CFRelease(found);
+    return fits;
+}
+static OSStatus keep(CFTypeRef thing) {
+    OSStatus s = SecItemAdd((__bridge CFDictionaryRef)@{(__bridge id)kSecValueRef: (__bridge id)thing,
+        (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly}, NULL);
+    return s == errSecDuplicateItem ? 0 : s;
+}
 BOOL daisy_sign_keep(NSData *p12, NSString *password, NSError **error) {
     CFArrayRef items = NULL;
     OSStatus s = SecPKCS12Import((__bridge CFDataRef)p12, (__bridge CFDictionaryRef)@{(__bridge id)kSecImportExportPassphrase: password ?: @""}, &items);
     NSArray *got = CFBridgingRelease(items);
     if (s == errSecAuthFailed || s == errSecPkcs12VerifyFailure) { *error = fail(@"That password does not open this certificate."); return NO; }
     SecIdentityRef who = (__bridge SecIdentityRef)[got.firstObject objectForKey:(__bridge id)kSecImportItemIdentity];
-    if (s || !who) { *error = fail(@"This file has no certificate with its key (%d). Export it again as a .p12.", (int)s); return NO; }
-    NSData *cert = certificateOf(who);
+    SecKeyRef key = NULL;
+    NSData *cert = !s && who ? certificateOf(who) : openPlain(p12, &key);
+    id held = CFBridgingRelease(key);
+    if (!cert) { *error = fail(@"This file has no certificate with its key (%d). Export it again as a .p12.", (int)s); return NO; }
     NSString *team = teamOf(cert), *own = daisy_sign_team();
     if (own && ![own isEqual:team]) {
         *error = fail(@"This certificate is for team %@, but Transplant was signed for team %@. Use the certificate Transplant was signed with.", team ?: @"(none)", own);
@@ -289,13 +340,16 @@ BOOL daisy_sign_keep(NSData *p12, NSString *password, NSError **error) {
     NSDate *until = endOf(cert);
     if (until && until.timeIntervalSinceNow < 0) { *error = fail(@"This certificate has expired."); return NO; }
     daisy_sign_forget();
-    s = SecItemAdd((__bridge CFDictionaryRef)@{(__bridge id)kSecValueRef: (__bridge id)who,
-        (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly}, NULL);
-    if (s && s != errSecDuplicateItem) { *error = fail(@"The certificate could not be kept in the keychain (%d).", (int)s); return NO; }
+    if (held) {         // iOS pairs the two in its keychain by the public key
+        SecCertificateRef c = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)cert);
+        s = keep((__bridge SecKeyRef)held) ?: keep(c);
+        CFRelease(c);
+    } else s = keep(who);
+    if (s) { *error = fail(@"The certificate could not be kept in the keychain (%d).", (int)s); return NO; }
     [NSUserDefaults.standardUserDefaults setObject:sha256(cert) forKey:keptKey];
     if (![keptCertificate() isEqual:cert]) { *error = fail(@"The keychain did not give the certificate back."); return NO; }
     NSArray *ours = certificatesIn(ownSignature());
-    fprintf(stderr, "Transplant signing: certificate kept, %s\n", [ours containsObject:cert] ? "the one this app is signed with" : own ? "another one of this app's team" : "this app has no team");
+    fprintf(stderr, "Transplant signing: certificate kept%s, %s\n", held ? " from a file without a password" : "", [ours containsObject:cert] ? "the one this app is signed with" : own ? "another one of this app's team" : "this app has no team");
     return YES;
 }
 

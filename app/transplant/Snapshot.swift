@@ -165,6 +165,11 @@ import Network
                 window.setContentSize(NSSize(width: w, height: h)); window.center()
                 let end = "-\(look)-\(size)"
                 library.ports = all; library.selected = nil; await shot("library" + end)
+                func devices() async {
+                    Demo.nearby(sending: true); library.deviceTab = .send; library.show(.one("a")); await shot("device-sending" + end); Demo.nearby(); await shot("device" + end)
+                    library.deviceTab = .log; await shot("device-log" + end); library.show(.new); await shot("device-new" + end); library.selected = nil
+                }
+                if ProcessInfo.processInfo.environment["SNAPSHOT_TOUR"] == "devices" { await devices(); continue }
                 library.ports = []; await shot("empty" + end)
                 library.ports = all
                 for (name, title) in [("ready", "Harbor Lights"), ("building", "Moth & Lantern"), ("yellow", "The Long Orchard"), ("failed", "Rally Dust 98"), ("missing", "Tidebreaker"), ("iphone", "Station Nine")] {
@@ -179,8 +184,12 @@ import Network
                 library.sheet = nil; try? await Task.sleep(for: .milliseconds(600))
                 library.sheet = .init(kind: .send, port: game("Station Nine")); await shot("send" + end)
                 library.sheet = nil; try? await Task.sleep(for: .milliseconds(600))
+                library.gettingApp = true; await shot("phone-app" + end)
+                let making = Task { await PhoneApp.shared.make() }; await shot("phone-app-making" + end); await making.value; await shot("phone-app-made" + end)
+                library.gettingApp = false; try? await Task.sleep(for: .milliseconds(600))
                 Demo.nearby(sending: true); library.sheet = .init(kind: .send, port: game("The Long Orchard")); await shot("sending" + end)
                 Demo.nearby(pairing: true); await shot("pairing" + end)
+                library.sheet = nil; try? await Task.sleep(for: .milliseconds(600)); await devices()
                 Demo.nearby(sending: true); library.sheet = nil; library.selected = game("The Long Orchard"); await shot("orchard" + end); Demo.nearby()
             }
         }

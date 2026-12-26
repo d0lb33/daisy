@@ -26,6 +26,12 @@ struct EverydaySettings: View {
                     Toggle("Menu button sends Escape", isOn: $port.settings.menuEscape)
                 }
             }
+            Section("Graphics") {
+                Toggle(isOn: Binding { port.settings.preparedShaders != false } set: { port.settings.preparedShaders = $0 ? nil : false }) {
+                    Text("Precompiled shaders")
+                    Text("The build includes the shaders found in the game's files, so the game does not make them while you play. Turn this off to test without them. The next build then leaves them out, and Transplant keeps them for when you turn it on again.")
+                }
+            }
             Section("Game Files") {
                 let size = port.scan.bytes.formatted(.byteCount(style: .file))
                 Choice(picked: $port.settings.gameFiles, id: "blocks", title: "Compressed zip (DAISYZ)", detail: "The smallest. The app can play from it without unpacking the large files. Takes the longest to make.")

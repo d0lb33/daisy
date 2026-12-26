@@ -210,7 +210,7 @@ static NSString *runProgram(NSURL *root) {
 }
 
 #ifdef DAISY_LIBRARY_HOST
-extern void w64_let_go(void);
+extern void w64_let_go(void), w64_library_room(uint64_t bytes), w64_log_free(void);
 extern int w64_quiet(double seconds);
 extern void daisy_key(int vk, int down, int ch), pe2_spin_times(double t[3]);
 extern int daisy_tap(UIWindow *from, CGPoint point, int right), daisy_second(int on), daisy_scroll(UIWindow *from, CGPoint point, double by);
@@ -266,7 +266,7 @@ static void run(NSURL *root, void (^ended)(NSString *)) {
     pthread_attr_destroy(&at);
 }
 __attribute__((visibility("default"))) const DaisyEngine64 daisy_engine64 = {
-    {(void *)a64_leave, NULL /* only 32-bit code stops there */, (void *)a64_spin, (void *)a64_unimpl, (void *)a64_trap, (void *)a64_cpuid, (void *)a64_rdtsc}, use, w64_let_go, host, run,
+    {(void *)a64_leave, NULL /* only 32-bit code stops there */, (void *)a64_spin, (void *)a64_unimpl, (void *)a64_trap, (void *)a64_cpuid, (void *)a64_rdtsc}, use, w64_let_go, w64_library_room, w64_log_free, host, run,
     w64_ios_host_sized, w64_ios_handle_presses, w64_ios_wants_lock, daisy_key, daisy_tap, daisy_second, daisy_scroll,
     pe2_spin_rest, pe2_resting, pe2_spin_times};
 #else

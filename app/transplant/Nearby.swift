@@ -1,4 +1,4 @@
-// Sends games to Transplant on an iPhone or iPad over the air. ios/Nearby.h says how the two find, pair with and talk to each
+// Sends games, and Transplant itself, to an iPhone or iPad over the air, and reads its log. ios/Nearby.h says how the two find, pair with and talk to each
 // other. Nothing here needs the rest of the app: tests/ios/nearby.sh runs it against the device's code.
 import CryptoKit
 import Foundation
@@ -28,7 +28,7 @@ struct Device: Codable, Identifiable, Hashable {
 }
 
 /// One file to send.
-struct Parcel { enum Kind: String { case game, files }; var kind: Kind, file: URL, game: String, version: String }
+struct Parcel { enum Kind: String { case game, files, app }; var kind: Kind, file: URL, game: String, version: String }
 
 enum NearbyError: LocalizedError {
     case lost               // worth another try
@@ -154,11 +154,11 @@ enum Delivery {
         return h.finalize().map { String(format: "%02x", $0) }.joined()
     }
     /// Sends one file from where the device has it. news: bytes the device has, or nil once it is checking the whole file.
-    static func send(_ p: Parcel, digest: String, over wire: Wire, news: (Int64?) -> Void) async throws {
+    static func send(_ p: Parcel, digest: String, title: String = "", part: Int = 1, of: Int = 1, over wire: Wire, news: (Int64?) -> Void) async throws {
         let f = try FileHandle(forReadingFrom: p.file)
         defer { try? f.close() }
         let size = Int64(try f.seekToEnd())
-        try await wire.send(["op": "put", "kind": p.kind.rawValue, "name": p.file.lastPathComponent, "size": size, "sha256": digest, "game": p.game, "abi": p.version])
+        try await wire.send(["op": "put", "kind": p.kind.rawValue, "name": p.file.lastPathComponent, "size": size, "sha256": digest, "game": p.game, "abi": p.version, "title": title, "part": part, "of": of])
         let m = try await wire.message()
         if m["same"] as? Bool == true { news(size); return }
         guard var at = (m["have"] as? NSNumber)?.int64Value, at >= 0, at <= size else { throw NearbyError.lost }
@@ -184,6 +184,7 @@ enum Delivery {
         enum Phase: Equatable { case connecting, reading, sending, checking, done, failed(String) }
         var device: Device, title: String, name = "", phase = Phase.connecting
         var done: Int64 = 0, total: Int64 = 1, rate = 0.0      // bytes a second
+        var app = false                                        // Transplant itself, which is only saved there
         var over: Bool { if case .failed = phase { true } else { phase == .done } }
     }
     private(set) var devices = Device.kept()
@@ -200,19 +201,25 @@ enum Delivery {
     }()
     @ObservationIgnored private var browsers = [NWBrowser]()
     @ObservationIgnored private var lookers = 0
+    @ObservationIgnored private var near = 0                    // those that also want devices without a network in common
     @ObservationIgnored private var answer: CheckedContinuation<Bool, Never>?
     @ObservationIgnored private var wire: Wire?
     @ObservationIgnored private var stopped = false
 
-    /// Looks for devices while something needs to know. Every call with true needs one with false.
-    func look(_ on: Bool) {
+    /// Looks for devices while something needs to know. Every call with true needs one with false. idly: for the sidebar, which
+    /// always looks, so only on the network. Peer-to-peer Wi-Fi takes turns with the Mac's own connection and slows it.
+    func look(_ on: Bool, idly: Bool = false) {
+        let was = (lookers > 0, near > 0)
         lookers += on ? 1 : -1
-        if on, lookers == 1 { browsers = [browse("_transplant-pair._tcp") { $0.new = $1 }, browse("_transplant._tcp") { n, f in n.here = Dictionary(f.map { ($0.id, $0.endpoint) }) { a, _ in a } }] }
-        if lookers == 0 { browsers.forEach { $0.cancel() }; browsers = []; new = []; here = [:] }
+        if !idly { near += on ? 1 : -1 }
+        guard was != (lookers > 0, near > 0) else { return }
+        browsers.forEach { $0.cancel() }; browsers = []
+        if lookers == 0 { new = []; here = [:]; return }
+        browsers = [browse("_transplant-pair._tcp", near > 0) { $0.new = $1 }, browse("_transplant._tcp", near > 0) { n, f in n.here = Dictionary(f.map { ($0.id, $0.endpoint) }) { a, _ in a } }]
     }
-    private func browse(_ type: String, _ found: @escaping @MainActor (Nearby, [Found]) -> Void) -> NWBrowser {
+    private func browse(_ type: String, _ peers: Bool, _ found: @escaping @MainActor (Nearby, [Found]) -> Void) -> NWBrowser {
         let p = NWParameters()
-        p.includePeerToPeer = true
+        p.includePeerToPeer = peers
         let b = NWBrowser(for: .bonjourWithTXTRecord(type: type, domain: nil), using: p)
         b.browseResultsChangedHandler = { [weak self, weak b] results, _ in
             let all = results.compactMap { r -> Found? in
@@ -235,6 +242,7 @@ enum Delivery {
     }
 
     /// Made-up devices, for pictures.
+    func showLog(_ d: Device, _ lines: [String]) { log(of: d).show(lines) }
     func show(_ devices: [Device], new: [Found], here: [String: NWEndpoint], job: Job? = nil, pairing: Pairing? = nil) {
         self.devices = devices; self.new = new; self.here = here; self.job = job; self.pairing = pairing
     }
@@ -261,7 +269,26 @@ enum Delivery {
     func cancelPairing() { if answer != nil { same(false) } else { wire?.close() } }
     func forget(_ d: Device) {
         if job?.device == d { cancel(); job = nil }
+        builds[d.id] = nil
+        logs[d.id]?.follow(false); logs[d.id] = nil
         do { try Device.keep(devices.filter { $0.id != d.id }); devices = Device.kept() } catch { problem = error.localizedDescription }
+    }
+
+    // MARK: what a device says about itself
+
+    /// The number of the Transplant IPA that each device had when it last said so.
+    private(set) var builds = UserDefaults.standard.dictionary(forKey: "NearbyBuilds") as? [String: Int] ?? [:]
+    func heard(_ hello: [String: Any], from d: Device) {
+        guard let n = (hello["build"] as? String).flatMap({ Int($0) }), builds[d.id] != n else { return }
+        builds[d.id] = n
+        UserDefaults.standard.set(builds, forKey: "NearbyBuilds")
+    }
+    @ObservationIgnored private var logs = [String: DeviceLog]()
+    func log(of d: Device) -> DeviceLog {
+        if let l = logs[d.id] { return l }
+        let l = DeviceLog(d, self)
+        logs[d.id] = l
+        return l
     }
 
     // MARK: sending
@@ -275,7 +302,7 @@ enum Delivery {
         guard !sending else { return }
         look(true)
         stopped = false
-        job = Job(device: device, title: title)
+        job = Job(device: device, title: title, app: parcels.first?.kind == .app)
         let awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Sending a game")
         defer { ProcessInfo.processInfo.endActivity(awake); wire = nil; look(false) }
         do {
@@ -297,14 +324,18 @@ enum Delivery {
                     wire = w
                     defer { w.close() }
                     try await w.open()
-                    try await w.send(["v": 1, "id": mac.id, "name": mac.name])
-                    _ = try await w.message()
+                    try await w.send(["v": 1, "id": mac.id, "name": mac.name, "again": tries > 0])
+                    let its = try await w.message()
+                    heard(its, from: device)
+                    if parcels[next].kind == .app, !(its["takes"] as? [String] ?? []).contains("app") {
+                        throw NearbyError.said("The Transplant on \(device.name) is too old to take its own update. Install this one another way, and the next can come like this")
+                    }
                     while next < parcels.count {
                         let p = parcels[next]
                         job?.name = p.file.lastPathComponent
                         job?.total = Int64(try p.file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 1)
                         var first: (at: ContinuousClock.Instant, bytes: Int64)?
-                        try await Delivery.send(p, digest: sums[next], over: w) { at in
+                        try await Delivery.send(p, digest: sums[next], title: title, part: next + 1, of: parcels.count, over: w) { at in
                             guard let at else { job?.phase = .checking; return }
                             job?.phase = .sending; job?.done = at
                             if at > furthest { furthest = at; tries = 0 }
@@ -321,5 +352,95 @@ enum Delivery {
         } catch {
             if stopped || error is CancellationError { job = nil } else { job?.phase = .failed(error.localizedDescription) }
         }
+    }
+}
+
+/// The log of a device, line by line as it is written there, and kept in a file on this Mac. Nothing is lost when the connection
+/// is: the device goes on from what is here, and sends the end of a run that crashed once Transplant is open there again.
+@MainActor @Observable final class DeviceLog {
+    enum State: Equatable { case off, away, connecting, live, notAllowed, tooOld, failed(String) }
+    private(set) var state = State.off
+    private(set) var lines = [String]()                 // the last ones; the file has all
+    private(set) var total = 0                          // all that ever came, to know what is new
+    private(set) var file: URL?
+    let device: Device
+    private unowned let nearby: Nearby
+    @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var run = ""
+    @ObservationIgnored private var at: Int64 = 0
+    @ObservationIgnored private var rest = Data()
+    static let most = 5000
+
+    init(_ d: Device, _ n: Nearby) { device = d; nearby = n }
+
+    static let folder: URL = ProcessInfo.processInfo.environment["TRANSPLANT_LOGS"].map { URL(fileURLWithPath: $0) }
+        ?? URL.libraryDirectory.appending(path: "Logs/Transplant")
+
+    var on: Bool { task != nil }
+    func follow(_ yes: Bool, at fixed: NWEndpoint? = nil) {
+        if !yes { task?.cancel(); task = nil; state = .off; return }
+        guard task == nil else { return }
+        task = Task { [weak self] in
+            self?.nearby.look(true)
+            while !Task.isCancelled {
+                guard let self else { return }
+                if let to = fixed ?? self.nearby.here[self.device.id] { await self.listen(to) } else { self.state = .away }
+                try? await Task.sleep(for: .seconds(self.state == .away ? 1 : 2))
+            }
+            self?.nearby.look(false)
+        }
+    }
+    func clear() { lines = [] }
+    func show(_ made: [String]) { lines = made; total = made.count; state = .live }
+
+    private func listen(_ to: NWEndpoint) async {
+        if state == .off || state == .away { state = .connecting }
+        let w = Wire(to, Wire.parameters(device, mac: nearby.mac.id))
+        await withTaskCancellationHandler {
+            defer { w.close() }
+            do {
+                try await w.open()
+                try await w.send(["v": 1, "id": nearby.mac.id, "name": nearby.mac.name, "for": "watch", "run": run, "from": at])
+                let hello = try await w.message()
+                nearby.heard(hello, from: device)
+                guard let may = hello["log"] as? Bool else { state = .tooOld; return }
+                guard may else { state = .notAllowed; return }
+                state = .live
+                while !Task.isCancelled {
+                    let m = try await w.message()
+                    guard let r = m["run"] as? String, let n = (m["at"] as? NSNumber)?.int64Value, let d = (m["bytes"] as? String).flatMap({ Data(base64Encoded: $0) }) else { throw NearbyError.lost }
+                    take(d, run: r, at: n)
+                }
+            } catch NearbyError.strange { state = .failed(NearbyError.strange.localizedDescription) } catch { if !Task.isCancelled { state = .away } }
+        } onCancel: { w.close() }
+    }
+    private func take(_ d: Data, run r: String, at n: Int64) {
+        if r != run {
+            if !rest.isEmpty { add([String(decoding: rest, as: UTF8.self)]); rest = Data() }
+            if !run.isEmpty { add(["", "Transplant was opened again", ""]) }
+            run = r
+            begin()
+        } else if n != at { add(["", "Some lines are missing here", ""]); rest = Data() }
+        at = n + Int64(d.count)
+        if let file, let f = try? FileHandle(forWritingTo: file) { _ = try? f.seekToEnd(); try? f.write(contentsOf: d); try? f.close() }
+        rest += d
+        guard let end = rest.lastIndex(of: 10) else { return }
+        add(String(decoding: rest[rest.startIndex..<end], as: UTF8.self).components(separatedBy: "\n"))
+        rest = Data(rest[rest.index(after: end)...])
+    }
+    private func add(_ new: [String]) {
+        lines += new; total += new.count
+        if lines.count > Self.most { lines.removeFirst(lines.count - Self.most) }
+    }
+    /// A file for each run. The last 30 stay.
+    private func begin() {
+        let m = FileManager.default, f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        try? m.createDirectory(at: Self.folder, withIntermediateDirectories: true)
+        let name = device.name.replacing("/", with: "-").replacing(":", with: "-")
+        let u = Self.folder.appending(path: "\(f.string(from: .now)) \(name) \(run.prefix(4)).log")
+        file = m.createFile(atPath: u.path, contents: nil, attributes: [.posixPermissions: 0o600]) ? u : nil
+        let old = ((try? m.contentsOfDirectory(at: Self.folder, includingPropertiesForKeys: nil)) ?? []).filter { $0.pathExtension == "log" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+        old.dropFirst(30).forEach { try? m.removeItem(at: $0) }
     }
 }

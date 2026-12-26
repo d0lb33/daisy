@@ -40,9 +40,9 @@ typedef struct { uint8_t slot, at, tex; uint32_t unit; } bnd;
 struct binds { int n[4], lens, ntg; bnd *of[4]; uint32_t tg[16]; MTLSize threads; };
 struct obj { void **vt; int ref, kind; const char *iface, *also; obj *res; void *priv;
     id<MTLCommandBuffer> wcb, ucb; /* last GPU work that wrote this staging resource, and that read it */ /* buffer */ id<MTLBuffer> buf; uint32_t size, usage, bind, cpu, misc, stride; void *shadow;
-    /* texture */ id<MTLTexture> tex; uint32_t w, h, d, mips, arr, fmt, samples, dim; id<MTLBuffer> stg; uint32_t stgoff[512], stgpitch[16], skip;   /* skip: the largest levels, which tex leaves out (halved) */
+    /* texture */ id<MTLTexture> tex; uint32_t w, h, d, mips, arr, fmt, samples, dim; id<MTLBuffer> stg; uint32_t stgoff[512], stgpitch[16], skip, drawn, drawn_run;   /* drawn: the last frame that drew into it, drawn_run: how many before it did without a gap; skip: the largest levels, which tex leaves out (halved) */
     /* view */ uint32_t vfmt, first, num, vmip, vslice, vcount, vdim, desc[8];
-    /* shader */ const void *code; uint64_t ncode; id<MTLFunction> fn; NSDictionary *bi; struct binds *tab; id<MTLComputePipelineState> cps; char name[64]; int lazy; struct obj *var[8], *vgs[8];
+    /* shader */ const void *code; uint64_t ncode; id<MTLFunction> fn; NSDictionary *bi; struct binds *tab; id<MTLComputePipelineState> cps; char name[64]; int lazy, asked; struct obj *var[8], *vgs[8];
     /* layout */ struct { char sem[32]; uint32_t idx, fmt, slot, off, cls, step; } el[32]; int nel;
     /* state */ uint32_t st[72]; id<MTLDepthStencilState> dss; id<MTLSamplerState> ss;
     /* query */ uint32_t qtype; uint64_t qser; int polls; uint32_t qoff[16]; int nq; uint64_t qval;
@@ -75,7 +75,8 @@ void *objc_autoreleasePoolPush(void); void objc_autoreleasePoolPop(void *);
 static inline void pool_end(void **p) { objc_autoreleasePoolPop(*p); }
 #define POOL __attribute__((cleanup(pool_end), unused)) void *pool_ = objc_autoreleasePoolPush()
 static int g_keyed;   /* pso(): the formats of the bound targets are in its key */
-static void end_enc(void) { g_keyed = 0; if (g_re) { [g_re endEncoding]; [g_re release]; g_re = nil; } if (g_ce) { [g_ce endEncoding]; [g_ce release]; g_ce = nil; } }
+static int g_counted;   /* may_skip(): it has looked at the bound targets */
+static void end_enc(void) { g_keyed = g_counted = 0; if (g_re) { [g_re endEncoding]; [g_re release]; g_re = nil; } if (g_ce) { [g_ce endEncoding]; [g_ce release]; g_ce = nil; } }
 static WINAPI64 uint32_t c_release(obj *o) {
     uint32_t r = __sync_sub_and_fetch(&o->ref, 1); if (r || o->kind == K_DEV || o->kind == K_CTX || o->kind == K_FACTORY || o->kind == K_ADAPTER) return r;
     [o->buf release]; [o->tex release]; [o->stg release]; [o->dss release]; [o->ss release]; [o->fn release]; [o->cps release]; [o->wcb release]; [o->ucb release]; free(o->shadow); if (o->tab) { for (int i = 0; i < 4; i++) free(o->tab->of[i]); free(o->tab); }
@@ -447,13 +448,31 @@ static void made_shader(const char *name, const void *code, uint64_t n, const vo
     }
 }
 /* A program may create thousands of shaders it never draws with, so one the library lacks is made only when it is
-   first bound for drawing. */
+   first used: at the draw for a vertex or pixel shader, when it is bound for the others. */
 static void need(obj *o) {
     if (!o || !o->lazy) return; o->lazy = 0;
     made_shader(o->name, o->code, o->ncode, 0, 0, 0, &o->fn, &o->bi);
     if (!o->fn && !o->bi) { fprintf(stderr, "d3d11: MISSING SHADER %s\n", o->name); return; }
     if (o->fn && !strncmp(o->name, "cs_", 3)) { NSError *e = nil; o->cps = [g_dev newComputePipelineStateWithFunction:o->fn error:&e]; if (!o->cps) fprintf(stderr, "d3d11: %s: %s\n", o->name, e.localizedDescription.UTF8String); }
 }
+/* What a draw needs and nothing has made yet. Three queues, apart from g_ahead, whose threads may all be busy with
+   shaders nobody has drawn with: more would take the fast cores the program runs on. */
+static dispatch_queue_t maker(void) {
+    static dispatch_queue_t q[3]; static unsigned turn;
+    if (!q[0]) for (int i = 0; i < 3; i++) q[i] = dispatch_queue_create("daisy.d3d11", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    return q[turn++ % 3];
+}
+/* Can a draw use this shader now? With later the draw may be left out, so one that is not made yet is made on another
+   thread and the answer is no. Without it the program waits. */
+static int have(obj *o, int later) {
+    if (!o || !o->lazy) return 1;
+    if (later) {
+        NSString *k = [NSString stringWithUTF8String:o->name];
+        pthread_mutex_lock(&g_madem); id m = g_made[k]; int made = m && m != (id)NSNull.null; pthread_mutex_unlock(&g_madem);
+        if (!made) {
+            if (o->asked) return 0; o->asked = 1; NSData *code = [NSData dataWithBytes:o->code length:o->ncode];
+            dispatch_async(maker(), ^{ @autoreleasepool { made_here(k.UTF8String, code.bytes, code.length, 0, 0, 0, 1); } }); return 0; } }
+    need(o); return 1; }
 static uint32_t mkshader(const char *k, const char *iface, const void *code, uint64_t n, obj **out) { POOL;
     if (!out) return 1; obj *o = mk(K_SH, iface, "ID3D11DeviceChild"); snprintf(o->name, 40, "%s_%016llx", k, fnv(code, n)); NSString *s = [NSString stringWithUTF8String:o->name];
     o->code = memcpy(malloc(n), code, n); o->ncode = n; o->fn = [g_lib newFunctionWithName:s]; o->bi = [g_bind[s] retain];
@@ -527,7 +546,7 @@ W64ADDR(ID3D11Device, GetPrivateData, c_getpriv) W64ADDR(ID3D11Device, SetPrivat
 /* ---- context */
 #define X(n, ret, ...) M(ID3D11DeviceContext, n, ret, obj *self, __VA_ARGS__)
 #define STAGE(P, S) \
- X(P##SetShader, void, obj *s, void *ci, uint32_t n) { need(s); C.s[S].sh = s; } \
+ X(P##SetShader, void, obj *s, void *ci, uint32_t n) { if (S != VS && S != PS) need(s); C.s[S].sh = s; } \
  X(P##SetConstantBuffers, void, uint32_t f, uint32_t n, obj *const *b) { for (uint32_t i = 0; i < n && f + i < 14; i++) { C.s[S].cb[f + i] = b ? b[i] : 0; C.s[S].cbo[f + i] = 0; } } \
  X(P##SetConstantBuffers1, void, uint32_t f, uint32_t n, obj *const *b, const uint32_t *fc, const uint32_t *nc) { for (uint32_t i = 0; i < n && f + i < 14; i++) { C.s[S].cb[f + i] = b ? b[i] : 0; C.s[S].cbo[f + i] = fc ? fc[i] : 0; } } \
  X(P##GetConstantBuffers, void, uint32_t f, uint32_t n, obj **b) { for (uint32_t i = 0; i < n; i++) { b[i] = f + i < 14 ? C.s[S].cb[f + i] : 0; if (b[i]) c_addref(b[i]); } } \
@@ -603,8 +622,24 @@ static id<MTLRenderCommandEncoder> renc(void) {
     if (C.dsv) { attach(p.depthAttachment, C.dsv); if (has_stencil(C.dsv)) attach(p.stencilAttachment, C.dsv); any = 1; if (C.dsv->vcount > 1) p.renderTargetArrayLength = C.dsv->vcount; }
     if (!any) return nil; if (nclr) clears_into(p); p.visibilityResultBuffer = g_vis; if (timing) passes++; g_re = [[cb() renderCommandEncoderWithDescriptor:p] retain]; qmark(); return g_re; }
 static MTLBlendFactor bfac(uint32_t b, int al) { switch (b) { case 1: return 0; case 2: return MTLBlendFactorOne; case 3: return MTLBlendFactorSourceColor; case 4: return MTLBlendFactorOneMinusSourceColor; case 5: return MTLBlendFactorSourceAlpha; case 6: return MTLBlendFactorOneMinusSourceAlpha; case 7: return MTLBlendFactorDestinationAlpha; case 8: return MTLBlendFactorOneMinusDestinationAlpha; case 9: return MTLBlendFactorDestinationColor; case 10: return MTLBlendFactorOneMinusDestinationColor; case 11: return MTLBlendFactorSourceAlphaSaturated; case 14: return al ? MTLBlendFactorBlendAlpha : MTLBlendFactorBlendColor; case 15: return al ? MTLBlendFactorOneMinusBlendAlpha : MTLBlendFactorOneMinusBlendColor; case 16: return MTLBlendFactorSource1Color; case 17: return MTLBlendFactorOneMinusSource1Color; case 18: return MTLBlendFactorSource1Alpha; case 19: return MTLBlendFactorOneMinusSource1Alpha; } return MTLBlendFactorOne; }
+/* May this draw be left out while its shaders or its pipeline are made? Then an object appears a moment late and the
+   program does not stop for it. The rule is the one of runtime/d3d9_draw.m: only depth-tested drawing into targets that are
+   drawn again every frame or two. A picture made once (a cached reflection, a still shadow map) would stay wrong, and a
+   full-screen step left out would blank the frame. A pixel shader that also writes elsewhere is waited for.
+   W64_WAIT_SHADERS=1 waits for all. */
+static uint32_t g_frames = 1, g_left;   /* frames presented, and draws left out since the log last said so */
+static int drawn_often(obj *t) {
+    if (t->drawn != g_frames) { t->drawn_run = t->drawn && g_frames - t->drawn <= 2 ? t->drawn_run + 1 : 0; t->drawn = g_frames; }
+    return t->drawn_run >= 3; }
+static int may_skip(void) {
+    static int often, wait = -1; if (wait < 0) wait = getenv("W64_WAIT_SHADERS") && atoi(getenv("W64_WAIT_SHADERS"));
+    if (!g_counted) { g_counted = 1; often = C.dsv != 0;      /* every target is counted, whatever the first one says */
+        for (int i = 0; i < 8; i++) if (C.rtv[i]) often &= drawn_often(C.rtv[i]->res); if (C.dsv) often &= drawn_often(C.dsv->res); }
+    if (wait || !often || (C.ds && (!C.ds->st[0] || C.ds->st[2] == 8))) return 0;      /* 8: a depth test that always passes */
+    for (int i = 0; i < 8; i++) if (C.ouav[i]) return 0;
+    return 1; }
 #include "d3d11_pipes.h"
-static id<MTLRenderPipelineState> pso(void) {
+static id<MTLRenderPipelineState> pso(int later) {
     static struct { obj *vs, *ps, *il; uint32_t st[16], f[9], smp, tc; uint32_t bl[66]; } k; k.vs = C.s[VS].sh; k.ps = C.s[PS].sh; k.il = C.il; for (int i = 0; i < 16; i++) k.st[i] = C.vb[i] ? C.vbs[i] : 0;
     if (!g_keyed) { g_keyed = 1; memset(k.f, 0, sizeof k.f); k.smp = 1; for (int i = 0; i < 8; i++) if (C.rtv[i]) { k.f[i] = (uint32_t)C.rtv[i]->tex.pixelFormat; k.smp = (uint32_t)C.rtv[i]->tex.sampleCount; } if (C.dsv) { k.f[8] = (uint32_t)C.dsv->tex.pixelFormat; k.smp = (uint32_t)C.dsv->tex.sampleCount; } }
     if (C.blend) memcpy(k.bl, C.blend->st, 264); else memset(k.bl, 0, 264); k.tc = C.topo == 1 ? 1 : C.topo <= 3 ? 2 : 3;
@@ -614,6 +649,7 @@ static id<MTLRenderPipelineState> pso(void) {
     for (int i = 0; k.il && i < k.il->nel; i++) { pelem *e = &w.el[w.nel++]; strlcpy(e->sem, k.il->el[i].sem, sizeof e->sem); e->idx = k.il->el[i].idx; e->fmt = k.il->el[i].fmt; e->slot = k.il->el[i].slot; e->off = k.il->el[i].off; e->cls = k.il->el[i].cls; e->step = k.il->el[i].step; if (e->slot < 16) w.st[e->slot] = k.st[e->slot]; }
     memcpy(w.f, k.f, sizeof w.f); w.smp = k.smp; w.tc = k.tc; w.blend = C.blend != 0; memcpy(w.bl, k.bl, sizeof w.bl);
     NSData *wk = [NSData dataWithBytes:&w length:sizeof w]; if ((p = pipe_ready(wk))) { g_pso[kd] = p; [p release]; return p; }
+    if (later && pipe_later(wk, k.vs->fn, k.ps ? k.ps->fn : nil, k.vs->bi[@"attr"])) { g_left++; return nil; }
     MTLRenderPipelineDescriptor *d = pipe_descriptor(&w, k.vs->fn, k.ps ? k.ps->fn : nil, k.vs->bi[@"attr"]);
     NSError *e = nil; double t = CACurrentMediaTime(); p = [g_dev newRenderPipelineStateWithDescriptor:d error:&e]; t = 1e3 * (CACurrentMediaTime() - t);
     if (t >= 4) fprintf(stderr, "d3d11: the program waited %.0f ms for the pipeline %s + %s\n", t, k.vs->name, k.ps ? k.ps->name : "-");
@@ -651,8 +687,10 @@ static int x11(void) { return g_hs || g_ds || (g_gs && !g_gs->bi); }
 static int predraw(void) { if (timing) draws++; if (!g_gs || !g_gs->bi || g_hs || !C.s[VS].sh) return predraw_(); obj *vs = C.s[VS].sh, *gs = g_gs, *v = slice_vs(vs, gs); if (!v) return 0; C.s[VS].sh = v; g_gs = 0; int r = predraw_(); g_gs = gs; C.s[VS].sh = vs; return r; }
 static int predraw_(void) {
     if (g_gs || g_hs || g_ds) { static int n; if (n++ < 5) fprintf(stderr, "d3d11: draw with a geometry or tessellation shader skipped\n"); return 0; }
-    if (!C.s[VS].sh || !C.s[VS].sh->fn || (C.s[PS].sh && !C.s[PS].sh->fn) || C.topo < 1 || C.topo > 5) return 0;
-    id<MTLRenderPipelineState> p = pso(); if (!p) return 0; id<MTLRenderCommandEncoder> e = renc(); if (!e) return 0; if (E.pso != p) [e setRenderPipelineState:E.pso = p]; return d11state(e) && d11vb(e); }
+    if (!C.s[VS].sh || C.topo < 1 || C.topo > 5) return 0;
+    int later = may_skip(), vs = have(C.s[VS].sh, later), ps = have(C.s[PS].sh, later); if (!vs || !ps) { g_left++; return 0; }
+    if (!C.s[VS].sh->fn || (C.s[PS].sh && !C.s[PS].sh->fn)) return 0;
+    id<MTLRenderPipelineState> p = pso(later); if (!p) return 0; id<MTLRenderCommandEncoder> e = renc(); if (!e) return 0; if (E.pso != p) [e setRenderPipelineState:E.pso = p]; return d11state(e) && d11vb(e); }
 static int d11state(id<MTLRenderCommandEncoder> e) {
     uint32_t tw = ~0u, th = ~0u; for (int i = 0; i < 8; i++) if (C.rtv[i]) { tw = mipd(C.rtv[i]->res->w, C.rtv[i]->vmip); th = mipd(C.rtv[i]->res->h, C.rtv[i]->vmip); break; } if (tw == ~0u && C.dsv) { tw = mipd(C.dsv->res->w, C.dsv->vmip); th = mipd(C.dsv->res->h, C.dsv->vmip); }
     MTLViewport v[16]; for (uint32_t i = 0; i < C.nvp; i++) v[i] = (MTLViewport){C.vp[i][0], C.vp[i][1], C.vp[i][2], C.vp[i][3], C.vp[i][4], C.vp[i][5]}; int all = !E.state; E.state = 1;   /* a new encoder has nothing yet */
@@ -840,6 +878,7 @@ static void present_draw(id<MTLTexture> src, id<MTLTexture> dst) {
     id<MTLRenderCommandEncoder> r = [(g_pcb ? g_pcb : cb()) renderCommandEncoderWithDescriptor:rp]; if (pe2_present_fence) [r waitForFence:pe2_present_fence beforeStages:MTLRenderStageFragment]; [r setRenderPipelineState:g_blitp]; [r setFragmentTexture:src atIndex:0]; [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [r endEncoding];
 }
 M(IDXGISwapChain, Present, uint32_t, obj *s, uint32_t sync, uint32_t fl) { WAIT_FRONT(); if (s->priv) return present12(s, sync, fl); @autoreleasepool { end_enc(); if (fl & 1) return 0;
+    if (++g_frames % 300 == 0 && g_left) { fprintf(stderr, "d3d11: %u draws left out in the last 300 frames, until their shaders and pipelines were ready\n", g_left); g_left = 0; }
 #if !TARGET_OS_IOS
     s->layer.displaySyncEnabled = sync != 0;
     /* Optional pacing for games that spin without waiting on IOSurface presentation. */

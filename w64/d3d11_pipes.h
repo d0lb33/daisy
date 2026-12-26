@@ -73,3 +73,14 @@ static void pipe_remember(NSData *key, id<MTLRenderPipelineState> p) {
     pthread_mutex_lock(&g_warm_lock); int known = g_warm[key] != nil; size_t n = g_warm.count; g_warm[key] = p; pthread_mutex_unlock(&g_warm_lock);
     if (known || n >= PIPE_MAX || !pipe_file()) return;
     pipe_rec r = pipe_record(key.bytes); int fd = open(pipe_file(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644); if (fd >= 0) { (void)!write(fd, &r, sizeof r); close(fd); } }
+/* Make a pipeline away from the program's thread. Returns 0 when it cannot be made: the caller then tries it itself and
+   says why. */
+static int pipe_later(NSData *key, id<MTLFunction> vf, id<MTLFunction> pf, NSArray *attr) {
+    static NSMutableDictionary *making;   /* pipe11 -> true while it is made, false when that failed */
+    pthread_mutex_lock(&g_warm_lock); if (!making) making = [NSMutableDictionary new]; NSNumber *m = making[key]; if (!m) making[key] = @YES; int ok = !m || m.boolValue; pthread_mutex_unlock(&g_warm_lock);
+    if (m) return ok;
+    MTLRenderPipelineDescriptor *d = pipe_descriptor(key.bytes, vf, pf, attr);
+    dispatch_async(maker(), ^{ @autoreleasepool {
+        id<MTLRenderPipelineState> p = pipe_ready(key); if (!p && (p = [g_dev newRenderPipelineStateWithDescriptor:d error:nil])) pipe_remember(key, p);
+        pthread_mutex_lock(&g_warm_lock); if (p) [making removeObjectForKey:key]; else making[key] = @NO; pthread_mutex_unlock(&g_warm_lock); [p release]; } });
+    return 1; }

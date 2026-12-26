@@ -1477,6 +1477,8 @@ def main():
     shader = p.add_mutually_exclusive_group()
     shader.add_argument("--shader-recipes", help="Compile a PE32 D3D9 recipe directory for each selected SDK")
     shader.add_argument("--shader-library", help="iOS shaders.metallib built from D3D9 recipes (32-bit only)")
+    p.add_argument("--no-prepared-shaders", action="store_true",
+                   help="Build in no shaders, whatever other options name. The game makes each one as it runs, for a test")
     p.add_argument("--d3d11-shaders", metavar="DIR",
                    help="64-bit only: shaders.metallib, shaders.json and sc/ made for this SDK (docs/IOS.md)")
     p.add_argument("--asset-catalog", help="Optional .xcassets folder containing AppIcon")
@@ -1530,6 +1532,8 @@ def main():
             p.error("Choose a new .ipa outside the game directory")
         if any(os.path.lexists(str(args.ipa) + ext) for ext in ("", ".sha256", ".symbols")):
             p.error("Archive or sidecar already exists. Choose a new --ipa name")
+    if args.no_prepared_shaders:
+        args.shader_recipes = args.shader_library = args.d3d11_shaders = None
     if args.steam in ("none", "game"):
         if args.steam_appid or args.provision_steam or args.prepare_wifi:
             p.error(f"--steam {args.steam} does not use a Steam account. Leave out --steam-appid, --provision-steam and --prepare-wifi")

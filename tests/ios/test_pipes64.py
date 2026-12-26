@@ -19,6 +19,7 @@ static uint64_t fnv(const uint8_t *p, uint64_t n) { uint64_t h = 0xcbf29ce484222
 static MTLVertexFormat vfas(uint32_t f, NSString *reads) { return MTLVertexFormatFloat4; }
 static MTLBlendFactor bfac(uint32_t b, int al) { return b == 5 ? MTLBlendFactorSourceAlpha : MTLBlendFactorOneMinusSourceAlpha; }
 static NSArray *made_here(const char *n, const void *c, uint64_t k, const void *g, uint64_t gn, const char *gs, int ahead) { return @[]; }
+static dispatch_queue_t maker(void) { return dispatch_get_global_queue(0, 0); }
 #include "w64/d3d11_pipes.h"
 static pipe11 one(const char *ps, uint32_t blend) {
     pipe11 d; memset(&d, 0, sizeof d); strcpy(d.vs, "vs_1"); strcpy(d.ps, ps); strcpy(d.el[0].sem, "position"); d.nel = 1; d.st[0] = 16;

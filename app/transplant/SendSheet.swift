@@ -22,6 +22,9 @@ struct SendSheet: View {
             Form {
                 game
                 if !port.parcels.isEmpty || port.finished("iphone") == nil { devices }
+                Section { PhoneAppRow() } header: { Text("The Transplant app") } footer: {
+                    Text("The device needs it once, and again after an update here. Sign and install it with the tool you use.").font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                }
                 separate
             }
             .formStyle(.grouped).scrollBounceBehavior(.basedOnSize)
@@ -84,7 +87,7 @@ struct SendSheet: View {
     @ViewBuilder private var devices: some View {
         Section {
             ForEach(nearby.devices) { d in
-                row(symbol(d.model), d.name, words(d)) {
+                row(d.symbol, d.name, words(d)) {
                     if let job = nearby.job, job.device == d, !job.over { Button("Cancel") { if Demo.on { Demo.nearby() } else { nearby.cancel() } } }
                     else { Button("Send") { if Demo.on { Demo.nearby(sending: true); return }; Task { await nearby.send(parcels, title: port.settings.title, to: d) } }.disabled(nearby.sending || nearby.here[d.id] == nil || parcels.isEmpty) }
                     Menu { Button("Forget Device…") { forgetting = d } } label: { Image(systemName: "ellipsis") }.menuStyle(.button).buttonStyle(.borderless).menuIndicator(.hidden).fixedSize().accessibilityLabel("More for \(d.name)")
@@ -92,7 +95,7 @@ struct SendSheet: View {
                 if let job = nearby.job, job.device == d { SendingBar(job: job) }
             }
             ForEach(nearby.new.filter { f in !nearby.devices.contains { $0.id == f.id } }) { f in
-                row(symbol(f.name), f.name, "Ready to pair") { Button("Pair…") { if Demo.on { Demo.nearby(pairing: true); return }; Task { await nearby.pair(f) } }.disabled(nearby.pairing != nil || nearby.sending) }
+                row(Device.symbol(f.name), f.name, "Ready to pair") { Button("Pair…") { if Demo.on { Demo.nearby(pairing: true); return }; Task { await nearby.pair(f) } }.disabled(nearby.pairing != nil || nearby.sending) }
             }
             if !nearby.problem.isEmpty { Label(nearby.problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.secondary).symbolRenderingMode(.multicolor) }
         } header: {
@@ -103,7 +106,6 @@ struct SendSheet: View {
                 .font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
-    private func symbol(_ model: String) -> String { model.localizedCaseInsensitiveContains("iphone") ? "iphone" : model.localizedCaseInsensitiveContains("mac") ? "macbook" : "ipad" }
     private func words(_ d: Device) -> String { nearby.here[d.id] == nil ? "Not nearby. Open Transplant on it" : "Nearby" }
 
     // MARK: an app of its own
@@ -162,8 +164,8 @@ struct SendingBar: View {
                 s += ", about " + Duration.seconds(Double(job.total - job.done) / job.rate).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide, maximumUnitCount: 1)) + " left"
             }
             return s
-        case .checking: return "\(job.device.name) is checking and adding \(job.name)"
-        case .done: return "\(job.title) is in the library on \(job.device.name)"
+        case .checking: return "\(job.device.name) is checking and \(job.app ? "saving" : "adding") \(job.name)"
+        case .done: return job.app ? "\(job.title) is on \(job.device.name). Press Install there" : "\(job.title) is in the library on \(job.device.name)"
         case .failed(let why): return why
         }
     }

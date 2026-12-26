@@ -642,6 +642,19 @@ class ProgressTest(Case):
         self.assertTrue(Path(now["done"]["ipa"]).is_file())
         self.assertEqual(json.loads((self.dest / "scan.json").read_text())["port"], str(self.dest))    # so the app lists it
 
+    def test_prepared_shaders_can_be_left_out_and_come_back(self):
+        self.start().communicate(timeout=60)
+        kept, settings_file = self.dest / "shaders" / "vs_1.recipe", self.dest / "port.json"
+        kept.parent.mkdir(exist_ok=True)
+        kept.write_bytes(b"1")
+        for on in (True, False, True):
+            settings_file.write_text(json.dumps({**json.loads(settings_file.read_text()), "prepared_shaders": on}))
+            p = self.start()
+            command = next(line for line in p.communicate(timeout=60)[0].splitlines() if line.startswith("$ "))
+            self.assertEqual(p.returncode, 0)
+            self.assertEqual(("--shader-recipes" in command, "--no-prepared-shaders" in command), (on, not on))
+            self.assertTrue(kept.is_file())
+
     def test_package_for_the_library(self):
         for x in range(2):
             out = (p := self.start("library")).communicate(timeout=60)[0]
@@ -656,6 +669,37 @@ class ProgressTest(Case):
         self.assertIn("disk is full", p.communicate(timeout=60)[0])
         self.assertNotEqual(p.returncode, 0)
         self.assertEqual(package.read_bytes(), before)
+
+    def test_the_app_for_iphone_and_ipad(self):
+        home, code = self.tmp / "phone-app", self.tmp / "Checkout"
+        for d in ("ios", "runtime", "w64", "tools"):
+            (code / d).mkdir(parents=True)
+        for n in ("build_ios.py", "package_ios.py"):
+            (code / "tools" / n).touch()
+        (code / "ios/a.m").write_text("one")
+        (code / "tools/build_library.py").write_text(
+            "import os, pathlib, sys\nif os.environ.get('FAKE_FAILS'): sys.exit('error: The disk is full')\n"
+            "print('64-bit runtime: 3 files')\npathlib.Path(sys.argv[sys.argv.index('--ipa') + 1]).write_bytes(b'ipa')\n")
+
+        def make():
+            with mock.patch("sys.stdout", io.StringIO()) as said, mock.patch.object(port_setup.signal, "signal"):
+                port_setup.phone_app(home)
+            return json.loads(said.getvalue().split("@DONE ")[1])
+        with mock.patch.object(port_setup, "HERE", code), mock.patch.object(port_setup, "transplant_version", return_value="x"):
+            self.assertEqual(port_setup.phone_state(home), {"ipa": "", "bytes": 0, "number": 0, "current": False})
+            first = make()
+            self.assertEqual(first, {"ipa": str(home / "Transplant-1.ipa"), "bytes": 3, "number": 1, "current": True})
+            (code / "w64/steam_answers.h").touch()      # made by a build, so not a change
+            self.assertTrue(port_setup.phone_state(home)["current"])
+            (code / "ios/a.m").write_text("two")
+            self.assertFalse(port_setup.phone_state(home)["current"])
+            with mock.patch.dict(os.environ, FAKE_FAILS="1"), self.assertRaisesRegex(SystemExit, "The disk is full"):
+                make()
+            self.assertEqual(port_setup.phone_state(home), {**first, "current": False})       # the older one is still there
+            self.assertEqual(make()["number"], 2)
+            self.assertTrue((home / "Transplant-1.ipa").is_file())
+            os.unlink(home / "Transplant-2.ipa")
+            self.assertEqual(port_setup.phone_state(home)["ipa"], "")
 
     def test_package_name(self):
         self.assertEqual(port_setup.package_of(self.tmp / "t" / "work" / "app", {"title": "../A: B/C\\D"}), self.tmp / "t" / "packages" / "-A- B-C-D.transplant")

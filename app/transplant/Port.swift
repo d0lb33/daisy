@@ -56,10 +56,12 @@ struct Settings: Codable, Equatable {
     var gameFiles: String   // blocks, plain, none or inside
     // Left out of the file for a game without a launcher
     var launcher: String?, skipLauncher: Bool?, launcherFiles: [String]?
+    var preparedShaders: Bool?      // left out: yes
     enum CodingKeys: String, CodingKey {
         case folder, exe, title, bits, files, steam, steamAppID = "steam_app_id", launch, touch
         case menuEscape = "menu_escape", gameFiles = "game_files"
         case launcher, skipLauncher = "skip_launcher", launcherFiles = "launcher_files"
+        case preparedShaders = "prepared_shaders"
     }
 }
 
@@ -468,7 +470,7 @@ struct Progress: Decodable {
                 new.launch = old.launch; new.touch = old.touch
                 new.menuEscape = old.menuEscape
             }
-            new.title = old.title; new.gameFiles = old.gameFiles
+            new.title = old.title; new.gameFiles = old.gameFiles; new.preparedShaders = old.preparedShaders
             if let first, found.bits == 32 {
                 new.launcher = first; new.skipLauncher = skipping ? true : nil
                 let same = first == old.launcher && old.launcherFiles != nil
@@ -651,11 +653,17 @@ struct Progress: Decodable {
     struct Sheet: Identifiable { enum Kind { case log, send }; var kind: Kind, port: Port; var id: String { "\(kind)" } }
 
     var ports = [Port]()
-    var selected: Port?      // the game whose page is open, or nil for the library
+    var selected: Port? { didSet { device = nil } }      // the game whose page is open, or nil for the library
+    enum Place: Hashable { case new, one(String) }
+    private(set) var device: Place?     // the page of a device is open instead
+    var deviceTab = DevicePage.Tab.send
+    var forgetting: Device?
+    func show(_ d: Place) { selected = nil; device = d }
     var shelf = Shelf.all
     var search = ""
     var removing: Port?      // the one being asked about
     var sheet: Sheet?
+    var gettingApp = false   // the sheet with the app for iPhone and iPad
     var adding: String?      // the folder being looked through
     var problem: String?
     private let games: URL

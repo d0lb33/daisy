@@ -65,26 +65,26 @@ __thread char *a64_va;
 static uint8_t g_taken[256];
 static vmf_map g_free0;   /* what was free when the app was loaded */
 #ifdef DAISY_LIBRARY_HOST
-/* The app holds many games and learns which one it runs long after it has started. So it holds every address that a build puts
-   modules at (tools/build_ios.py bases64), and that a program which cannot move has, until then. Held addresses cost no memory. */
-static vmf_range g_held[2 * VMF_MAX]; static int g_nheld; static mach_port_t g_main;
-__attribute__((constructor(101))) static void hold_places(void) {
+#include "places.h"
+static mach_port_t g_main;
 #if TARGET_OS_SIMULATOR
-    static const vmf_range want[] = {{0x140000000, 0x180000000}, {0x10000000000, 0x10200000000}};
+static const vmf_range g_want[] = {{0x140000000, 0x180000000}, {0x10000000000, 0x10200000000}};
+#define LIBRARY_AT 0x10100000000ull
 #else
-    static const vmf_range want[] = {{0x140000000, 0x180000000}, {0x7040000000, 0x7180000000}};
+static const vmf_range g_want[] = {{0x140000000, 0x180000000}, {0x7040000000, 0x7180000000}};
+#define LIBRARY_AT 0x7100000000ull
 #endif
+__attribute__((constructor(101))) static void hold_places(void) {
     vmf_scan(&g_free0, FREE_FROM, 32 << 20, 0); g_main = mach_thread_self();
-    for (int k = 0; k < 2; k++) {
-        static vmf_map now; vmf_scan(&now, want[k].a, 1 << 20, 0);
-        for (int i = 0; i < now.n && now.r[i].a < want[k].e; i++) {
-            vmf_range r = {now.r[i].a, now.r[i].e < want[k].e ? now.r[i].e : want[k].e}; vm_address_t at = (vm_address_t)r.a;
-            if (vm_allocate(mach_task_self(), &at, (vm_size_t)(r.e - r.a), VM_FLAGS_FIXED) == KERN_SUCCESS) g_held[g_nheld++] = r;
-        }
-    }
+    for (int k = 0; k < 2; k++) places_take(g_want[k].a, g_want[k].e, 1 << 20);
 }
+/* Around the signing and loading of a game's library: room for `bytes`, and with 0 no more. */
+void w64_library_room(uint64_t bytes) { if (bytes) places_open(bytes, LIBRARY_AT); else places_close(); }
+/* What is free, to the log: why a library did not load. */
+void w64_log_free(void) { static vmf_map now; static char t[4096]; vmf_scan(&now, FREE_FROM, 16 << 20, 0); vmf_text(t, sizeof t, &now, "\n"); fprintf(stderr, "vm: addresses end at %#llx, free in parts of 16 MB and more:\n%s", now.top, t); }
 /* All of it goes back, but for the places of the game's own modules. */
 void w64_let_go(void) {
+    pthread_mutex_lock(&g_places);
     for (int k = 0; k < g_nheld; k++) for (uint64_t at = g_held[k].a, e = g_held[k].e; at < e; ) {
         uint64_t stop = e, next = e;
         for (int i = 0; app_a64[i].m && i < 256; i++) {
@@ -94,7 +94,8 @@ void w64_let_go(void) {
         if (stop > at) vm_deallocate(mach_task_self(), (vm_address_t)at, (vm_size_t)(stop - at));
         at = next;
     }
-    g_nheld = 0;
+    g_nheld = 0; g_open = (vmf_range){0, 0};
+    pthread_mutex_unlock(&g_places);
 }
 static void take_images(void) {
     for (int i = 0; app_a64[i].m && i < 256; i++) for (int k = 0; k < g_nheld; k++)

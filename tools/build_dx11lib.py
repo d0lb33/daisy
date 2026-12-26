@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Rewrite Direct3D 11 shaders as Metal: one shaders.metallib and shaders.json, names = <kind>_<hash of the bytecode>.
 
-  build_dx11lib.py <folder of .dxbc> <output folder> [--sdk macosx|iphoneos|iphonesimulator|maccatalyst] [--min-ios 18.0]"""
+  build_dx11lib.py <folder of .dxbc> <output folder> [--sdk macosx|iphoneos|iphonesimulator|maccatalyst] [--min-ios 18.0] [--cache <folder>]
+
+--cache keeps each compiled shader, by its Metal source, the compiler and its options. A later run compiles only what is not
+there, so one that was stopped goes on where it was, and a change here or in dxbc.py costs what it changes."""
 import sys; sys.dont_write_bytecode = True   # no .pyc cache: it records the folder the tools ran from
 import argparse
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import glob
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
+import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pe2mac')); import dxbc
 
 
@@ -46,6 +52,7 @@ def main():
     p.add_argument('--sdk', choices=['macosx', 'iphoneos', 'iphonesimulator', 'maccatalyst'], default='macosx')
     p.add_argument('--min-ios', default='18.0')
     p.add_argument('--jobs', type=int, default=4)
+    p.add_argument('--cache')
     a = p.parse_args()
     target = 'air64-apple-macos14.0' if a.sdk == 'macosx' else \
         f'air64-apple-ios{a.min_ios}' + {'iphonesimulator': '-simulator', 'maccatalyst': '-macabi'}.get(a.sdk, '')
@@ -76,19 +83,39 @@ def main():
         # One process start per compile is most of the cost: find the compiler once, then hand it several files.
         metal = subprocess.run(['xcrun', '-sdk', tools, '--find', 'metal'], capture_output=True, text=True, check=True).stdout.strip()
         sdk = subprocess.run(['xcrun', '-sdk', tools, '--show-sdk-path'], capture_output=True, text=True, check=True).stdout.strip()
+        version = subprocess.run([metal, '--version'], capture_output=True, text=True, check=True).stdout.split('InstalledDir')[0]
+        system = subprocess.run(['xcrun', '-sdk', tools, '--show-sdk-build-version'], capture_output=True, text=True, check=True).stdout
+        def kept(n):
+            source = open(f'{tmp}/{n}.metal', 'rb').read()
+            return os.path.join(a.cache, hashlib.sha256('\0'.join([target, version, system, *maths(n), '']).encode() + source).hexdigest()[:40] + '.air')
         def compile_(names):
             return subprocess.run([metal, '-target', target, '-isysroot', sdk, *maths(names[0]), '-w', '-c'] + [n + '.metal' for n in names],
                                   cwd=tmp, capture_output=True, text=True)
+        def keep(names):
+            for n in names if a.cache else ():
+                part = f'{places[n]}.{os.getpid()}.part'
+                shutil.copyfile(f'{tmp}/{n}.air', part); os.replace(part, places[n])
         def batch(names):
-            if not compile_(names).returncode: return []
+            if not compile_(names).returncode: keep(names); return []
             out = []
             for n in names:
                 r = compile_([n])
-                if r.returncode: out.append((n, next((l for l in r.stderr.split('\n') if 'error' in l), '')[-160:]))
+                if not r.returncode: keep([n])
+                else: out.append((n, next((l for l in r.stderr.split('\n') if 'error' in l), '')[-160:]))
             return out
-        done = 0
+        done, new = 0, jobs
+        if a.cache:
+            os.makedirs(a.cache, exist_ok=True)
+            places, new = {n: kept(n) for n in jobs}, []
+            for n in jobs:
+                try: os.link(places[n], f'{tmp}/{n}.air')
+                except FileNotFoundError: new.append(n); continue
+                except OSError: shutil.copyfile(places[n], f'{tmp}/{n}.air')     # another disk
+                os.utime(places[n])
+            done = len(jobs) - len(new)
+            print(f'{done} of {len(jobs)} shaders are ready from an earlier build', flush=True)
         with ThreadPoolExecutor(a.jobs) as ex:
-            kinds = [[n for n in jobs if maths(n) == m] for m in sorted(set(map(maths, jobs)))]
+            kinds = [[n for n in new if maths(n) == m] for m in sorted(set(map(maths, new)))]
             groups = [k[i:i + 16] for k in kinds for i in range(0, len(k), 16)]
             for g, failed in zip(groups, ex.map(batch, groups)):
                 for n, why in failed: bad.append((n, why)); del B[n]
@@ -101,6 +128,8 @@ def main():
         out = os.path.abspath(a.out)
         subprocess.run(['xcrun', '-sdk', tools, 'metallib', '-o', f'{out}/shaders.metallib', 'all.metalar'], check=True, cwd=tmp)
         with open(f'{out}/shaders.json', 'w') as f: json.dump(B, f, separators=(',', ':'))
+        for f in os.scandir(a.cache) if a.cache else ():      # of an older game version or compiler, or cut short
+            if f.name.endswith(('.air', '.part')) and f.stat().st_mtime < time.time() - 60 * 86400: os.unlink(f.path)
     print(f'{len(B)} shaders built, {len(bad)} not:', bad[:10])
 
 

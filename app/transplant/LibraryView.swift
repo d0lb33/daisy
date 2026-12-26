@@ -7,7 +7,7 @@ struct Main: View {
 
     enum Place: Hashable { case shelf(Library.Shelf), game(Port) }
     private var place: Binding<Place?> {
-        Binding { library.selected.map(Place.game) ?? .shelf(library.shelf) } set: { new in
+        Binding { library.device != nil ? nil : library.selected.map(Place.game) ?? .shelf(library.shelf) } set: { new in
             switch new {
             case .shelf(let s): library.selected = nil; library.shelf = s
             case .game(let p): library.selected = p
@@ -34,11 +34,14 @@ struct Main: View {
                     }
                 }
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) { DevicesPanel(library: library) }
             .onDeleteCommand { if let port = library.selected, !port.building { library.removing = port } }
             .navigationSplitViewColumnWidth(min: 180, ideal: 220, max: 320)
         } detail: {
             Group {
-                if let port = library.selected { GamePage(library: library, port: port).id(ObjectIdentifier(port)) }
+                if case .new? = library.device { NewDevicePage(library: library) }
+                else if case .one(let id)? = library.device, let d = Nearby.shared.devices.first(where: { $0.id == id }) { DevicePage(library: library, device: d).id(id) }
+                else if let port = library.selected { GamePage(library: library, port: port).id(ObjectIdentifier(port)) }
                 else { Shelf(library: library) }
             }
         }
@@ -60,6 +63,7 @@ struct Main: View {
             case .send: SendSheet(port: sheet.port)
             }
         }
+        .sheet(isPresented: $library.gettingApp) { PhoneAppSheet() }
         .confirmationDialog("Remove \(library.removing?.settings.title ?? "")?", isPresented: Binding { library.removing != nil } set: { if !$0 { library.removing = nil } }, presenting: library.removing) { port in
             Button("Remove from Library") { Task { await library.remove(port, trash: false) } }
             if port.hasBuild {
@@ -69,6 +73,9 @@ struct Main: View {
         } message: { port in
             Text("The game's folder, zips, IPAs and .transplant files stay where they are.\(port.hasBuild ? " Its settings, cover and builds, with any Mac app made here, stay too unless you move them to the Trash." : "")")
         }
+        .confirmationDialog("Forget \(library.forgetting?.name ?? "")?", isPresented: Binding { library.forgetting != nil } set: { if !$0 { library.forgetting = nil } }, presenting: library.forgetting) { d in
+            Button("Forget Device", role: .destructive) { if library.device == .one(d.id) { library.selected = nil }; Nearby.shared.forget(d) }
+        } message: { _ in Text("This Mac can no longer send to it or read its log until you pair them again. The games on it stay.") }
         .alert("Something Went Wrong", isPresented: Binding { library.problem != nil } set: { if !$0 { library.problem = nil } }) {
             Button("OK") {}
         } message: { Text(library.problem ?? "") }
@@ -156,6 +163,10 @@ struct Shelf: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button { library.gettingApp = true } label: { Label("Get Transplant for iPhone and iPad", systemImage: "iphone.gen3") }
+                    .help("Get the Transplant app for iPhone and iPad")
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button { library.choose() } label: { Label("Add Game", systemImage: "plus") }
                     .disabled(library.adding != nil).help("Add the folder of an installed Windows game")

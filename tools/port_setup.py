@@ -5,6 +5,8 @@
   port_setup.py save <port folder> < settings.json      port.json, modules.args and options.args
   port_setup.py build <port folder> --for mac|iphone|library    runs the builder with those files (daisy64.py for a 64-bit Mac, build_ios.py
         otherwise). library: a .transplant file for the Transplant app of many games (tools/build_library.py)
+  port_setup.py phone-app [--check]                    the Transplant app for iPhone and iPad as an unsigned IPA, or whether the last one
+        still has this checkout's code
   port_setup.py add <port folder> <file>                take a Microsoft library the game lacks out of its installer
   port_setup.py why <port folder>                       what the Mac app's last run says about how the game ended
   port_setup.py export <port folder> <new.zip>          settings, logs and a summary, to send to someone who can help
@@ -452,6 +454,8 @@ def checked(port):
     for key, kind in (("launcher", str), ("skip_launcher", bool), ("launcher_files", list)):
         if not isinstance(port.get(key, kind()), kind):
             raise Problem(f"The settings have no usable {key}")
+    if not isinstance(port.get("prepared_shaders", True), bool):
+        raise Problem("The settings have no usable prepared_shaders")
     launcher = port.get("launcher", "")
     if launcher:
         parts = launcher.split("/")
@@ -762,6 +766,8 @@ def game_shaders(dest, port, started=lambda p: None, target="iphone"):
                 print(text, end="", flush=True)
                 if m := re.match(r"(\d+)/(\d+) compiled", text):
                     say("start", 0.015, f"Prepared {m[1]} of {m[2]} shaders")
+                elif m := re.match(r"(\d+) of (\d+) shaders are ready", text):
+                    say("start", 0.015, f"{m[1]} of {m[2]} shaders kept from an earlier build")
         return p.wait() == 0
     say("start", 0.01, "Looking for shaders in the game's files")
     try:
@@ -793,7 +799,8 @@ def library_11(dest, port, tools, run, target="iphone"):
         if count:
             say("start", 0.015, f"Preparing {count} shaders")
             jobs = max(1, min(8, (os.cpu_count() or 2) - 2))
-            if not run(tools / "build_dx11lib.py", part / "dxbc", part, "--sdk", "maccatalyst" if target == "mac" else "iphoneos", "--jobs", jobs):
+            if not run(tools / "build_dx11lib.py", part / "dxbc", part, "--sdk", "maccatalyst" if target == "mac" else "iphoneos", "--jobs", jobs,
+                       "--cache", str(out) + "-compiled"):
                 return False
             shutil.rmtree(part / "dxbc")
         shutil.rmtree(out, ignore_errors=True)
@@ -969,13 +976,18 @@ def build_port(dest, target):
     def started(search):
         nonlocal child
         child = search
-    game_shaders(dest, port, started, target)
-    shaders = kept_shaders(dest, port)
+    prepared = port.get("prepared_shaders", True)
+    if prepared:
+        game_shaders(dest, port, started, target)
+    else:       # what is prepared stays in the port folder, for when this is on again
+        command.append("--no-prepared-shaders")
+        print("Prepared shaders are off. The game makes its shaders as it runs", flush=True)
+    shaders = kept_shaders(dest, port) if prepared else 0
     if shaders:
         command += ["--shader-recipes", str(dest / "shaders")]
         print(f"Shaders from the game and from playing it on this Mac, ready in this app: {shaders}", flush=True)
     library = library_place(dest, target) / "shaders.metallib"
-    if port["bits"] == 64 and library.is_file() and not own_library(dest):
+    if prepared and port["bits"] == 64 and library.is_file() and not own_library(dest):
         command += ["--d3d11-shaders", str(library.parent)]
         print(f"Shaders from the game's files, ready in this app: {len(json.loads((library.parent / 'shaders.json').read_text()))}", flush=True)
     ipa = zipped = package = None
@@ -1051,6 +1063,79 @@ def build_port(dest, target):
     say("done", 1.0, "Done")
     Status.now.set(done=done)
     print("@DONE " + json.dumps(done), flush=True)
+
+
+PHONE_APP = Path("build") / "phone-app"          # in the checkout
+MADE_HERE = re.compile(r"^steam_(gen|widths|answers|structs|tables)\.|\.o$|^\.")       # not part of the source
+
+
+def phone_sources():
+    """One name for the code that the Transplant app for iPhone and iPad is made of. Another one means a new IPA has changes."""
+    files = [p for d in ("ios", "runtime", "w64") for p in (HERE / d).rglob("*") if p.is_file() and not MADE_HERE.search(p.name) and "__pycache__" not in p.parts]
+    files += [HERE / "tools" / n for n in ("build_library.py", "build_ios.py", "package_ios.py")]
+    mark = hashlib.sha256()
+    for p in sorted(files):
+        mark.update(f"{p.relative_to(HERE)}\0{hashlib.sha256(p.read_bytes()).hexdigest()}\n".encode())
+    return mark.hexdigest()
+
+
+def phone_state(home=None):
+    """The last IPA that was made here, and whether it still has this checkout's code. Without one: ipa is empty."""
+    try:
+        kept = json.loads(((home or HERE / PHONE_APP) / "made.json").read_text())
+        size = Path(kept["ipa"]).stat().st_size
+    except (OSError, ValueError, KeyError):
+        return {"ipa": "", "bytes": 0, "number": 0, "current": False}
+    return {"ipa": kept["ipa"], "bytes": size, "number": kept["number"], "current": kept["sources"] == phone_sources()}
+
+
+def phone_app(home=None):
+    """Make the IPA from this checkout. A game's package fits only the Transplant app made with the same runtime headers, so
+    one from here fits the packages that are built here. Older IPAs stay, with the symbols that read their crash logs."""
+    home = home or HERE / PHONE_APP
+    home.mkdir(parents=True, exist_ok=True)
+    lock = open(home / "build.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise Problem("The Transplant app is already being made")
+    child = None
+
+    def cancel(*_):
+        if child:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        print("Stopped", flush=True)
+        os._exit(130)
+    signal.signal(signal.SIGTERM, cancel)
+    signal.signal(signal.SIGINT, cancel)
+    number = 1 + max((int(m[1]) for f in os.listdir(home) if (m := re.match(r"Transplant-(\d+)\.ipa", f))), default=0)
+    ipa, sources = home / f"Transplant-{number}.ipa", phone_sources()
+    say("start", 0.05, "Compiling the 64-bit runtime")
+    tail = []
+    with open(home / "build.log", "w") as log:
+        child = subprocess.Popen([sys.executable, "-I", "-B", "-u", str(HERE / "tools" / "build_library.py"), "app", str(home / "Project"), "--ipa", str(ipa),
+                                  "--build-number", str(number)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+        for text in child.stdout:
+            log.write(text)
+            log.flush()
+            text = text.rstrip("\n")
+            print(text, flush=True)
+            tail = (tail + [text])[-200:]
+            if text.startswith("64-bit runtime: "):
+                say("app", 0.45, "Building the app")
+            elif text.startswith("Built "):
+                say("app", 0.9, "Packing the IPA")
+        failed = child.wait()
+    if failed or not ipa.is_file():
+        raise Problem(explain(tail))
+    part = home / "made.json.part"
+    part.write_text(json.dumps({"ipa": str(ipa), "number": number, "sources": sources, "made": now(), "transplant": transplant_version()}))
+    os.replace(part, home / "made.json")
+    say("done", 1.0, "Done")
+    print("@DONE " + json.dumps(phone_state(home)), flush=True)
 
 
 def now():
@@ -1212,7 +1297,8 @@ def describe(port):
              "game": "The game's own steam_api.dll"}[port["steam"]]
     files = {"blocks": "Compressed zip (DAISYZ)", "plain": "Plain zip", "none": "No zip", "inside": "Inside the app"}[port["game_files"]]
     rows = [("Program", port["exe"]), ("Kind", f"{port['bits']}-bit"), ("Steam", steam), ("Game files", files),
-            ("Launch options", port["launch"] or "none"), ("Touch controls", port["touch"]), ("Menu sends Escape", "yes" if port["menu_escape"] else "no")]
+            ("Launch options", port["launch"] or "none"), ("Touch controls", port["touch"]), ("Menu sends Escape", "yes" if port["menu_escape"] else "no"),
+            ("Prepared shaders", "yes" if port.get("prepared_shaders", True) else "no")]
     if port.get("launcher"):
         rows[:1] = [("Starts with", port["launcher"] + (", skipped" if port.get("skip_launcher") else "")), ("Then runs", port["exe"])]
         if launcher_of(port):
@@ -1359,6 +1445,8 @@ def main():
     s = sub.add_parser("build")
     s.add_argument("port")
     s.add_argument("--for", dest="target", choices=["mac", "iphone", "library", "desktop"], required=True)
+    s = sub.add_parser("phone-app")
+    s.add_argument("--check", action="store_true", help="only say what the last one is")
     s = sub.add_parser("export")
     s.add_argument("port")
     s.add_argument("zip")
@@ -1377,6 +1465,8 @@ def main():
         print(save(args.port, json.load(sys.stdin)))
     elif args.cmd == "export":
         print(export(args.port, args.zip, args.replace))
+    elif args.cmd == "phone-app":
+        print(json.dumps(phone_state())) if args.check else phone_app()
     elif args.cmd == "add":
         print(json.dumps(provide(args.port, args.file)))
     elif args.cmd == "why":

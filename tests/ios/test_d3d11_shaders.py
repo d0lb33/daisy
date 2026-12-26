@@ -89,6 +89,20 @@ class FindTest(unittest.TestCase):
         self.assertIn("1 shaders built, 1 not", self.run_tool("build_dx11lib.py", found, self.tmp / "lib", "--sdk", "iphoneos"))
         self.assertEqual(list(json.loads((self.tmp / "lib/shaders.json").read_text())), [name("ps", good)])
         self.assertEqual((self.tmp / "lib/shaders.metallib").read_bytes()[:4], b"MTLB")
+        # what is compiled is kept: only a new shader is compiled, and the libraries are the same as without
+        kept, more = self.tmp / "kept", shader("ps", 3)
+        args = ("--sdk", "iphoneos", "--cache", kept)
+        self.assertIn("0 of 1 shaders are ready", self.run_tool("build_dx11lib.py", found, self.tmp / "lib", *args))
+        first = {f.name: f.stat().st_ino for f in kept.iterdir()}
+        (found / f"{name('ps', more)}.dxbc").write_bytes(more)
+        self.assertIn("1 of 2 shaders are ready", self.run_tool("build_dx11lib.py", found, self.tmp / "lib", *args))
+        self.assertIn("2 of 2 shaders are ready", self.run_tool("build_dx11lib.py", found, self.tmp / "again", *args))
+        self.assertEqual({f.name: f.stat().st_ino for f in kept.iterdir() if f.name in first}, first)
+        self.run_tool("build_dx11lib.py", found, self.tmp / "plain", "--sdk", "iphoneos")
+        for made in ("shaders.json", "shaders.metallib"):
+            self.assertEqual((self.tmp / "again" / made).read_bytes(), (self.tmp / "plain" / made).read_bytes())
+        self.assertIn("0 of 2 shaders are ready", self.run_tool("build_dx11lib.py", found, self.tmp / "sim", "--sdk", "iphonesimulator", "--cache", kept))
+        (found / f"{name('ps', more)}.dxbc").unlink()
         (found / f"{name('ps', good)}.dxbc").unlink()
         self.assertIn("None of 1 shaders", self.run_tool("build_dx11lib.py", found, self.tmp / "none", "--sdk", "iphoneos", code=1))
 
