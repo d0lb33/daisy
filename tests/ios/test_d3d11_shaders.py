@@ -1,5 +1,6 @@
 """Direct3D 11 shaders come out of a game's files and into a library for iPhone."""
 import json
+import lzma
 from pathlib import Path
 import struct
 import subprocess
@@ -53,6 +54,24 @@ class FindTest(unittest.TestCase):
         out = self.tmp / "out"
         self.assertIn("files: 5", self.run_tool("find_d3d11_shaders.py", self.game, out))
         self.assertEqual({f.stem for f in out.iterdir()}, {name(k, s) for k, s in (("ps", a), ("vs", b), ("ps", c), ("vs", d), ("ps", e))})
+
+    def test_finds_them_in_lzma(self):
+        """With and without the size after the settings, one after another with no mark at their end, and next to things that only look like it."""
+        def packed(data, window=18):
+            return lzma.compress(data, lzma.FORMAT_ALONE, filters=[{"id": lzma.FILTER_LZMA1, "dict_size": 1 << window}])
+        def bare(data, window=18):      # no size, and cut where the data ends, as an archive with its own index does
+            whole = packed(data, window)
+            return whole[:5] + whole[13:]
+        some = [shader("ps" if n % 2 else "vs", n) for n in range(1, 9)]
+        many = b"".join(shader("ps", n) for n in range(100, 400))
+        (self.game / "own.pack").write_bytes(b"PACK" + b"".join(struct.pack("<I", 5) + bare(b"\0name" + s, 16 + n) + bytes(range(n + 9)) for n, s in enumerate(some[:6])))
+        (self.game / "a.lzma").write_bytes(packed(some[6]))
+        with zipfile.ZipFile(self.game / "data.zip", "w", zipfile.ZIP_STORED) as z:
+            z.writestr("b.bin", b"??" + bare(some[7]) + b"\xff" * 40)
+        (self.game / "big.pack").write_bytes(bare(many) + b"\x5d\0\0\4\0" * 50 + b"\x5d\0\0\4\0\0" + bytes(90))
+        out = self.tmp / "out"
+        self.assertIn("files: 308", self.run_tool("find_d3d11_shaders.py", self.game, out))
+        self.assertLessEqual({name("ps" if n % 2 else "vs", s) for n, s in enumerate(some, 1)}, {f.stem for f in out.iterdir()})
 
     def test_none(self):
         (self.game / "a.txt").write_text("DXBC")
