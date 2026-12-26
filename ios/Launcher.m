@@ -4,6 +4,7 @@
  * the zip, and ios/zip_stream.m reads from it while the game runs. A zip in the app's Documents folder is offered by name
  * (Finder, Files or devicectl can put one there), which also works where the system picker does not. */
 #import "Launcher.h"
+#import "LaunchOptions.h"
 #import "GameSource.h"
 #import "game_import.h"
 #import "zip_stream.h"
@@ -106,7 +107,7 @@ static UIImage *mark(CGFloat side, UIColor *ink) {
 @property(nonatomic, strong) DaisyGameFiles *files;       // nil when the app carries the game
 @property(nonatomic, strong) DaisyGameSource *source;
 @property(nonatomic, strong) NSURL *root;
-@property(nonatomic, copy) dispatch_block_t play;
+@property(nonatomic, copy) dispatch_block_t play, back;
 @property(nonatomic) UIInterfaceOrientationMask turns;
 @end
 
@@ -207,6 +208,14 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
     [gear.widthAnchor constraintEqualToConstant:44].active = YES;
     [gear.heightAnchor constraintEqualToConstant:44].active = YES;
     UIStackView *top = [[UIStackView alloc] initWithArrangedSubviews:@[logo, brand, gear]];
+    if (daisy_launch_back) {
+        UIButton *back = [UIButton systemButtonWithImage:[UIImage systemImageNamed:@"chevron.backward" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightSemibold]]
+                                                  target:self action:@selector(goBack)];
+        back.accessibilityLabel = @"All games";
+        [back.widthAnchor constraintEqualToConstant:44].active = YES;
+        [back.heightAnchor constraintEqualToConstant:44].active = YES;
+        [top insertArrangedSubview:back atIndex:0];
+    }
     top.spacing = 8;
     top.alignment = UIStackViewAlignmentCenter;
 
@@ -242,7 +251,7 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
     words.spacing = 2;
     _stream = [UISwitch new];
     _stream.preferredStyle = UISwitchStyleSliding;
-    _stream.on = [NSUserDefaults.standardUserDefaults boolForKey:streamKey];
+    _stream.on = [daisy_game_defaults() boolForKey:streamKey];
     _stream.onTintColor = light ? UIColor.blackColor : darker(_field, .45);
     _stream.accessibilityLabel = zipTitle.text;
     [_stream addTarget:self action:@selector(streamChanged) forControlEvents:UIControlEventValueChanged];
@@ -346,7 +355,7 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
     _mods.hidden = YES;
     _zipRow.hidden = !slim || busy;
     _change.hidden = !streamed;
-    _stream.on = [NSUserDefaults.standardUserDefaults boolForKey:streamKey];
+    _stream.on = [daisy_game_defaults() boolForKey:streamKey];
 
     NSString *zip = _source.name, *place = _source.place ?: thisDevice();
     if (state == Checking) _say.text = @"Checking the game files";
@@ -449,8 +458,8 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
             self->_failure = nil;
             self->_error = error ?: now == Empty ? failure : nil;
             self->_missing = missing.count;
-            if (placeholders) [NSUserDefaults.standardUserDefaults setBool:YES forKey:streamKey];
-            else if (missing && !missing.count) [NSUserDefaults.standardUserDefaults setBool:NO forKey:streamKey];
+            if (placeholders) [daisy_game_defaults() setBool:YES forKey:streamKey];
+            else if (missing && !missing.count) [daisy_game_defaults() setBool:NO forKey:streamKey];
             [self show:now];
             if (failure && now != Empty) [self tell:@"Nothing changed" message:failure.localizedDescription];
         });
@@ -492,7 +501,7 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
         NSLog(@"[DAISY iOS] game import%@: %@", stream ? @", played from the zip" : @"", ok ? @"complete" : error.localizedDescription);
         dispatch_async(dispatch_get_main_queue(), ^{
             BOOL compressed = ok && stream && ![self.files usesZip];
-            if (ok) [NSUserDefaults.standardUserDefaults setBool:stream && !compressed forKey:streamKey];
+            if (ok) [daisy_game_defaults() setBool:stream && !compressed forKey:streamKey];
             self->_failure = ok || error.code == NSUserCancelledError ? nil : error;
             [self check];                                 // after a failure too: an installed game still plays
             if (compressed) [self tell:@"Installed instead" message:@"This zip compresses its large files, so they were unpacked. A zip made with tools/game_data.py can be played directly."];
@@ -522,7 +531,7 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
 
 - (void)streamChanged {
     BOOL on = _stream.on;
-    if (_state == Empty) { [NSUserDefaults.standardUserDefaults setBool:on forKey:streamKey]; [self show:Empty]; return; }
+    if (_state == Empty) { [daisy_game_defaults() setBool:on forKey:streamKey]; [self show:Empty]; return; }
     _stream.on = !on;                                     // the switch moves once the files have
     [self findZip];
     NSURL *zip = on ? _found : [_source open];
@@ -585,16 +594,16 @@ static void retitle(UIButton *b, NSString *title, NSString *icon) {
     [self presentViewController:nav animated:YES completion:nil];
 #endif
 }
-- (void)start {
-    if (!_play) return;
+- (void)leave:(dispatch_block_t)to {
     [_poll invalidate];
     [NSNotificationCenter.defaultCenter removeObserver:self];
     for (GCController *pad in GCController.controllers) pad.extendedGamepad.buttonA.pressedChangedHandler = nil;
     UIApplication.sharedApplication.idleTimerDisabled = NO;
-    dispatch_block_t play = _play;
-    _play = nil;
-    play();
+    _play = _back = nil;
+    to();
 }
+- (void)start { if (_play) [self leave:_play]; }
+- (void)goBack { if (_back && _state != Checking && _state != Working) [self leave:_back]; }
 @end
 
 // ---------------------------------------------------------------- the drive goes away while the game runs
@@ -679,8 +688,9 @@ static BOOL driveAway(void) {
     return YES;
 }
 
+void (^daisy_launch_back)(void);
 void daisy_launch(UIViewController *host, NSURL *root, dispatch_block_t start) {
-    [NSUserDefaults.standardUserDefaults registerDefaults:@{streamKey: @YES}];
+    [daisy_game_defaults() registerDefaults:@{streamKey: @YES}];
     [NSFileManager.defaultManager createDirectoryAtURL:root withIntermediateDirectories:YES attributes:nil error:nil];
     UIWindow *game = host.view.window;
     DaisyLauncher *c = [DaisyLauncher new];
@@ -700,6 +710,13 @@ void daisy_launch(UIViewController *host, NSURL *root, dispatch_block_t start) {
         [host becomeFirstResponder];                         // a keyboard now plays the game
         [UIView animateWithDuration:.25 animations:^{ window.alpha = 0; } completion:^(BOOL done) { (void)done; window.hidden = YES; window = nil; }];
         start();
+    };
+    DaisyGameFiles *files = c.files;
+    if (daisy_launch_back) c.back = ^{
+        [files unmount];
+        window.hidden = YES;
+        window = nil;
+        daisy_launch_back();
     };
     window = overWindow(game.windowScene, UIWindowLevelNormal + 1, c);
     if (getenv("PE2_PLAY") && !daisy_external_data()) c.play();      // a test starts the game itself

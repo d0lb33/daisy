@@ -5,6 +5,12 @@
 static NSString *const daisyOptionsKey = @"DaisyLaunchOptions";
 enum { daisyOptionsLongest = 1000 };      // in characters; the 64-bit runtime keeps the whole command line in 4 KB
 
+// Settings of one game. The touch controls and what is shown are the app's.
+#ifdef DAISY_LIBRARY_HOST
+NSUserDefaults *daisy_game_defaults(void);      // ios/Library.m
+#else
+static inline NSUserDefaults *daisy_game_defaults(void) { return NSUserDefaults.standardUserDefaults; }
+#endif
 const char *daisy_built_options(void);    // separated by commas (build_ios.py --args); NULL where there is no program
 
 // Spaces separate options and quotes keep one together, as in a Windows shortcut. Everything else stays, a backslash too.
@@ -37,11 +43,11 @@ static inline NSString *daisy_options_line(NSArray<NSString *> *all) {
     return [words componentsJoinedByString:@" "];
 }
 // The player's line, or nil while the build's options are used.
-static inline NSString *daisy_own_options(void) { return [NSUserDefaults.standardUserDefaults stringForKey:daisyOptionsKey]; }
+static inline NSString *daisy_own_options(void) { return [daisy_game_defaults() stringForKey:daisyOptionsKey]; }
 // A line that says the same as the build is not kept, so the options of a later build are used.
 static inline void daisy_keep_options(NSString *line) {
-    if (!line || [daisy_split_options(line) isEqual:daisy_built_list()]) [NSUserDefaults.standardUserDefaults removeObjectForKey:daisyOptionsKey];
-    else [NSUserDefaults.standardUserDefaults setObject:line forKey:daisyOptionsKey];
+    if (!line || [daisy_split_options(line) isEqual:daisy_built_list()]) [daisy_game_defaults() removeObjectForKey:daisyOptionsKey];
+    else [daisy_game_defaults() setObject:line forKey:daisyOptionsKey];
 }
 // Fills av with at most max options for a program that starts now, and says in the log which. They stay in memory.
 static inline int daisy_start_options(char **av, int max) {

@@ -265,6 +265,29 @@ icon. Keep covers out of Git.
 `tools/game_data.py zip <gamedir> <new.zip>` makes the zip separately. The IPA still contains the program's translated code
 and the zip contains the game, so both stay private.
 
+### Many games in one app
+
+`tools/build_library.py` makes one Transplant app without a game, and packages of games that the app takes in later. This is an experiment for 32-bit games.
+
+```bash
+py=/Applications/DAISY.app/Contents/Resources/py/arm64/bin/python3
+"$py" -I -B tools/build_library.py app build/library --ipa Transplant.ipa
+"$py" -I -B tools/build_library.py game <folder made by build_ios.py> "My Game.transplant"
+```
+
+The first IPA is signed by the sideloader, as any other. The packages are unsigned. In the app, the person adds the certificate that Transplant was signed with (a `.p12` file and its password) and then the packages. Both can be chosen with the file picker or put in Transplant's folder in Files, which also works in LiveContainer. The app keeps the key in the device's keychain, signs `game.dylib` with it (`ios/GameSign.m`) and loads it when the game is chosen.
+
+- iOS loads a library only when its team is the app's, so the app refuses a certificate of another team. It has to be a development certificate that the device accepts.
+- iOS also looks for a provisioning profile that fits the name a library is signed under. A free account's profile is for one app ID, so every game is signed under Transplant's own app ID. With a game's own name, an iPad refused it with `code signature invalid` (errno 1), and `amfid` logged a non-matching `application-identifier`.
+- Apple does not support loading code from outside the app. A later iOS can end this.
+- The touch layout, opacity and haptics are shared by all games. Launch options, resolution, frame rate and playing from the zip belong to each game. The kind of touch input comes from its package.
+- Game files and saves are in `Application Support/Games/<bundle ID>`, apart from the package in `Application Support/Library`. Removing a game keeps them.
+- The runtime runs one game in a process. To play another, close the app and open it again.
+- A package fits the version of the runtime headers it was made with. The app compares `TransplantABI` and refuses others. `build_library.py game` makes a new package from an existing build without translating it again, unless a header of translated code changed.
+- Not supported yet: 64-bit games, games with a launcher of their own, and games that use their own `steam_api.dll`.
+
+`tests/ios/library.sh` builds two small games and runs both in one app. No certificate that iOS accepts can be tested on a Mac or a simulator. On an iPad with a free account's certificate, the first of the two games was signed on the device and ran at 60 fps (December 25, 2026). No full game has been tried this way.
+
 ### Games that start through a launcher
 
 Some Windows games come with a small program that shows settings or news and then starts the game's own EXE. A 32-bit build can have both:

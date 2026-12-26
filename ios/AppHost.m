@@ -30,7 +30,11 @@
 
 extern void pe2_set_cwd_win(const char *path);
 extern void pe2_set_cmdline(const char *exe_win, int argc, char **argv);
+#ifdef DAISY_LIBRARY_HOST
+#import "Library.h"
+#else
 __attribute__((weak)) const char *pe2_ios_args = NULL;     /* ios_manifest.c has the build's own */
+#endif
 const char *daisy_built_options(void) { return pe2_ios_args ?: ""; }
 extern const char *pe2_module_rel(const char *name);
 
@@ -53,6 +57,9 @@ static NSString *appDisplayName(void) {
 
 /* Writable game folder: Application Support/<AppName>, with data/ kept up to date by ios/seed_data.m. */
 static NSURL *gameRoot(void) {
+#ifdef DAISY_LIBRARY_HOST
+    return daisy_library_root();
+#endif
     NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
                                                           inDomains:NSUserDomainMask].firstObject;
     return [support URLByAppendingPathComponent:appDisplayName() isDirectory:YES];
@@ -313,7 +320,7 @@ static void *guestThreadMain(void *arg) {
     self.rootVC.onRelaunch = ^{ [weakSelf startGame]; };
     self.window.rootViewController = self.rootVC;
     [self.window makeKeyAndVisible];
-#ifdef DAISY_TOUCH_CONTROLLER
+#if defined(DAISY_TOUCH_CONTROLLER) && !defined(DAISY_LIBRARY_HOST)
     daisy_touch_install(self.window);
 #endif
 
@@ -326,8 +333,24 @@ static void *guestThreadMain(void *arg) {
         }
     }];
 
+#ifdef DAISY_LIBRARY_HOST
+    [self chooseGame];
+#else
     [self startGame];
+#endif
 }
+
+#ifdef DAISY_LIBRARY_HOST
+/* The list of games, and back to it until one has started: the runtime runs one game in a process. */
+- (void)chooseGame {
+    __weak typeof(self) weakSelf = self;
+    daisy_launch_back = ^{ weakSelf.running = NO; [weakSelf chooseGame]; };
+    daisy_library(self.window, ^{
+        daisy_touch_install(weakSelf.window);       // its keys are the game's
+        [weakSelf startGame];
+    });
+}
+#endif
 
 - (void)startGame {
     if (self.running) return;
@@ -338,6 +361,7 @@ static void *guestThreadMain(void *arg) {
 }
 
 - (void)launchGuest {
+    daisy_launch_back = nil;
     self.rootVC.statusLabel.text = [NSString stringWithFormat:@"Starting %@…", appDisplayName()];
     if (next.exe || ![NSFileManager.defaultManager fileExistsAtPath:launcherPath()]) pe2_ios_attach_windows(self.rootVC.view);   // else the launcher's come first
 
@@ -350,6 +374,9 @@ static void *guestThreadMain(void *arg) {
             pe2_ios_remove_windows();
             weakSelf.running = NO;
             weakSelf.rootVC.statusLabel.text = summary ?: @"Stopped.";
+#ifdef DAISY_LIBRARY_HOST
+            weakSelf.rootVC.statusLabel.text = [weakSelf.rootVC.statusLabel.text stringByAppendingString:@"\n\nTo play another game, close Transplant and open it again."];
+#endif
             weakSelf.rootVC.relaunchButton.hidden = launcherEnded && !next.exe;
         });
     };

@@ -92,7 +92,7 @@ RUNTIME_SKIP = {
     "main.c", "plughost.c", "steam32.c", "user32.m", "gl32.m",
     "gui32.m", "gui32_font.m", "gui32_more.m", "gui32_wapi.m", "w32glue.m",
 }
-IOS32_SKIP = {"AppHost64.m", "GuestLauncher.m"}
+IOS32_SKIP = {"AppHost64.m", "GuestLauncher.m", "Library.m", "GameSign.m"}     # the last two: tools/build_library.py
 # ios/ files that a launcher has a copy of its own of (ios/GuestHost.h), and names for their classes that differ from the app's
 LAUNCHER_IOS = ("GuestLauncher.m", "GuestRun.m", "gdi_uikit.m", "movies_uikit.m", "user32_uikit.m")
 LAUNCHER_CLASSES = ("DaisyGuestCanvas", "DaisyGuestPanel", "DaisyGdiPresenter")
@@ -452,7 +452,7 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
                     sources, resources, guest_lib, runtime_dir, ios_dir,
                     extra_frameworks=None, extra_header_paths=None, preproc_defs=None,
                     other_ldflags=None, supported_platforms="iphoneos", sdk_guest_libs=None,
-                    sdkroot="iphoneos", build_number=1, app_version="1.0", embedded=()):
+                    sdkroot="iphoneos", build_number=1, app_version="1.0", embedded=(), build_settings=None):
     proj_dir = os.path.join(outdir, f"{app_name}.xcodeproj")
     os.makedirs(proj_dir, exist_ok=True)
 
@@ -565,7 +565,7 @@ def write_xcodeproj(outdir, app_name, bundle_id, min_ios, device_family, team_id
         "SDKROOT": sdkroot,
         "SUPPORTED_PLATFORMS": supported_platforms,
         "TARGETED_DEVICE_FAMILY": dev_fam,
-    }
+    } | (build_settings or {})
     if catalyst:
         # 6 is the Mac's own scale. An iPad app on a Mac is drawn at 77 percent, which softens a game's picture.
         common_target.update({

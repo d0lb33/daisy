@@ -83,7 +83,10 @@ static BOOL safeModName(NSString *name) {
     return YES;
 }
 
-static NSDictionary<NSString *, NSData *> *readDirectory(int fd, BOOL strict, NSError **error) {
+/* Whose zip it is: a game's files, which are checked by hash; a mod; a game package. The last two are strict. */
+enum { GameZip, ModZip, PackageZip };
+static NSDictionary<NSString *, NSData *> *readDirectory(int fd, int whose, NSError **error) {
+    BOOL strict = whose != GameZip, package = whose == PackageZip;
     struct stat st;
     if (fstat(fd, &st)) { *error = fail(1, @"Could not read the zip: %s", strerror(errno)); return nil; }
     uint64_t end = (uint64_t)st.st_size;
@@ -101,10 +104,10 @@ static NSDictionary<NSString *, NSData *> *readDirectory(int fd, BOOL strict, NS
         if (!readAt(fd, z64, 56, u64(loc + 8)) || u32(z64) != 0x06064b50) { *error = bad; return nil; }
         count = u64(z64 + 32); size = u64(z64 + 40); off = u64(z64 + 48);
     }
-    if (strict && (size > (16u << 20) || count > 10000)) {
+    if (whose == ModZip && (size > (16u << 20) || count > 10000)) {
         *error = fail(10, @"Mod ZIP directory exceeds 10,000 entries or 16 MiB."); return nil;
     }
-    uint64_t budget = 1u << 30, packedBudget = 2u << 30;
+    uint64_t budget = package ? 1ull << 40 : 1u << 30, packedBudget = package ? 1ull << 40 : 2u << 30, longest = package ? 1ull << 36 : 512u << 20;
     NSMutableSet *seen = strict ? [NSMutableSet set] : nil;
     if (size > (1u << 30) || off > end || size > end - off) { *error = bad; return nil; }
     NSMutableData *cd = [NSMutableData dataWithLength:(NSUInteger)size];
@@ -133,6 +136,7 @@ static NSDictionary<NSString *, NSData *> *readDirectory(int fd, BOOL strict, NS
                 CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingDOSLatinUS)];
         if (strict) {
             z.strict = YES;
+            NSString *own = name;
             name = keyFor(name);
             BOOL dir = [name hasSuffix:@"/"];
             NSString *path = dir ? [name substringToIndex:name.length-1] : name;
@@ -141,13 +145,14 @@ static NSDictionary<NSString *, NSData *> *readDirectory(int fd, BOOL strict, NS
                 (kind && kind != (dir ? S_IFDIR : S_IFREG)) || (dir && z.size) ||
                 (z.flags & ~0x80e) || (z.method != 0 && z.method != 8) ||
                 z.offset >= off || z.packed > off-z.offset || z.packed > packedBudget ||
-                z.size > (512u << 20) || z.size > budget) {
-                *error = fail(10, @"Unsafe, duplicate, oversized or unsupported mod ZIP entry (%llu).", (unsigned long long)i+1);
+                z.size > longest || z.size > budget) {
+                *error = fail(10, @"Unsafe, duplicate, oversized or unsupported entry in the zip (%llu).", (unsigned long long)i+1);
                 return nil;
             }
             [seen addObject:path];
             budget -= z.size;
             packedBudget -= z.packed;
+            if (package) { if (!dir) out[own] = [NSData dataWithBytes:&z length:sizeof z]; p += 46 + nl + xl + cl; continue; }
         }
         if (!strict && blocksName(name)) {
             z.method = z.method ? TWICE : IN_BLOCKS;
@@ -245,8 +250,8 @@ static NSString *readEntry(int fd, const zentry *z, Sink sink) {
 }
 
 /* Caller owns a newly-created UUID folder and discards it on any failure. */
-BOOL daisy_unpack_mod(int fd, NSURL *folder, NSError **error) {
-    NSDictionary *entries = readDirectory(fd, YES, error);
+static BOOL unpack(int fd, int whose, NSURL *folder, NSError **error) {
+    NSDictionary *entries = readDirectory(fd, whose, error);
     NSError *failure = nil;
     BOOL ok = entries != nil;
     for (NSString *path in entries) @autoreleasepool {
@@ -272,6 +277,8 @@ BOOL daisy_unpack_mod(int fd, NSURL *folder, NSError **error) {
     if (failure) *error = failure;
     return ok;
 }
+BOOL daisy_unpack_mod(int fd, NSURL *folder, NSError **error) { return unpack(fd, ModZip, folder, error); }
+BOOL daisy_unpack_game(int fd, NSURL *folder, NSError **error) { return unpack(fd, PackageZip, folder, error); }
 
 static NSString *readPlain(int fd, Sink sink) {
     NSMutableData *buf = [NSMutableData dataWithLength:IO_CHUNK];
@@ -349,7 +356,7 @@ static NSData *endingOf(int zip) {
     NSError *__autoreleasing *error = outError ?: &ignored;
     int zip = open(source.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
     if (zip < 0) { *error = fail(3, @"Could not open %@: %s", source.lastPathComponent, strerror(errno)); return NO; }
-    NSDictionary *entries = readDirectory(zip, NO, error);
+    NSDictionary *entries = readDirectory(zip, GameZip, error);
     if (!entries) { close(zip); return NO; }
     NSMutableSet *wanted = [NSMutableSet set];
     for (NSDictionary *f in _files) [wanted addObject:keyFor(f[@"path"])];
@@ -498,7 +505,7 @@ static NSString *listOf(NSArray<NSString *> *names) {
         zip = open(source.fileSystemRepresentation, O_RDONLY);
         if (zip < 0) { *error = fail(3, @"Could not open %@: %s", source.lastPathComponent, strerror(errno)); return NO; }
         fcntl(zip, F_NOCACHE, 1);
-        NSDictionary *entries = readDirectory(zip, NO, error);
+        NSDictionary *entries = readDirectory(zip, GameZip, error);
         if (!entries) { close(zip); return NO; }
         [have addEntriesFromDictionary:entries];
     }

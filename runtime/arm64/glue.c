@@ -476,6 +476,10 @@ static a64_blk a64_next(cpu_t *c) {
 /* a return can also end a call from here by itself, without a64_next */
 static int over(cpu_t *c, uint32_t t) { if (!ended(t)) return 0; if (lvl_dead(c)) lvl_drop(c, t); return 1; }
 #define OVER(t) over(c, t)
+#ifdef DAISY_LIBRARY_HOST      /* the table is in the game's library (runtime/game_library.h) */
+#undef A64_WAYS
+#define A64_WAYS a64_way a64_ways[A64_NWAY]
+#endif
 A64_DISPATCHER(a64_next, OVER, t_lvl)
 #else
 void a64_go(cpu_t *c) { for (;;) { a64_blk f = a64_next(c); if (f) MUSTTAIL return f(c); if (ended(c->eip)) return; } }

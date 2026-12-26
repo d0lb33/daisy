@@ -10,6 +10,10 @@ typedef BOOL (^DaisyProgress)(NSString *step, unsigned long long done, unsigned 
  * tools/game_data.py stores the same ones. */
 enum { DAISY_STREAM_ABOVE = 1 << 20 };
 
+/* Unpacks a game package (ios/Library.h) into folder, which the caller made and removes after a failure. Every entry is
+ * checked as a mod's is, and keeps its name as it is written. */
+BOOL daisy_unpack_game(int zip, NSURL *folder, NSError **error);
+
 @interface DaisyGameFiles : NSObject
 /* nil when the manifest is missing or unreadable. */
 - (instancetype)initWithManifest:(NSURL *)manifest root:(NSURL *)root;

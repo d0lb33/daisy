@@ -792,11 +792,11 @@ static const CGFloat smallest = .6, largest = 1.6;
     if (pe2_spin_rest([prefs boolForKey:spinKey])) _spin = [self toggle:spinKey];
     _lines = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"540", @"720", @"900", @"1080"]];
     _lines.selectedSegmentIndex = 0;
-    for (int i = 1; i < 5; i++) if (lineChoices[i] == [prefs integerForKey:linesKey]) _lines.selectedSegmentIndex = i;
+    for (int i = 1; i < 5; i++) if (lineChoices[i] == [daisy_game_defaults() integerForKey:linesKey]) _lines.selectedSegmentIndex = i;
     [_lines addTarget:self action:@selector(changed) forControlEvents:UIControlEventValueChanged];
     _rate = [[UISegmentedControl alloc] initWithItems:@[@"Auto", @"30", @"40", @"60"]];
     _rate.selectedSegmentIndex = 0;
-    for (int i = 1; i < 4; i++) if (rateChoices[i] == [prefs integerForKey:rateKey]) _rate.selectedSegmentIndex = i;
+    for (int i = 1; i < 4; i++) if (rateChoices[i] == [daisy_game_defaults() integerForKey:rateKey]) _rate.selectedSegmentIndex = i;
     [_rate addTarget:self action:@selector(changed) forControlEvents:UIControlEventValueChanged];
     _percent = [UILabel new];
     _percent.font = [UIFont monospacedDigitSystemFontOfSize:[UIFont preferredFontForTextStyle:UIFontTextStyleBody].pointSize weight:UIFontWeightRegular];
@@ -1249,12 +1249,12 @@ static const CGFloat smallest = .6, largest = 1.6;
     if (_rest) { [prefs setBool:_rest.on forKey:restKey]; pe2_clock_rest(_rest.on); }
     if (_spin) { [prefs setBool:_spin.on forKey:spinKey]; pe2_spin_rest(_spin.on); }
     int lines = lineChoices[MAX(0, _lines.selectedSegmentIndex)];
-    [prefs setInteger:lines forKey:linesKey];
+    [daisy_game_defaults() setInteger:lines forKey:linesKey];
     CGSize points = self.bounds.size;
     CGFloat most = MIN(points.width, points.height) * UIScreen.mainScreen.scale;
     if (most > 0) daisy_set_lines(lines, (int)most);
     int rate = rateChoices[MAX(0, _rate.selectedSegmentIndex)];
-    [prefs setInteger:rate forKey:rateKey];
+    [daisy_game_defaults() setInteger:rate forKey:rateKey];
     daisy_set_rate(rate);
     [prefs setBool:_stats.on forKey:statsKey];
     [prefs setBool:_metal.on forKey:metalKey];
@@ -1741,6 +1741,7 @@ static const CGFloat smallest = .6, largest = 1.6;
 
 static __weak DaisyTouchPad *installed;
 void daisy_touch_install(UIWindow *window) {
+    [installed removeFromSuperview];                // another game was chosen before (ios/Library.m)
     DaisyTouchPad *pad = [[DaisyTouchPad alloc] initWithFrame:window.bounds];
     [window addSubview:pad];
     installed = pad;

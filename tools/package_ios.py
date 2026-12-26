@@ -35,15 +35,17 @@ def inventory(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
-    parser.add_argument("game", type=Path, help="Staged data directory used for this build")
+    parser.add_argument("game", type=Path, nargs="?", help="Staged data directory used for this build")
     parser.add_argument("ipa", type=Path, help="New .ipa outside the app and game directories")
+    parser.add_argument("--no-game", action="store_true", help="The app takes its games on the device (tools/build_library.py)")
     parser.add_argument("--symbols", action="store_true", help="Preserve the matching executable and dSYM beside the IPA")
     args = parser.parse_args()
     require(sys.version_info >= (3, 11), "Use Python 3.11 or newer")
     require(not args.ipa.is_symlink(), "Do not export to a symlink")
-    app, game, ipa = (p.resolve() for p in (args.app, args.game, args.ipa))
+    require(args.no_game != bool(args.game), "Give the staged game folder, or --no-game")
+    app, ipa, game = args.app.resolve(), args.ipa.resolve(), args.game and args.game.resolve()
     require(app.suffix == ".app" and ipa.suffix == ".ipa", "Expected a .app and a .ipa")
-    require(not any(ipa.is_relative_to(p) for p in (app, game)), "Use a separate output location")
+    require(not any(ipa.is_relative_to(p) for p in (app, game) if p), "Use a separate output location")
     checksum = Path(str(ipa) + ".sha256")
     symbols = Path(str(ipa) + ".symbols")
     require(not any(os.path.lexists(p) for p in (ipa, checksum, symbols)), "Archive or sidecar already exists")
@@ -61,7 +63,9 @@ def main():
     sig = subprocess.run(["codesign", "-d", exe], capture_output=True, text=True)
     require(sig.returncode and "not signed at all" in sig.stderr, "Cannot confirm an unsigned binary")
     listed = app / game_data.MANIFEST
-    if listed.exists():
+    if args.no_game:
+        require(not listed.exists() and not (app / "data").exists(), "This app has a game in it")
+    elif listed.exists():
         require(not (app / "data").exists(), "The app both lists and bundles game files. Build in a fresh directory")
         game_data.check_manifest(listed, game)
     else:
